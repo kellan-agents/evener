@@ -3,8 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ItemModel, TurnModel } from "@evener/appwire-client";
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { readModuleCss } from "../../../../styles/cssBlock";
 import { SessionNowContext } from "../../liveness";
 import { ignoringTurn, itemRendererFor } from "../types";
@@ -18,6 +19,12 @@ const STARTED_ISO = new Date(STARTED_AT).toISOString();
 const NOW = Date.parse("2026-07-29T12:46:00Z");
 const renderMessage = (ui: ReactNode) =>
   render(ui, { wrapper: ({ children }) => <SessionNowContext value={NOW}>{children}</SessionNowContext> });
+
+// A clipboard spy must not leak its call history into the next test
+// (copybutton.test.tsx's own cleanup rule).
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 // The opener's speaker header in parts: whether it names the speaker, the
 // meta's agent label and timestamp instant (null when absent), and whether the
@@ -255,9 +262,9 @@ test("meta with neither label nor time: no meta element at all, just the name", 
   renderMessage(<AgentMessageItem item={item({ text: "r" })} turn={turn} live={false} opensExchange />);
   const header = screen.getByTestId("agent-speaker-header");
   expect(speakerHeader()).toMatchObject({ named: true, label: null, time: null });
-  // One child: the name span only - an empty meta span would still carry
-  // the flex gap and reserve visual space.
-  expect(header.children.length).toBe(1);
+  // Two children: the name span and the row's copy action - and no meta
+  // span, which would still carry the flex gap and reserve visual space.
+  expect(header.children.length).toBe(2);
 });
 
 test("meta with an unparseable startedAt drops the time rather than guessing", () => {
@@ -511,4 +518,41 @@ test("the stamp is in-flow by default and leaves the flow only when the transcri
     "",
   );
   expect(listCss).toMatch(/\.root\s*\{[^}]*container-type:\s*inline-size/);
+});
+
+// --- copy to clipboard --------------------------------------------------------
+// The standard chat affordance (the one every chat app's message row has,
+// most wanted on a phone, where selecting a whole message by hand is
+// hopeless): every agent message carries a copy control that writes the
+// message's own text, so a reader can lift one message - a draft to paste
+// elsewhere - without a selection dance.
+
+test("settled carries a copy button that writes the message text to the clipboard", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText");
+  renderMessage(<AgentMessageItem item={item({ text: "grab this" })} turn={turn} live={false} />);
+  await user.click(screen.getByRole("button", { name: "Copy message" }));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith("grab this");
+});
+
+test("live carries a copy button that writes the streamed-so-far text", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText");
+  renderMessage(<AgentMessageItem item={item({ pendingText: ["Hel", "lo"] })} turn={turn} live={true} />);
+  await user.click(screen.getByRole("button", { name: "Copy message" }));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith("Hello");
+});
+
+test("an exchange opener carries its copy button in the speaker header row", () => {
+  renderMessage(
+    <AgentMessageItem
+      item={item({ text: "hello" })}
+      turn={turn}
+      live={false}
+      opensExchange={true}
+      agentLabel="GLM 5.3"
+    />,
+  );
+  const header = screen.getByTestId("agent-speaker-header");
+  expect(within(header).getByRole("button", { name: "Copy message" })).toBeTruthy();
 });

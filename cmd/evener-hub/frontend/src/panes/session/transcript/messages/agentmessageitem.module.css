@@ -169,6 +169,32 @@
   composes: caretLast from "../../../../styles/motion.module.css";
 }
 
+/* The message's copy affordance: the standard chat row action, quiet until
+ * the row is hovered or focused on pointer devices, always visible on touch,
+ * where no hover exists to reveal it and the tap is the whole point. In an
+ * opener's header it rides the trailing edge (margin-left: auto pins it in
+ * the header's flex row); in a continuation it follows the stamp's time. */
+.copyAction {
+  display: inline-flex;
+  margin-left: auto;
+  opacity: 0;
+}
+
+.message:hover .copyAction,
+.message:focus-within .copyAction {
+  opacity: 1;
+}
+
+.stamp .copyAction {
+  margin-left: var(--space-2);
+}
+
+@media (hover: none) {
+  .copyAction {
+    opacity: 1;
+  }
+}
+
 /* Last in the file on purpose: the base .opener rule sets display: flex at
  * the same specificity, and the later declaration wins, so this block must
  * follow it (measured on a 375px phone before the move: prose in a 187px

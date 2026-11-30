@@ -17,7 +17,7 @@ import { sessionActionError } from "@evener/appwire-client";
 import { memo, type ReactNode, useState } from "react";
 import { workspaceStore } from "../../../../shell/workspace";
 import { threadsStore } from "../../../../stores/threads";
-import { IconButton, SpeakerAvatar, type SpeakerAvatarSpeaker, Tooltip, useToasts } from "../../../../widgets";
+import { CopyButton, IconButton, SpeakerAvatar, type SpeakerAvatarSpeaker, Tooltip, useToasts } from "../../../../widgets";
 import { requireClass } from "../../../../widgets/internal/requireClass";
 import { writeDraft } from "../../composer/draft";
 import { useBodyHydration } from "../bodyHydration";
@@ -194,9 +194,21 @@ export function UserMessageView({
 // that must never happen.
 export const UserMessageItem = memo(function UserMessageItem({ item, sessionRef }: ItemRenderProps) {
   const transcriptKey = item.transcriptKey;
+  // The one tap-to-copy affordance a chat message row owes its reader: it
+  // writes the message's own text, so a whole message can be lifted without
+  // a selection dance - hopeless on a phone, where this matters most. It
+  // rides the same actions slot the fork button and jobTools' own copy
+  // control use; view-level callers that pass their own actions (the
+  // delegate_send renderer already carries its own Copy message button) keep
+  // theirs unchanged. No text (an attachments-only message) offers nothing
+  // to copy and no button.
+  const copyAction = item.text ? <CopyButton text={item.text} label="Copy message" /> : null;
   const actions =
-    sessionRef && transcriptKey ? (
-      <ForkFromHereButton sessionRef={sessionRef} transcriptKey={transcriptKey} item={item} />
+    copyAction !== null || (sessionRef && transcriptKey) ? (
+      <>
+        {copyAction}
+        {sessionRef && transcriptKey && <ForkFromHereButton sessionRef={sessionRef} transcriptKey={transcriptKey} item={item} />}
+      </>
     ) : undefined;
   return <UserMessageView item={item} actions={actions} sessionRef={sessionRef} />;
 }, ignoringTurn);

@@ -1,6 +1,6 @@
 import type { ActivityJob, ActivityTree, ItemModel, ThreadModel } from "@evener/appwire-client";
 import { buildEntityView, type EntityView } from "@evener/appwire-client";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, useCallback, useRef } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import {
@@ -322,7 +322,9 @@ test("an unresolved id in prose stays plain text with no button", () => {
 
   expect(container.textContent).toContain(UNRESOLVED);
   expect(screen.queryByTestId("entity-trigger")).toBeNull();
-  expect(screen.queryByRole("button")).toBeNull();
+  // Content scope: the message BODY contributes no interactive control - the
+  // row's "Copy message" affordance is chrome that lives outside the bubble.
+  expect(within(screen.getByTestId("agent-bubble")).queryByRole("button")).toBeNull();
 });
 
 test("an unresolved id gains one affordance without changing surrounding text", () => {
