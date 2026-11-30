@@ -2097,7 +2097,7 @@ func TestBuildTreeProjectSessionsOrderByLastActivity(t *testing.T) {
 			EnvInfo:   schema.EnvironmentInfo{WorkingDir: "/w/order"},
 		},
 	}
-	tree := BuildTreeAt(metas, nil, nil, now)
+	tree := BuildTreeAt(metas, nil, nil, now, nil)
 	if len(tree.Projects) != 1 {
 		t.Fatalf("projects = %d, want 1", len(tree.Projects))
 	}
