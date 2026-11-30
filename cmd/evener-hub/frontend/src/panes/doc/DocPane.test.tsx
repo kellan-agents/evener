@@ -888,3 +888,30 @@ test("a local image's header downloads its original whole-file bytes", async () 
   expect(anchors).toHaveLength(1);
   expectDownloadAnchor(anchors[0] as HTMLAnchorElement, "/work/a/out/pic.png", "pic.png");
 });
+
+// --- copy the file's raw source from the header --------------------------------
+// Markdown files render through the Markdown widget, which carries no copy
+// control of its own (unlike the CodeBlock view every other text file gets),
+// so the pane's header actions carry the copy for them - the tap-to-copy
+// path a phone needs, where hand-selecting a whole rendered file is hopeless.
+// Non-markdown text keeps its in-block control alone: no duplicate header
+// button next to the CodeBlock copy already inset in the body.
+
+test("a markdown file's header copies its raw source to the clipboard", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText");
+  respond("# Draft\n\nCopy **me**.");
+  renderDoc("draft.md");
+  expect((await screen.findByRole("heading", { name: "Draft" })).tagName).toBe("H1");
+  await user.click(screen.getByTestId("doc-copy-header"));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith("# Draft\n\nCopy **me**.");
+  expect(screen.getByRole("button", { name: "Copied ✓" })).toBeTruthy();
+});
+
+test("a non-markdown text file keeps only its code-block copy control - no header duplicate", async () => {
+  respond("plain body line");
+  renderDoc("./src//notes.txt");
+  await screen.findByText("plain body line");
+  expect(screen.queryByTestId("doc-copy-header")).toBeNull();
+  expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+});
