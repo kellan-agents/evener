@@ -28,7 +28,7 @@
 
 import { pendingTextJoined } from "@evener/appwire-client";
 import { memo, type ReactNode } from "react";
-import { SpeakerAvatar } from "../../../../widgets";
+import { CopyButton, SpeakerAvatar } from "../../../../widgets";
 import { requireClass } from "../../../../widgets/internal/requireClass";
 import { type ItemRenderProps, ignoringTurn, registerItemRenderer } from "../types";
 import { AgentMarkdown } from "./AgentMarkdown";
@@ -46,6 +46,7 @@ const CLASS = {
   speakerSpacing: requireClass(styles.speakerSpacing, "agentmessageitem.module.css", "speakerSpacing"),
   stamp: requireClass(styles.stamp, "agentmessageitem.module.css", "stamp"),
   stream: requireClass(styles.stream, "agentmessageitem.module.css", "stream"),
+  copyAction: requireClass(styles.copyAction, "agentmessageitem.module.css", "copyAction"),
 };
 
 // Memoized ignoring `turn` identity (types.ts's ignoringTurn): this
@@ -62,6 +63,18 @@ export const AgentMessageItem = memo(function AgentMessageItem({
   const time = Date.parse(item.startedAt ?? "");
   const hasTime = Number.isFinite(time);
   const timestamp = hasTime ? <MessageTimestamp value={time} /> : null;
+  // The one tap-to-copy affordance a chat message row owes its reader: it
+  // writes the message's own text (the streamed-so-far text while live), so
+  // a whole message can be lifted without a selection dance - hopeless on a
+  // phone, where this matters most. Openers carry it in the speaker
+  // header's trailing slot; continuations, in the stamp's margin note.
+  const copyable = live ? pendingTextJoined(item.pendingText ?? []) : item.text;
+  const copyAction =
+    copyable !== "" ? (
+      <span className={CLASS.copyAction}>
+        <CopyButton text={copyable} label="Copy message" />
+      </span>
+    ) : null;
   const meta =
     agentLabel || hasTime ? (
       <>
@@ -71,7 +84,13 @@ export const AgentMessageItem = memo(function AgentMessageItem({
       </>
     ) : undefined;
   const speaker = opensExchange ? (
-    <SpeakerHeader name="Agent" meta={meta} className={CLASS.speakerSpacing} testId="agent-speaker-header" />
+    <SpeakerHeader
+      name="Agent"
+      meta={meta}
+      actions={copyAction}
+      className={CLASS.speakerSpacing}
+      testId="agent-speaker-header"
+    />
   ) : null;
 
   // Openers wrap in a flex row [avatar][column(header, prose)] - the avatar
@@ -119,7 +138,14 @@ export const AgentMessageItem = memo(function AgentMessageItem({
         // .stamp). Either way it never adds height ABOVE the prose.
         <>
           {bubble}
-          {timestamp && <span className={CLASS.stamp}>{timestamp}</span>}
+          {timestamp ? (
+            <span className={CLASS.stamp}>
+              {timestamp}
+              {copyAction}
+            </span>
+          ) : (
+            copyAction
+          )}
         </>,
         CLASS.message,
       );

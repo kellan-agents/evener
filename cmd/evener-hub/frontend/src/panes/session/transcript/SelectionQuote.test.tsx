@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { resetMobileViewportForTests } from "../../../shell/useIsMobile";
 import { SelectionQuote } from "./SelectionQuote";
 
 // jsdom's window.getSelection() exists but performs no real layout/range
@@ -108,6 +109,30 @@ test("stays hidden for a collapsed (empty) selection", () => {
     containerRef.current?.dispatchEvent(new Event("pointerup", { bubbles: true }));
   });
   expect(screen.queryByRole("toolbar", { name: "Selection actions" })).toBeNull();
+});
+
+test("a primary-touch device shows no bar at all, leaving the native selection menu alone", () => {
+  // Phones report no fine-hover pointer, and there the NATIVE selection
+  // callout (Copy/Look Up/…) owns the long-press gesture: a second floating
+  // bar competing with it flickers and blocks native copy. Whole-message
+  // copying is the per-message copy button's job on touch, so the bar is
+  // pointer-only and never mounts on a device that cannot hover.
+  window.matchMedia = ((query: string) => ({ matches: false, media: query })) as typeof window.matchMedia;
+  resetMobileViewportForTests();
+  try {
+    const onInvoke = vi.fn();
+    const { messageNode, containerRef } = renderHarness(onInvoke);
+    installFakeSelection({ text: "quoted prose", anchorNode: messageNode });
+    act(() => {
+      containerRef.current?.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    });
+    expect(screen.queryByRole("toolbar", { name: "Selection actions" })).toBeNull();
+    expect(onInvoke).not.toHaveBeenCalled();
+  } finally {
+    // @ts-expect-error jsdom has no matchMedia by default; restore that absence.
+    delete window.matchMedia;
+    resetMobileViewportForTests();
+  }
 });
 
 test("clicking the action invokes it with the captured selected text, then clears the bar", () => {

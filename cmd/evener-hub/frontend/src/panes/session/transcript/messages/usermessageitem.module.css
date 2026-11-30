@@ -81,6 +81,15 @@
   opacity: 1;
 }
 
+/* Touch devices have no hover to reveal the row's actions with, and a tap
+ * target that is invisible until hover is undiscoverable there - so the
+ * copy and fork actions stay visible whenever the device cannot hover. */
+@media (hover: none) {
+  .message .actions {
+    opacity: 1;
+  }
+}
+
 /* Text and attachments share a column. Non-user callers (delegate_send) use
  * this bare neutral base; delivered user messages take the solid accent bubble
  * below, and pending rows take the dashed provisional bubble. */
