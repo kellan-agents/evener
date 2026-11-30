@@ -468,6 +468,10 @@ type QueueState struct {
 	// on old daemons; clients must treat a missing ImageCounts as
 	// "unknown", falling back to the preview's placeholder grammar.
 	ImageCounts []int `json:"imageCounts,omitempty"`
+	// FileCounts is FIFO-aligned with Preview and carries each entry's file
+	// count. It is omitted whenever every queued entry has no files, so an
+	// older client's strict queue validation never sees the new key.
+	FileCounts []int `json:"fileCounts,omitempty"`
 }
 
 // ThreadQueueChangedParams is the params shape for thread/queueChanged
@@ -683,6 +687,10 @@ type ThreadCapabilities struct {
 	// CommandInput advertises canonical {type:"command", name} consumption
 	// on input-bearing mutations, with empty args and exact catalog identity.
 	CommandInput bool `json:"commandInput,omitempty"`
+	// FileInput advertises support for {type:"file"} input items on the
+	// input-bearing turn mutations. ValidateFileInputSupport keeps file items
+	// rejected wherever this capability is false.
+	FileInput bool `json:"fileInput,omitempty"`
 	// StopSubagent advertises evener/delegate/stop on a root session (S6):
 	// true while its daemon wires the stop and the session is open. Absent
 	// from an older daemon, from a session with no daemon running (it runs no
@@ -1009,6 +1017,11 @@ const (
 	TurnItemsViewFull     TurnItemsView = "full"
 	TurnItemsViewFragment TurnItemsView = "fragment"
 )
+
+// ItemsViewOutline selects a request view of pre-extracted display metadata.
+// The response still carries TurnItemsViewFragment, so the item-mode response
+// rules stay the same for every view.
+const ItemsViewOutline = "outline"
 
 // ThreadItemPosition is an absolute position in the decoded transcript and
 // the final visible projected item slice for that entry. Sub orders notices

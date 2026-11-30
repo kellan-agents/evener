@@ -662,6 +662,30 @@ describe("current transcript checkpoints", () => {
       },
     ],
     [
+      "overlay item attachment missing name",
+      (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
+        const overlay = state.overlay["stream:s1:agentMessage"];
+        if (!overlay) throw new Error("fixture overlay missing");
+        overlay.item.files = [{ size: 12 }] as never;
+      },
+    ],
+    [
+      "overlay item attachment negative size",
+      (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
+        const overlay = state.overlay["stream:s1:agentMessage"];
+        if (!overlay) throw new Error("fixture overlay missing");
+        overlay.item.files = [{ name: "report.csv", size: -1 }] as never;
+      },
+    ],
+    [
+      "overlay item attachment unknown key",
+      (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
+        const overlay = state.overlay["stream:s1:agentMessage"];
+        if (!overlay) throw new Error("fixture overlay missing");
+        overlay.item.files = [{ name: "report.csv", size: 12, unexpected: "disk-extra" }] as never;
+      },
+    ],
+    [
       "display queue",
       (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
         state.fields.queue = {} as never;
@@ -671,6 +695,18 @@ describe("current transcript checkpoints", () => {
       "queue extra fields",
       (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
         state.fields.queue = { revision: 0, unexpected: "disk-extra" } as never;
+      },
+    ],
+    [
+      "queue image counts",
+      (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
+        state.fields.queue = { revision: 0, imageCounts: [1, -1] } as never;
+      },
+    ],
+    [
+      "queue file counts",
+      (state: NonNullable<ReturnType<typeof currentTranscriptState>>) => {
+        state.fields.queue = { revision: 0, fileCounts: [1.5] } as never;
       },
     ],
     [
@@ -722,6 +758,21 @@ describe("current transcript checkpoints", () => {
     mutate(malformed);
 
     expect(decodeCurrentTranscriptState(malformed)).toBeUndefined();
+  });
+
+  it("accepts non-negative queue attachment counts", () => {
+    const encoded = currentTranscriptState(hydrateThread(currentRead("local:queue-counts"), "local:queue-counts", 10));
+    if (!encoded) throw new Error("versioned fixture history did not encode");
+    const decoded = decodeCurrentTranscriptState({
+      ...encoded,
+      fields: {
+        ...encoded.fields,
+        queue: { revision: 0, preview: [""], texts: [""], imageCounts: [1, 0], fileCounts: [2] },
+      },
+    });
+
+    expect(decoded?.fields.queue?.imageCounts).toEqual([1, 0]);
+    expect(decoded?.fields.queue?.fileCounts).toEqual([2]);
   });
 
   it.each([
@@ -1189,6 +1240,49 @@ describe("current transcript checkpoints", () => {
     expect(decodeCurrentTranscriptState(JSON.parse(JSON.stringify(encoded)))).toBeDefined();
   });
 
+  it("keeps cached item files metadata", () => {
+    const encoded = currentTranscriptState(hydrateThread(currentRead("local:cached-files"), "local:cached-files", 10));
+    if (!encoded) throw new Error("versioned fixture history did not encode");
+    encoded.history.turns = [
+      {
+        id: "turn_cached",
+        status: "completed",
+        items: [
+          {
+            id: "item_cached",
+            turnId: "turn_cached",
+            type: "user",
+            text: "see [file 1]",
+            files: [{ name: "a.csv", mediaType: "text/csv", size: 3, sha: "abc", path: "/tmp/a.csv", marker: 1 }],
+          },
+        ],
+      },
+    ];
+
+    const decoded = decodeCurrentTranscriptState(JSON.parse(JSON.stringify(encoded)));
+    if (!decoded) throw new Error("cached item files should decode");
+    expect(threadModelFromCurrentState(decoded).history?.turns[0]?.items[0]?.files).toEqual([
+      { name: "a.csv", mediaType: "text/csv", size: 3, sha: "abc", path: "/tmp/a.csv", marker: 1 },
+    ]);
+  });
+
+  it("rejects a cached item file without a size or with an unknown field", () => {
+    const encoded = currentTranscriptState(
+      hydrateThread(currentRead("local:cached-bad-files"), "local:cached-bad-files", 10),
+    );
+    if (!encoded) throw new Error("versioned fixture history did not encode");
+    const cachedTurn = (files: unknown) =>
+      ({
+        id: "turn_cached",
+        status: "completed",
+        items: [{ id: "item_cached", turnId: "turn_cached", type: "user", text: "see [file 1]", files }],
+      }) as never;
+    encoded.history.turns = [cachedTurn([{ name: "a.csv" }])];
+    expect(decodeCurrentTranscriptState(JSON.parse(JSON.stringify(encoded)))).toBeUndefined();
+    encoded.history.turns = [cachedTurn([{ name: "a.csv", size: 3, unexpected: true }])];
+    expect(decodeCurrentTranscriptState(JSON.parse(JSON.stringify(encoded)))).toBeUndefined();
+  });
+
   it("round-trips valid optional and empty schemas without restricting opaque payloads", () => {
     const original = hydrateThread(currentRead("local:valid-schema"), "local:valid-schema", 10);
     original.diagnostics = { commands: [], plugins: [] };
@@ -1487,10 +1581,29 @@ describe("current transcript checkpoints", () => {
       error: "error",
       truncated: true,
       truncatedBytes: 7,
+      bodyOmitted: true,
+      bodyBytes: 9,
+      ephemeralFlush: true,
+      outlineMeta: {
+        summaryTarget: "summary-target",
+        summaryDetail: "summary-detail",
+        taskMutation: true,
+        delegate: { delegateId: "dlg_child", status: "running" },
+      },
       inFlight: false,
       fetchCursor: "fetch-cursor",
       outputImages: [
         { source: "tool", name: "o.png", mediaType: "image/png", size: 5, url: "u", sha: "abc", path: "/tmp/o.png" },
+      ],
+      files: [
+        {
+          name: "report.csv",
+          mediaType: "text/csv",
+          size: 12,
+          sha: "abc",
+          path: "/tmp/uploads/report.csv",
+          marker: 1,
+        },
       ],
       status: "completed",
       prevalOnly: true,

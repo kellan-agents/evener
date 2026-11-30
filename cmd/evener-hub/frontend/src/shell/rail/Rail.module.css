@@ -28,19 +28,21 @@
   width: var(--rail-width, 280px);
   min-width: 0;
   height: 100%;
-  /* Anchors the absolutely-positioned resize handle to the right edge. */
-  position: relative;
-  background: var(--surface-canvas);
+  composes: docked from "../../styles/surface.module.css";
   border-right: 1px solid var(--edge);
+  box-shadow: var(--shadow-rail);
 }
 
 /* Below 900px either the drawer or the tablet board frames the Rail.
- * Fill that width and leave the border to its host. */
-@media (max-width: 899px), (display-mode: standalone) {
+ * Fill that width and leave the border and the cast to its host. */
+@media (max-width: 899px),
+  (display-mode: standalone),
+  (pointer: coarse) and (hover: none) and (orientation: landscape) and (max-width: 1000px) and (max-height: 700px) {
   :where(html:not(:has([data-desktop-workspace]))) {
     .rail {
       width: 100%;
       border-right: none;
+      box-shadow: none;
     }
   }
 }
@@ -61,6 +63,12 @@
   container: railheader / inline-size;
 }
 
+@media (max-width: 899px), (any-pointer: coarse) {
+  .header {
+    padding-top: var(--space-2);
+  }
+}
+
 /* One row: the mark and wordmark lead and the actions sit hard right. The
  * wordmark's own auto margin pushes the actions over, so the row needs no
  * spacer element, and align-items centers its text against the 32px icon
@@ -77,19 +85,10 @@
   margin-right: calc(-1 * var(--space-2));
 }
 
-/* The mark: the accent tile holding the two level bars. Its glyph is
- * currentColor, so the tile's own ink colors it without a literal here. */
+/* Spacing beside the wordmark inside .brand; visual tile styling lives in
+ * shell/evenerMark.module.css. */
 .mark {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--speaker-avatar-size);
-  height: var(--speaker-avatar-size);
   margin-right: var(--space-2);
-  border-radius: var(--radius-control);
-  background: var(--accent);
-  color: var(--on-accent);
 }
 
 /* Near the rail's width floor the mark draws in toward the wordmark: at the
@@ -173,6 +172,14 @@
   min-height: 100%;
 }
 
+/* When an external edge gutter or system toolbar owns New session, no in-list
+ * create button needs pinning to the bottom; drop the 100% floor so a sticky
+ * compact brand strip above the rail does not introduce phantom scroll range. */
+.parentScrollRailCompact {
+  flex: 1 0 auto;
+  min-height: 0;
+}
+
 .parentScrollBody {
   overflow: visible;
   /* The drawer's scroll ends at the visible viewport bottom (the Sheet follows
@@ -208,10 +215,6 @@
 
 .newSessionRow > * {
   pointer-events: auto;
-}
-
-:global(body[data-iphone-glass]) .newSessionRow {
-  --radius-control: var(--radius-pill);
 }
 
 /* In the tablet split, the scrollport pays the same bottom inset as the

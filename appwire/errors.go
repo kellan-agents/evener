@@ -48,10 +48,14 @@ const (
 	ErrorFetchUnavailableRemote      ErrorInfo = "fetch-unavailable-remote"
 	ErrorWindowUnsupportedOnDaemon   ErrorInfo = "window-unsupported-on-daemon"
 	ErrorItemUnreachableOnCompat     ErrorInfo = "item-unreachable-on-compat"
-	ErrorTranscriptTurnNotFound      ErrorInfo = "transcriptTurnNotFound"
-	ErrorSessionActivityCursorStale  ErrorInfo = "sessionActivityCursorStale"
-	ErrorJobOutputPruned             ErrorInfo = "jobOutputPruned"
-	ErrorInternal                    ErrorInfo = "internal"
+	// ErrorOutlineUnsupported refuses an outline view the peer did not
+	// negotiate through FeatureSet.HistoryOutlineV1. The method exists, so it
+	// never shares CodeMethodNotFound with an unknown method.
+	ErrorOutlineUnsupported         ErrorInfo = "outlineUnsupported"
+	ErrorTranscriptTurnNotFound     ErrorInfo = "transcriptTurnNotFound"
+	ErrorSessionActivityCursorStale ErrorInfo = "sessionActivityCursorStale"
+	ErrorJobOutputPruned            ErrorInfo = "jobOutputPruned"
+	ErrorInternal                   ErrorInfo = "internal"
 	// ErrorTranscriptHistoryFailed marks a read of a thread whose history
 	// entered its failed state: its projection or rebuild failed for a reason
 	// outside the entries (I/O, a corrupt index) three times in a row, and a
@@ -228,6 +232,16 @@ const (
 	// envelope (notAccepted plus retryDisposition automatic) and a cause
 	// naming why.
 	ErrorConnectionBackpressure ErrorInfo = "connectionBackpressure"
+	// ErrorUpdateInProgress marks `evener/hub/restart` refused because another
+	// update or restart is already running on the remote hub.
+	ErrorUpdateInProgress ErrorInfo = "update-in-progress"
+	// ErrorInPlaceRestartUnsupported marks `evener/hub/restart` refused because
+	// this build or launch environment cannot exec its replacement in place.
+	ErrorInPlaceRestartUnsupported ErrorInfo = "in-place-restart-unsupported"
+	// ErrorRestartConfigInvalid marks `evener/hub/restart` refused because the
+	// staged binary could not validate the hub config selector in the process's
+	// own working directory and environment before exec.
+	ErrorRestartConfigInvalid ErrorInfo = "restart-config-invalid"
 )
 
 // StaleEntryBinding names which binding a stale-entry refusal fired on, exactly
@@ -560,6 +574,37 @@ func InvalidHostField(field, message string) WireError {
 			ErrorData: ErrorData{EvenerErrorInfo: ErrorInvalidHostField},
 			Field:     field,
 		},
+	}
+}
+
+// UpdateInProgress is the conflict refusal a hub emits when another update or
+// in-place restart already holds the update lock.
+func UpdateInProgress(message string) WireError {
+	return WireError{
+		Code:    CodeConflict,
+		Message: message,
+		Data:    ErrorData{EvenerErrorInfo: ErrorUpdateInProgress},
+	}
+}
+
+// InPlaceRestartUnsupported is the refusal a hub emits when this platform or
+// launch path cannot exec a replacement binary in place.
+func InPlaceRestartUnsupported(message string) WireError {
+	return WireError{
+		Code:    CodeInvalidRequest,
+		Message: message,
+		Data:    ErrorData{EvenerErrorInfo: ErrorInPlaceRestartUnsupported},
+	}
+}
+
+// RestartConfigInvalid is the refusal a hub emits when the staged binary fails
+// config validation for the launch arguments, cwd, and environment exec will
+// inherit. The running hub stays attached and untouched.
+func RestartConfigInvalid(message string) WireError {
+	return WireError{
+		Code:    CodeInvalidRequest,
+		Message: message,
+		Data:    ErrorData{EvenerErrorInfo: ErrorRestartConfigInvalid},
 	}
 }
 

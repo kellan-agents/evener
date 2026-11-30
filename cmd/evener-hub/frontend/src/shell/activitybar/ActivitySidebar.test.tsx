@@ -20,6 +20,7 @@ import {
   OVERVIEW_WIDTH_DEFAULT,
   OVERVIEW_WIDTH_MAX,
   OVERVIEW_WIDTH_MIN,
+  OVERVIEW_WIDTH_MIN_TOUCH,
   overviewWidthMax,
   prefsStore,
   resetPrefsStoreForTests,
@@ -34,10 +35,14 @@ import {
   activityWatch,
 } from "../../stores/sessionActivityTestUtils";
 import { resetThreadsStoreForTests, threadsStore } from "../../stores/threads";
+import buttonStyles from "../../widgets/button/button.module.css";
 import { resetDisclosureStoreForTests } from "../../widgets/disclosure/disclosureStore";
+import iconButtonStyles from "../../widgets/iconbutton/iconbutton.module.css";
 import { requireClass } from "../../widgets/internal/requireClass";
 import { installSwitchableViewport } from "../appShellTestUtils";
+import { chromeStore, resetChromeStoreForTests } from "../chromeStore";
 import { ClientProvider } from "../clientContext";
+import { MobileOverlayPortalProvider } from "../mobileOverlayPortal";
 import { conversationPaneLifetime } from "../paneLifetime";
 import { installFocusedScope } from "../statusbar/scopeTestUtils";
 import { resetMobileViewportForTests } from "../useIsMobile";
@@ -93,6 +98,7 @@ afterEach(() => {
   resetDisclosureStoreForTests();
   resetWorkspaceStoreForTests();
   resetActivitySidebarStoreForTests();
+  resetChromeStoreForTests();
   resetConnectionStoreForTests();
   resetThreadsStoreForTests();
   ActivityBoundaryObserver.reset();
@@ -246,7 +252,7 @@ test("closed sidebar owns no read and an open tab observes only its own collecti
   await screen.findByText("No jobs at this level.");
   expect(client.calls.filter((c) => c.method === "evener/thread/jobs/list")).toHaveLength(1);
   expect(client.calls.filter((c) => c.method === "thread/read")).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "Close Overview" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide Overview" }));
   await waitFor(() => expect(sessionActivitySnapshot(client, ref, "session")).toBeNull());
 });
 
@@ -379,6 +385,74 @@ test("the sidebar's focus scope is its flex body, not a wrapper around it", asyn
   const root = sidebar.firstElementChild;
   expect(root?.classList.contains(requireClass(styles.focusBody, "activitybar.module.css", "focusBody"))).toBe(true);
   expect(root?.getAttribute("tabindex")).toBe("-1");
+});
+
+test("desktop Overview puts its Hide control inside the pane and its Show control outside it", async () => {
+  const client = activityClient();
+  connectionStore.getState().connect(client);
+  installFocusedScope(ref);
+  mount();
+
+  const show = screen.getByRole("button", { name: "Show Overview" });
+  expect(show.closest('[data-testid="activity-sidebar"]')).toBeNull();
+  expect(show.closest("[data-overview-chip]")).toBe(show.parentElement);
+  expect(show.classList.contains(requireClass(buttonStyles.quiet, "button.module.css", "quiet"))).toBe(true);
+  expect(show.classList.contains(requireClass(buttonStyles.secondary, "button.module.css", "secondary"))).toBe(false);
+  expect(show.classList.contains(requireClass(iconButtonStyles.squareMd, "iconbutton.module.css", "squareMd"))).toBe(
+    true,
+  );
+  expect(screen.queryByTestId("activity-sidebar")).toBeNull();
+
+  // A keyboard user activates the Show chip, which unmounts as the pane opens.
+  // Focus must land on the in-pane Hide control instead of falling to the body.
+  show.focus();
+  expect(document.activeElement).toBe(show);
+  fireEvent.click(show);
+  const aside = await screen.findByTestId("activity-sidebar");
+  const hide = within(aside).getByRole("button", { name: "Hide Overview" });
+  expect(document.activeElement).toBe(hide);
+  expect(screen.queryByRole("button", { name: "Show Overview" })).toBeNull();
+
+  fireEvent.click(hide);
+  await waitFor(() => expect(screen.queryByTestId("activity-sidebar")).toBeNull());
+  const showAgain = screen.getByRole("button", { name: "Show Overview" });
+  expect(document.activeElement).toBe(showAgain);
+});
+
+test("the phone puts its Hide control inside the pane and offers no edge Show chip", async () => {
+  const client = activityClient();
+  connectionStore.getState().connect(client);
+  installFocusedScope(ref);
+  mount(true);
+  expect(screen.queryByRole("button", { name: "Show Overview" })).toBeNull();
+
+  act(() => activitySidebarStore.getState().openWith("agents"));
+  const aside = await screen.findByTestId("activity-sidebar");
+  expect(within(aside).getByRole("button", { name: "Hide Overview" })).toBeTruthy();
+});
+
+test("desktop Overview places Hide Overview in a dedicated top chrome row above ScopeCrumbs while mobile keeps it trailing in one header", async () => {
+  connectionStore.getState().connect(activityClient());
+  installFocusedScope(ref);
+  activitySidebarStore.getState().openWith("about");
+
+  const desktop = mount(false);
+  const desktopAside = await screen.findByTestId("activity-sidebar");
+  const desktopHide = within(desktopAside).getByRole("button", { name: "Hide Overview" });
+  const desktopCrumbs = within(desktopAside).getByRole("navigation", { name: "Scope" });
+  expect(Boolean(desktopHide.compareDocumentPosition(desktopCrumbs) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  // Desktop Hide Overview owns a dedicated single-row header so a multi-line
+  // wrapping breadcrumb below it never shifts the top chrome rule below the
+  // workspace PaneScaffold header divider.
+  expect(desktopHide.parentElement?.contains(desktopCrumbs)).toBe(false);
+  desktop.unmount();
+
+  mount(true);
+  const mobileAside = await screen.findByTestId("activity-sidebar");
+  const mobileHide = within(mobileAside).getByRole("button", { name: "Hide Overview" });
+  const mobileCrumbs = within(mobileAside).getByRole("navigation", { name: "Scope" });
+  expect(Boolean(mobileCrumbs.compareDocumentPosition(mobileHide) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  expect(mobileHide.parentElement?.contains(mobileCrumbs)).toBe(true);
 });
 
 test("Escape dismisses only an unclaimed sidebar gesture", async () => {
@@ -806,6 +880,117 @@ test("an embedded column's Overview describes that column, then the sidebar foll
   }
 });
 
+test("compact desktop Overview clamps beside a 280px rail at 1024px, transiently yields a 360px rail without oscillating, and un-yields when widened", async () => {
+  const originalInnerWidth = window.innerWidth;
+  try {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+    connectionStore.getState().connect(activityClient());
+    installFocusedScope(ref);
+    activitySidebarStore.getState().openWith("about");
+    const mounted = mount(false);
+
+    const sidebar = await screen.findByTestId("activity-sidebar");
+    const separator = screen.getByTestId("overview-resize-handle");
+    // 1024 - 280 (rail) - 280 (min) = 464 >= 460: both stay open, max = 1024 - 280 - 460 = 284.
+    expect(chromeStore.getState().railYieldedForOverview).toBe(false);
+    expect(separator.getAttribute("aria-valuemax")).toBe("284");
+    expect(sidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe("284px");
+
+    // Widening rail to 360 leaves 1024 - 360 - 280 = 384 < 460: rail yields transiently, Overview takes full 320px.
+    act(() => prefsStore.getState().setSidebarWidth(360));
+    expect(chromeStore.getState().railYieldedForOverview).toBe(true);
+    expect(prefsStore.getState().sidebarHidden).toBe(false);
+    expect(separator.getAttribute("aria-valuemax")).toBe("464");
+    expect(sidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe("320px");
+
+    // Widening viewport to 1200 restores room (1200 - 360 - 280 = 560 >= 460): rail un-yields automatically.
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1200 });
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(chromeStore.getState().railYieldedForOverview).toBe(false);
+    expect(separator.getAttribute("aria-valuemax")).toBe("380");
+    expect(sidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe("320px");
+
+    // Unmounting while yielded clears railYieldedForOverview.
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(chromeStore.getState().railYieldedForOverview).toBe(true);
+    mounted.unmount();
+    expect(chromeStore.getState().railYieldedForOverview).toBe(false);
+
+    // Single-pane routes omit RailHost (hasRail={false}): Overview must not subtract sidebarWidth.
+    prefsStore.getState().setSidebarWidth(280);
+    const singlePaneMount = render(
+      <MotionProvider>
+        <ActivitySidebarUnderTest hasRail={false} />
+      </MotionProvider>,
+    );
+    const singlePaneSidebar = await screen.findByTestId("activity-sidebar");
+    const singlePaneSeparator = screen.getByTestId("overview-resize-handle");
+    expect(chromeStore.getState().railYieldedForOverview).toBe(false);
+    expect(singlePaneSidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe("320px");
+    expect(singlePaneSeparator.getAttribute("aria-valuemax")).toBe("464");
+    singlePaneMount.unmount();
+  } finally {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+  }
+});
+
+test("mobile Overview renders edgeGutter inside its dialog FocusScope and omits in-header Hide Overview when hideHeaderClose is set", async () => {
+  connectionStore.getState().connect(activityClient());
+  installFocusedScope(ref);
+  activitySidebarStore.getState().openWith("about");
+  const overlayHost = document.createElement("div");
+  const paletteSibling = document.createElement("div");
+  document.body.append(overlayHost, paletteSibling);
+  try {
+    render(
+      <MotionProvider>
+        <MobileOverlayPortalProvider value={overlayHost}>
+          <div data-testid="clipped-shell" style={{ overflowX: "clip" }}>
+            <ActivitySidebarUnderTest
+              mobile
+              hideHeaderClose
+              edgeGutter={
+                <div role="toolbar" aria-label="Overview actions" data-home-toolbar="right">
+                  <button type="button" aria-pressed="true">
+                    Overview
+                  </button>
+                  <button type="button">Sessions</button>
+                </div>
+              }
+            />
+          </div>
+        </MobileOverlayPortalProvider>
+      </MotionProvider>,
+    );
+    const clippedShell = screen.getByTestId("clipped-shell");
+    const sidebar = await screen.findByTestId("activity-sidebar");
+    expect(sidebar.getAttribute("role")).toBe("dialog");
+    expect(within(sidebar).queryByRole("button", { name: "Hide Overview" })).toBeNull();
+    const toolbar = within(sidebar).getByRole("toolbar", { name: "Overview actions" });
+    expect(toolbar).toBeTruthy();
+    // Portaling the mobile Overview + gutter into the unclipped shell overlay
+    // host keeps WebKit from clipping the fixed gutter rail against .content's
+    // overflow-x: clip while keeping Overview ordered before CommandPalette.
+    expect(clippedShell.contains(sidebar)).toBe(false);
+    expect(clippedShell.contains(toolbar)).toBe(false);
+    expect(overlayHost.contains(sidebar)).toBe(true);
+    expect(Boolean(sidebar.compareDocumentPosition(paletteSibling) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    // The gutter stays outside the sliding/glass .sidebarMobile surface and its
+    // clipped reading host so fixed controls neither slide with the transform nor
+    // inherit an overflow-x: clip ancestor.
+    const tablist = within(sidebar).getByRole("tablist");
+    expect(tablist.closest(`.${styles.sidebarMobile}`)).toBeTruthy();
+    expect(tablist.closest(`.${styles.mobileSurface}`)).toBeTruthy();
+    expect(toolbar.closest(`.${styles.sidebarMobile}`)).toBeNull();
+    expect(toolbar.closest(`.${styles.mobileSurface}`)).toBeNull();
+    expect(sidebar.className.split(/\s+/)).not.toContain(styles.sidebarMobile);
+  } finally {
+    overlayHost.remove();
+    paletteSibling.remove();
+  }
+});
+
 test("the held column's origin crumb routes to the retained origin pane", async () => {
   // A separated inspector: the origin conversation lives in its own pane,
   // and popAgentCascade refuses to select the origin inside the cascade
@@ -941,6 +1126,38 @@ test("desktop Overview mounts a left-edge resize handle that persists width and 
     expect(screen.queryByTestId("overview-resize-handle")).toBeNull();
     expect(mobileSidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe("");
   } finally {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+  }
+});
+
+test("coarse-pointer desktop Overview floors width and double-click reset at OVERVIEW_WIDTH_MIN_TOUCH", async () => {
+  const originalInnerWidth = window.innerWidth;
+  try {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1180 });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(any-pointer: coarse)",
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    connectionStore.getState().connect(activityClient());
+    installFocusedScope(ref);
+    activitySidebarStore.getState().openWith("about");
+    mount(false);
+
+    const sidebar = await screen.findByTestId("activity-sidebar");
+    const separator = screen.getByTestId("overview-resize-handle");
+    expect(sidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe(`${OVERVIEW_WIDTH_MIN_TOUCH}px`);
+    expect(separator.getAttribute("aria-valuemin")).toBe(String(OVERVIEW_WIDTH_MIN_TOUCH));
+    expect(separator.getAttribute("aria-valuenow")).toBe(String(OVERVIEW_WIDTH_MIN_TOUCH));
+
+    fireEvent.keyDown(separator, { key: "ArrowLeft" });
+    expect(prefsStore.getState().overviewWidth).toBe(OVERVIEW_WIDTH_MIN_TOUCH + 16);
+    fireEvent.doubleClick(separator);
+    expect(prefsStore.getState().overviewWidth).toBe(OVERVIEW_WIDTH_MIN_TOUCH);
+    expect(sidebar.style.getPropertyValue(OVERVIEW_WIDTH_PROPERTY)).toBe(`${OVERVIEW_WIDTH_MIN_TOUCH}px`);
+  } finally {
+    vi.unstubAllGlobals();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
   }
 });

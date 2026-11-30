@@ -51,14 +51,38 @@ type WSTransport struct {
 	observer FrameObserver
 }
 
-const appWireWebSocketReadLimit = 128 << 20
+const (
+	appWireWebSocketReadLimit = 128 << 20
+
+	// WebSocketCompressionMode is the RFC 7692 permessage-deflate mode the
+	// dialer offers: no context takeover, so per-frame deflate buffers are
+	// pooled and an idle connection holds no zlib memory. The hub's server
+	// declines the extension, so the transport is uncompressed in practice.
+	WebSocketCompressionMode = websocket.CompressionNoContextTakeover
+	// WebSocketCompressionThreshold is the frame size above which the dialer
+	// compresses.
+	WebSocketCompressionThreshold = 512
+)
+
+// wsSendChunkBytes bounds each frame a large outbound message is split into.
+// coder/websocket holds the connection's write lock for a whole frame, so an
+// unfragmented multi-megabyte attachment frame would block the peer's opPing
+// handling past its 5s bound and drop the connection. Writing through
+// conn.Writer in these chunks releases the lock between frames while still
+// sending one WebSocket message.
+const wsSendChunkBytes = 256 << 10
 
 func DialWebSocket(ctx context.Context, url string, client *http.Client) (*WSTransport, error) {
 	return DialWebSocketWithHeaders(ctx, url, client, nil)
 }
 
 func DialWebSocketWithHeaders(ctx context.Context, url string, client *http.Client, header http.Header) (*WSTransport, error) {
-	opts := &websocket.DialOptions{HTTPClient: client, HTTPHeader: header}
+	opts := &websocket.DialOptions{
+		HTTPClient:           client,
+		HTTPHeader:           header,
+		CompressionMode:      WebSocketCompressionMode,
+		CompressionThreshold: WebSocketCompressionThreshold,
+	}
 	// coder/websocket nils resp.Body on a successful handshake (the underlying
 	// stream becomes the Conn, closed via WSTransport.Close) and reads+closes
 	// it itself on failure, so there is no response body for us to close here.
@@ -98,13 +122,45 @@ func (t *WSTransport) Send(ctx context.Context, msg Message) error {
 		return err
 	}
 	writeCtx, cancelWrite := frameWriteContext(ctx)
-	err = writeWebSocket(t.conn, writeCtx, websocket.MessageText, data)
-	cancelWrite()
+	defer cancelWrite()
+	if len(data) > wsSendChunkBytes {
+		err = t.writeChunked(writeCtx, data)
+	} else {
+		err = writeWebSocket(t.conn, writeCtx, websocket.MessageText, data)
+	}
 	if err != nil {
 		return err
 	}
 	if t.observer != nil {
 		t.observer.RecordSend(data)
+	}
+	return nil
+}
+
+// writeChunked sends one text message as wsSendChunkBytes frames. Each frame
+// write takes and releases the connection's write lock, so a control frame — a
+// peer ping's pong — can be written between chunks instead of waiting for the
+// whole message.
+func (t *WSTransport) writeChunked(ctx context.Context, data []byte) error {
+	w, err := t.conn.Writer(ctx, websocket.MessageText)
+	if err != nil {
+		return err
+	}
+	for len(data) > 0 {
+		n := min(len(data), wsSendChunkBytes)
+		if _, err := w.Write(data[:n]); err != nil {
+			// A failed fragment leaves the message unterminated and the
+			// library's message-writer lock held; only a successful Close
+			// releases it. Closing the connection is what lets a later write
+			// fail promptly instead of blocking on that lock.
+			_ = t.conn.CloseNow()
+			return err
+		}
+		data = data[n:]
+	}
+	if err := w.Close(); err != nil {
+		_ = t.conn.CloseNow()
+		return err
 	}
 	return nil
 }

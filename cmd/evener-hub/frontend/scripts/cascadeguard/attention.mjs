@@ -365,6 +365,7 @@ export async function attentionJourney(ctx) {
     reconnect,
     upload,
     holdCanvasCompletion,
+    readImageDataUrl,
     sourcePortExpr,
     settledReadingPoint,
     assertReadingContinuity,
@@ -569,6 +570,31 @@ export async function attentionJourney(ctx) {
     })()`, label);
   }
 
+  async function openSessionFromRail(ref) {
+    // Wait for the desktop host to mount after any phone->desktop resize. At
+    // compact desktop widths (1000px), an open Overview transiently yields the
+    // rail to the Show sidebar control; activate Show sidebar specifically
+    // (matching both "Show sidebar" and its badge-count variant) so we never
+    // match Hide sidebar inside the open or inert rail.
+    await wait(
+      `document.querySelector('[data-desktop-workspace]') !== null && (document.querySelector('[data-sidebar-rail]')?.closest('[inert]') === null || document.querySelector('button[aria-label^="Show sidebar"]') !== null)`,
+      "desktop rail or Show sidebar control is ready",
+    );
+    const showed = await read(`(() => {
+      const btn = document.querySelector('button[aria-label^="Show sidebar"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (showed) {
+      await wait(
+        `document.querySelector('[data-sidebar-rail]') !== null && document.querySelector('[data-sidebar-rail]')?.closest('[inert]') === null`,
+        "restored desktop rail is interactive before selecting a session",
+      );
+    }
+    await driver.openSession(ref);
+  }
+
   // ---- enter the attention fixture -------------------------------------
 
   await driver.send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -576,7 +602,7 @@ export async function attentionJourney(ctx) {
   // squeezed focused group (measured: 200px at a 1000px viewport). Focus the
   // source in place; the geometry matrix below records the pane's real width
   // with every measurement rather than pretending it is the viewport.
-  await driver.openSession(rootRef);
+  await openSessionFromRail(rootRef);
   await wait(`document.querySelector(${q(driver.composerSelector(rootRef))})?.querySelector('[role="textbox"]') !== null`, "the source conversation is mounted before the attention tier is released");
 
   // The attention sessions do not exist until now: the cascade journey ahead
@@ -773,11 +799,13 @@ export async function attentionJourney(ctx) {
 
   // A real native encoder completion after the round trip: the exact bytes
   // settle into the original reader without touching the newer draft.
+  const readStagedDataUrl = () => readImageDataUrl('button[aria-label="View staged.png"] img');
   await read("window.__cascadeEncode.release(true)");
-  await wait(`document.querySelector('button[aria-label="View staged.png"] img')?.src.startsWith('data:image/png;base64,')`, "the late native PNG settles in the original source reader");
+  await wait(`(() => { const img = document.querySelector('button[aria-label="View staged.png"] img'); return !!img?.src && (img.src.startsWith('blob:') || img.src.startsWith('data:image/')) && img.complete && img.naturalWidth > 0; })()`, "the late native PNG settles in the original source reader");
   const settledDraft = await driver.composerState(rootRef);
   assert.equal(settledDraft.text, draft.text, "late image completion never rolls back the preserved draft");
-  const sourcePNG = await read(`document.querySelector('button[aria-label="View staged.png"] img').src`);
+  const sourcePNG = await readStagedDataUrl();
+  assert.ok(sourcePNG?.startsWith("data:image/png;base64,"), "the late native PNG carries PNG bytes");
 
   // ---- geometry matrix: every width, both themes -----------------------
 
@@ -1068,7 +1096,7 @@ export async function attentionJourney(ctx) {
   await wait(`document.querySelector('[data-pane-scaffold="cascade"]') === null`, "explicit Close removes the inspector pane");
   assert.equal(await read(`${driver.paneScopeExpr(rootRef)}?.querySelector('[data-testid="statusbar"] [data-pane-id]')?.dataset.paneId ?? null`), sourcePaneId,
     "explicit Close leaves the source record alive");
-  assert.equal(await read(`document.querySelector('button[aria-label="View staged.png"] img')?.src`), sourcePNG,
+  assert.equal(await readStagedDataUrl(), sourcePNG,
     "the staged image's exact bytes survive the explicit Close");
   assert.equal((await driver.composerState(rootRef)).text, draft.text, "the source keeps its exact draft through the explicit Close");
   // A closed attention reader is never resurrected by history.
@@ -1097,7 +1125,7 @@ export async function attentionJourney(ctx) {
   await wait(`document.querySelector(${q(driver.composerSelector(rootRef))}) !== null`, "the desktop host swaps the source conversation back in");
   const desktopDraft = await driver.composerState(rootRef);
   assert.equal(desktopDraft.text, draft.text, "the desktop host swap preserves the source draft");
-  assert.equal(await read(`document.querySelector('button[aria-label="View staged.png"] img')?.src`), sourcePNG, "host swaps keep the exact staged PNG bytes");
+  assert.equal(await readStagedDataUrl(), sourcePNG, "host swaps keep the exact staged PNG bytes");
   driver.milestone("attention-host-swap", { ref: rootRef });
 
 
@@ -1503,7 +1531,7 @@ export async function attentionJourney(ctx) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.ok(existsSync(fixture.attentionHeldCallPath), "the hub's real provider call is parked at the native delivery boundary");
-  await driver.openSession(heldRef);
+  await openSessionFromRail(heldRef);
   await controlVisible(null);
   // The held source was opened from the rail, not by an attention hop, so it
   // carries no attention token; its ref, URL and pane must still agree.
@@ -1554,7 +1582,7 @@ export async function attentionJourney(ctx) {
   await wait(`document.querySelector('[data-pane-scaffold]') !== null &&
     (window.__cascadeSockets ?? []).some((socket) => socket.readyState === WebSocket.OPEN && new URL(socket.url).pathname === '/rpc')`,
     "the SPA boots and reconnects after the reload", { timeoutMs: 30000 });
-  await driver.openSession(heldRef);
+  await openSessionFromRail(heldRef);
   const heldReloaded = await heldFocused("the held source is the focused reader after the reload");
   assert.equal(heldReloaded.ref, heldRef, "the reload keeps the held source as the focused reader");
   await controlVisible(null, { timeoutMs: 30000 });

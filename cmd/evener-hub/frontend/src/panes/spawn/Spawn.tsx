@@ -7,6 +7,8 @@
 import type { HarnessDescriptor, LaunchConfigLayer, LaunchOption, ModelListResponse } from "@evener/appwire-client";
 import {
   type AdvancedValues,
+  attachmentMarkerKey,
+  attachmentMarkerRanges,
   collectAdvancedOverrides,
   errorText,
   FALLBACK_EFFORT_LEVELS,
@@ -16,8 +18,8 @@ import {
   harnessUsesEvenerModels,
   hostRequest,
   isLocalHost,
-  markerRanges,
   matchBuiltinInvocation,
+  mergeDraftText,
   mergeSlashCommands,
   type PathValidation,
   type PluginSelectionState,
@@ -31,11 +33,13 @@ import {
   slashCommandInvocation,
   withPluginSelection,
 } from "@evener/appwire-client";
+import { HydrationError } from "@evener/appwire-client/state/mutation";
 import { type JSX, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { useClient } from "../../shell/clientContext";
 import { resolveHeadBranch } from "../../shell/gitLocation";
+import { tellIPhoneHost, useIPhoneShare } from "../../shell/iPhoneHost";
 import { splitModelId } from "../../shell/palette/commands";
 import { CHORD_HINTS } from "../../shell/palette/helpRows";
 import { usePaneDocument } from "../../shell/paneDocument";
@@ -44,6 +48,7 @@ import { navigate, paneToURL } from "../../shell/routing";
 import { useMountAutofocus } from "../../shell/useMountAutofocus";
 import { useVisibleInterval } from "../../shell/useVisibleInterval";
 import { useHasSessionPane } from "../../shell/workspace";
+import { useConnectionStore } from "../../stores/connection";
 import { useExtensionsStore } from "../../stores/extensions";
 import { withLaunchConfig } from "../../stores/launchConfig";
 import { selectDisplaySources, selectSources } from "../../stores/navigation/selectors";
@@ -81,14 +86,14 @@ import { mergeCatalogEntry, mergeCatalogSnapshot } from "../../widgets/modelCata
 import { ModelSwitchTrigger } from "../session/chrome/ModelSwitchTrigger";
 import { ReasoningEffortControl } from "../session/chrome/ReasoningEffortControl";
 import { AttachmentTile } from "../session/composer/AttachmentTile";
-import { AttachImageControl } from "../session/composer/attachments/AttachImageControl";
-import { imageFilesFromClipboard } from "../session/composer/attachments/clipboard";
+import { AttachControl } from "../session/composer/attachments/AttachControl";
+import { filesFromClipboard } from "../session/composer/attachments/clipboard";
 import { ImagePickerInput } from "../session/composer/attachments/ImagePickerInput";
 import { type TextEditor, useAttachments } from "../session/composer/attachments/useAttachments";
 import { FileCompletionMenu } from "../session/composer/FileCompletionMenu";
 import { SkillEditor, type SkillEditorHandle, type SkillEditorValue } from "../session/composer/SkillEditor";
 import { SlashCompletionMenu } from "../session/composer/SlashCompletionMenu";
-import { maskSkillAtoms, patchSelectionText } from "../session/composer/skillDocument";
+import { maskSkillAtoms } from "../session/composer/skillDocument";
 import { resolveCompletionTokens, useFileCompletion } from "../session/composer/useFileCompletion";
 import { useSlashCompletion } from "../session/composer/useSlashCompletion";
 import {
@@ -117,12 +122,14 @@ import {
 } from "./spawnDefaults";
 import {
   applySpawnURL,
+  carryPendingShare,
   controllerDefaultDirectory,
   markModelChoice,
   reseedSpawnDirectory,
   type SpawnDraft,
   selectSpawnDirectory,
   spawnDraftsStore,
+  updateSpawnPrompt,
   useDraftField,
 } from "./spawnDrafts";
 import {
@@ -303,6 +310,11 @@ function SpawnForm({
   focused: boolean;
 }) {
   const client = useClient();
+  // The connection store outlives a render: its client and feature set update
+  // in place when the hub's handshake lands, so subscribing here is what makes
+  // the file gate flip without a remount.
+  const connectionClient = useConnectionStore((s) => s.client);
+  const connectionFileInput = useConnectionStore((s) => s.features?.fileInput);
   const toasts = useToasts();
   const advancedOwnerRef = useRef<HTMLDivElement>(null);
   const [source, setSource] = useDraftField(draft, "source");
@@ -737,6 +749,26 @@ function SpawnForm({
     return cancel;
   }, [client, draft, submittedSource]);
   const [busy, setBusy] = useDraftField(draft, "busy");
+  useIPhoneShare(focused && !busy ? "/new" : null, (id, text) => {
+    if (draft.busyRef.current) return;
+    const detachedShare = spawnDraftsStore.getState().detachedShare;
+    if (detachedShare?.id === id && detachedShare.cwd === draft.cwd && detachedShare.url === window.location.href)
+      return;
+    // Every project launcher shares the /new destination. A redelivery
+    // belongs to the draft that already accepted it, even while another is open.
+    for (const retained of spawnDraftsStore.getState().drafts.values()) {
+      if (retained.fields.getState().shareId === id) return;
+    }
+    const current = draft.fields.getState();
+    const prompt = mergeDraftText(current.prompt, text);
+    updatePrompt(prompt);
+    draft.fields.setState({
+      shareId: id,
+      shareText: text,
+      shareStart: prompt.length - text.length,
+      selectionRestoreRevision: current.selectionRestoreRevision + 1,
+    });
+  });
   // Loader's elapsed readout is pure-render (widgets/loader's own doc
   // comment - no internal timer, so it can't drift or fake liveness): the
   // caller owns the clock. busyStartedAt is stamped once, at the submit that
@@ -948,23 +980,7 @@ function SpawnForm({
 
   function updatePrompt(next: string): void {
     if (isCurrentDraft()) textRef.current = next;
-    const fields = draft.fields.getState();
-    const value = patchSelectionText(
-      {
-        text: fields.prompt,
-        skillNames: fields.skillNames,
-        commandNames: fields.commandNames,
-        mentions: fields.mentions,
-      },
-      next,
-    );
-    draft.fields.setState({
-      prompt: next,
-      skillNames: value.skillNames,
-      commandNames: value.commandNames ?? [],
-      mentions: value.mentions,
-      promptRevision: fields.promptRevision + 1,
-    });
+    updateSpawnPrompt(draft, next);
   }
 
   useLayoutEffect(() => {
@@ -1030,7 +1046,7 @@ function SpawnForm({
       const items = draft.attachments.getState().items;
       if (items.length === 0) return [];
       const activeMarkers = new Set(items.map((item) => item.marker));
-      return markerRanges(maskedText).filter((range) => activeMarkers.has(range.marker));
+      return attachmentMarkerRanges(maskedText).filter((range) => activeMarkers.has(range.marker));
     },
     [draft.attachments],
   );
@@ -2089,6 +2105,9 @@ function SpawnForm({
   // The row and the dialog name the same destination, and the access summary
   // and its note read the same resolution, so each is derived once.
   const cwdText = cwd === "" ? "Choose a folder" : cwd;
+  function changeWorkingDirectory(path: string): void {
+    carryPendingShare(draft, setCwd(path));
+  }
   const accessValue =
     resolveStatus === "ready"
       ? (effectiveAccess?.label ?? (effectiveSandbox || "inherited"))
@@ -2286,7 +2305,7 @@ function SpawnForm({
   }
 
   function handlePaste(event: React.ClipboardEvent<HTMLDivElement>): void {
-    const files = imageFilesFromClipboard(event.clipboardData);
+    const files = filesFromClipboard(event.clipboardData);
     if (files.length > 0) attachments.ingestFiles(files, (message) => toasts.push("error", message));
   }
 
@@ -2320,7 +2339,29 @@ function SpawnForm({
         })()
       : null;
 
-  async function doSpawn(submittedPromptRevision: number, ownsLaunchView: () => boolean): Promise<void> {
+  function captureLaunchPrompt() {
+    const { promptRevision, shareId, shareText, shareStart } = draft.fields.getState();
+    const containsShare =
+      shareText !== null &&
+      shareStart !== null &&
+      prompt.slice(shareStart, shareStart + shareText.length) === shareText;
+    // Snapshot settled attachments and their tile keys together with the prompt
+    // before directory preflight or creation awaits, so anything staged during
+    // the wait stays in the draft rather than riding the earlier launch.
+    const submittedAttachments = attachments.toInputAttachments();
+    const submittedMarkers = new Set(submittedAttachments.map((item) => attachmentMarkerKey(item.kind, item.marker)));
+    return {
+      revision: promptRevision,
+      shareId: containsShare ? shareId : null,
+      attachments: submittedAttachments,
+      submittedMarkers,
+    };
+  }
+
+  async function doSpawn(
+    submission: ReturnType<typeof captureLaunchPrompt>,
+    ownsLaunchView: () => boolean,
+  ): Promise<void> {
     if (pluginSelectionBlocked) {
       finishBusy();
       return;
@@ -2348,7 +2389,10 @@ function SpawnForm({
     // into the start call under the chips, which keeps floor §1.11
     // precedence (explicit slash value wins over ambient form state).
     const builtinMatch =
-      pluginSelectionSupported && attachments.items.length === 0 && skillNames.length === 0 && commandNames.length === 0
+      pluginSelectionSupported &&
+      submission.attachments.length === 0 &&
+      skillNames.length === 0 &&
+      commandNames.length === 0
         ? matchBuiltinInvocation(prompt, spawnBuiltinCommands())
         : null;
     // Launch-scalar overrides carried by a matched /model or /reasoning-effort
@@ -2392,18 +2436,13 @@ function SpawnForm({
       model: slashScalars?.model ?? resolved.model,
       reasoningEffort: slashScalars?.reasoningEffort ?? resolved.reasoningEffort,
     };
-    // Snapshot before the await (mirrors Composer.tsx's submitAction) so an
-    // attachment staged WHILE this request is in flight isn't in the set
-    // clearSubmitted removes below - it survives untouched, same contract
-    // useAttachments.ts documents for the composer.
-    const submittedMarkers = new Set(attachments.items.map((item) => item.marker));
     const spawnReq: SpawnRequest = {
       cwd,
       // A matched builtin is consumed: its invocation text is stripped so the
       // session starts dormant/configured rather than with a literal slash
       // line as its first turn. Anything else spawns verbatim.
       prompt: builtinMatch ? "" : prompt,
-      attachments: attachments.toInputAttachments(),
+      attachments: submission.attachments,
       skillNames,
       commandNames,
       mentions,
@@ -2444,10 +2483,28 @@ function SpawnForm({
         ...(clientMutationId ? { clientMutationId } : {}),
       }));
     } catch (err) {
+      // The wire boundary refused the staging itself (a cap the tiles grew
+      // past, bytes that never arrived). The draft is kept and the reason is
+      // said plainly; this is not a start failure the hub might have accepted.
+      if (err instanceof HydrationError) {
+        toasts.push("error", "Attachments can't be sent: remove some and try again.", "attachment-hydration");
+        finishBusy();
+        return;
+      }
       reportStartFailure(err, { startDispatched: true, retryablePendingStart: clientMutationId !== undefined });
       return;
     }
-    draft.fields.setState({ pendingStart: null });
+    // A launch draft lives only in this document. Its App Group file protects
+    // the prompt until the person starts the session and the hub accepts it.
+    const submittedShareId = builtinMatch ? null : submission.shareId;
+    if (submittedShareId) tellIPhoneHost({ type: "sharePlaced", path: "/new", id: submittedShareId });
+    const completed = draft.fields.getState();
+    draft.fields.setState({
+      pendingStart: null,
+      ...(submittedShareId && completed.shareId === submittedShareId
+        ? { shareId: null, shareText: null, shareStart: null }
+        : {}),
+    });
     if (builtinMatch && builtinMatch.command.id === "goal") {
       // Post-start application runs AFTER navigation below: awaiting goal/set
       // here would hold the UI in "Starting…" for the RPC timeout on a
@@ -2479,10 +2536,10 @@ function SpawnForm({
     // user returns to it. Sticky defaults (harness/model/cwd/access
     // mode, floor §1.9-§1.10) are deliberately left untouched - only the
     // one-shot prompt/attachments reset.
-    if (draft.fields.getState().promptRevision === submittedPromptRevision) {
+    if (draft.fields.getState().promptRevision === submission.revision) {
       updatePrompt("");
     }
-    attachments.clearSubmitted(submittedMarkers);
+    attachments.clearSubmitted(submission.submittedMarkers);
     if (draft.fields.getState().pluginSelection === pluginSelection) {
       handlePluginSelectionChange({ mode: "default" });
     }
@@ -2530,8 +2587,12 @@ function SpawnForm({
     // start the session with memory on. Same reasoning as the disabled Start
     // button; this catches the ⌘/Ctrl+Enter chord.
     if (memoryOffHeld) return;
+    // A staged file this target cannot take must never ride the launch. The
+    // notice beside the draft says why; the chord reaches this function with
+    // no disabled control to stop it.
+    if (fileStartBlocked) return;
     if (attachments.hasPending) {
-      toasts.push("error", "Image attachment is still processing.");
+      toasts.push("error", "Attachment is still processing.");
       return;
     }
     // A blank prompt is NOT an error: it starts a dormant session, which is
@@ -2540,7 +2601,7 @@ function SpawnForm({
     // (cmd/evener-hub/app_threadlifecycle.go), so the session is created and
     // simply waits for its first prompt in the session composer.
     startBusy();
-    const submittedPromptRevision = draft.fields.getState().promptRevision;
+    const submission = captureLaunchPrompt();
     const ownsLaunchView = captureLaunchView();
     try {
       // The working-directory preflight is host-scoped (component 07b):
@@ -2565,7 +2626,7 @@ function SpawnForm({
         finishBusy();
         return;
       }
-      await doSpawn(submittedPromptRevision, ownsLaunchView);
+      await doSpawn(submission, ownsLaunchView);
     } catch (err) {
       reportStartFailure(err, { startDispatched: false, retryablePendingStart: false });
     }
@@ -2601,11 +2662,11 @@ function SpawnForm({
     // stack toasts).
     if (hostCatalogPending || modelHostPending) return;
     startBusy();
-    const submittedPromptRevision = draft.fields.getState().promptRevision;
+    const submission = captureLaunchPrompt();
     const ownsLaunchView = captureLaunchView();
     try {
       await withLaunchConfig(submittedSource, (config) => config.createDirectory(path));
-      await doSpawn(submittedPromptRevision, ownsLaunchView);
+      await doSpawn(submission, ownsLaunchView);
     } catch (err) {
       reportStartFailure(err, { startDispatched: false, retryablePendingStart: false });
     } finally {
@@ -2642,11 +2703,24 @@ function SpawnForm({
   // unoffering host's schema.
   const memoryOffHeld = memoryChoiceOff && !memoryOfferConfirmed;
   const memoryOffUnoffered = memoryOffHeld && schemaHostSettled === submittedSource;
+  // Files are opt-in end to end: this controller's handshake, the selected
+  // host's own catalog answer, and the selected harness must all say the start
+  // path takes {type:"file"} items. Anything less holds Start - for a local and
+  // a remote launch alike - and the staged files stay in the draft.
+  const selectedHarness = harnesses.find((candidate) => candidate.id === (harness || "evener"));
+  const carriesFiles = attachments.items.some((item) => (item.kind ?? "image") === "file");
+  const controllerFileInput =
+    ((connectionClient === client ? connectionFileInput : undefined) ??
+      client?.initializeResult?.features?.fileInput) === true;
+  const canStartWithFiles =
+    controllerFileInput && harnessesHostSettled === submittedSource && selectedHarness?.fileInput === true;
+  const fileStartBlocked = carriesFiles && !canStartWithFiles;
   const startBlocked =
     busy ||
     (modelRequired && slashModelBootstrap === null) ||
     providerRequired ||
     pluginSelectionBlocked ||
+    fileStartBlocked ||
     hostCatalogPending ||
     modelHostPending ||
     memoryOffHeld;
@@ -2661,13 +2735,15 @@ function SpawnForm({
             ? "Waiting for the host to answer; Start is available when it does."
             : pluginSelectionBlocked
               ? "Resolve the plugin selection to start."
-              : memoryOffHeld
-                ? memoryOffUnoffered
-                  ? "The chosen host can't turn memory off for this session. Clear the Memory choice to start."
-                  : "Waiting for the host to answer; Start is available when it does."
-                : hostCatalogPending || modelHostPending
-                  ? "Waiting for the host to answer; Start is available when it does."
-                  : undefined;
+              : fileStartBlocked
+                ? "This session can't take file attachments. Remove them to start."
+                : memoryOffHeld
+                  ? memoryOffUnoffered
+                    ? "The chosen host can't turn memory off for this session. Clear the Memory choice to start."
+                    : "Waiting for the host to answer; Start is available when it does."
+                  : hostCatalogPending || modelHostPending
+                    ? "Waiting for the host to answer; Start is available when it does."
+                    : undefined;
   const cwdSplit = cwd ? splitDirectoryPath(cwd) : null;
   const customHarnessLabel =
     harness !== "" && harness !== "evener"
@@ -2819,14 +2895,7 @@ function SpawnForm({
                   }
                   onChange={(value: SkillEditorValue, caret, meta) => {
                     textRef.current = value.text;
-                    const fields = draft.fields.getState();
-                    draft.fields.setState({
-                      prompt: value.text,
-                      skillNames: value.skillNames,
-                      commandNames: value.commandNames ?? [],
-                      mentions: value.mentions,
-                      promptRevision: fields.promptRevision + 1,
-                    });
+                    updateSpawnPrompt(draft, value, meta?.replacedRange);
                     const masked = maskSkillAtoms(value);
                     const tokens = resolveCompletionTokens(
                       masked,
@@ -2883,7 +2952,7 @@ function SpawnForm({
                    (ModelSwitchTrigger) and the same StatusRow quiet-effort
                    recipe rather than a bespoke boxed variant below the card. */
                 <div className={CLASS.leading}>
-                  <AttachImageControl inputRef={fileInputRef} testId="spawn-attach" />
+                  <AttachControl inputRef={fileInputRef} testId="spawn-attach" />
                   {/* The label follows the same rules the old desktop field's
                       did - the required-choice word when the hub has confirmed
                       no default (kata xgk8), otherwise the chosen model, the
@@ -2932,6 +3001,7 @@ function SpawnForm({
                     variant="primary"
                     size="xs"
                     data-testid="spawn-submit"
+                    data-compact-action={busy ? undefined : ""}
                     aria-label="Start"
                     icon={busy ? undefined : <SendIcon />}
                     onClick={() => void handleSpawn()}
@@ -2948,10 +3018,16 @@ function SpawnForm({
             />
           </Dropzone>
         </div>
-        {startBlockedReason !== undefined && (
+        {startBlockedReason !== undefined && !fileStartBlocked && (
           <p className={CLASS.startReason} data-testid="spawn-start-reason">
             {startBlockedReason}
           </p>
+        )}
+        {fileStartBlocked && (
+          <InlineNotice tone="danger" live="off" data-testid="spawn-file-unsupported">
+            Files can't be attached to a session on this target. Remove them to start, or choose a host and harness that
+            accept files.
+          </InlineNotice>
         )}
 
         {/* The same AttachmentTile the session composer draws (kata kbg7):
@@ -2963,7 +3039,11 @@ function SpawnForm({
         {attachments.items.length > 0 && (
           <div className={CLASS.attachments} data-testid="spawn-attachments">
             {attachments.items.map((item) => (
-              <AttachmentTile key={item.marker} item={item} onRemove={() => attachments.removeItem(item.marker)} />
+              <AttachmentTile
+                key={item.marker}
+                item={item}
+                onRemove={() => attachments.removeItem(item.marker, item.kind)}
+              />
             ))}
           </div>
         )}
@@ -3023,7 +3103,7 @@ function SpawnForm({
             harnessOptions={harnessOptions}
             onHarnessChange={handleHarnessChange}
             cwd={cwd}
-            onCwdChange={setCwd}
+            onCwdChange={changeWorkingDirectory}
             complete={complete}
             validatePath={validatePath}
             createDirectory={createDirectory}
@@ -3158,7 +3238,7 @@ function SpawnForm({
                 validatePath={validatePath}
                 createDirectory={createDirectory}
                 onPick={(path) => {
-                  setCwd(path);
+                  changeWorkingDirectory(path);
                   commitLastWorkingDir(path);
                   closeCwdPicker();
                 }}

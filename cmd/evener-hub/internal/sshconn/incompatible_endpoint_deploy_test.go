@@ -26,7 +26,7 @@ func TestIncompatibleDeployRequiresRealEndpointEvidence(t *testing.T) {
 			base := fr.runFn
 			reads, writes, lifecycle := 0, 0, 0
 			fr.runFn = func(ctx context.Context, argv []string, in io.Reader) ([]byte, error) {
-				remote := strings.Join(argv[12:], " ")
+				remote := sshRemoteCommand(argv)
 				if strings.Contains(remote, "cat >") {
 					writes++
 				}
@@ -37,7 +37,7 @@ func TestIncompatibleDeployRequiresRealEndpointEvidence(t *testing.T) {
 					reads++
 					switch mode {
 					case "missing-command":
-						return []byte("unknown command: endpoint"), &RunError{Err: exitStatus(t, 127)}
+						return []byte("[hub] unexpected arguments: endpoint --json\n"), &RunError{Err: exitStatus(t, 1)}
 					case "command-failed":
 						return nil, &RunError{Err: exitStatus(t, 2)}
 					case "malformed":
@@ -82,7 +82,7 @@ func TestIncompatibleDeployRequiresRealEndpointEvidence(t *testing.T) {
 			} else {
 				want, terminal := ErrEndpointMigration, true
 				switch mode {
-				case "missing-command", "command-failed":
+				case "command-failed":
 					want, terminal = ErrSSHStart, false
 				case "malformed":
 					want = ErrPreflightDecode

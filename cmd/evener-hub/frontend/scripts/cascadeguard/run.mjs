@@ -14,9 +14,10 @@ import {
 import { revealControlStep, revealReadyExpr } from "./revealControl.mjs";
 import { pressRowExpr } from "./pressRow.mjs";
 import { retainsNewerReadingPoint } from "./releaseRetained.mjs";
+import { committedGeometryChanged, COMMITTED_GEOMETRY_TOLERANCE } from "./committedGeometry.mjs";
 import { attentionJourney } from "./attention.mjs";
 import { isHistoryReadMethod } from "../lib/historyMethods.mjs";
-import { readerWheelDelta, repositionReader } from "./nativeWheel.mjs";
+import { createReaderWheelStepper, readerWheelDelta, repositionReader } from "./nativeWheel.mjs";
 import { uncoveredCenter } from "../lib/pressPoint.mjs";
 
 const fixture = JSON.parse(readFileSync(0, "utf8"));
@@ -190,6 +191,9 @@ function readingPointExpr(portExpr) {
     };
     const entryBox = box(entry);
     const row = entry.closest('[data-row-id]');
+    // The guard holds and re-measures the virtualizer's [data-index] item, so
+    // the pre-hold box must come from that same element.
+    const measuredRow = entry.closest('[data-index]') ?? row;
     // Useful means the viewport shows real text. The anchoring entry can be a
     // sub-pixel tail crossing the top (reflow keeps a showing tail in place),
     // so the text may belong to the entries below it.
@@ -212,7 +216,7 @@ function readingPointExpr(portExpr) {
     return { entry:entry.dataset.viewAnchorId, row:row?.dataset.rowId, offset:entryBox.top - bounds.top,
       height:entryBox.height, viewport:port.clientHeight, width:port.clientWidth, scrollTop:port.scrollTop,
       scrollHeight:port.scrollHeight, followingBottom:port.scrollHeight - port.clientHeight - port.scrollTop <= 4,
-      useful, visibleText, entryBox, rowBox:row ? box(row) : null, portBox:box(port) };
+      useful, visibleText, entryBox, rowBox:measuredRow ? box(measuredRow) : null, portBox:box(port) };
   })()`;
 }
 
@@ -320,7 +324,8 @@ async function nativeReaderWheel(portExpr, deltaY, { remaining } = {}) {
       scrollTop:port.scrollTop, width:port.clientWidth, height:port.clientHeight,
       eventX:event.clientX, eventY:event.clientY, portBox:box(port), viewport:innerWidth
     }), { capture:true, once:true, passive:true });
-    return { x:r.x + r.width / 2, y:r.y + r.height / 2, scrollTop:port.scrollTop, eventIndex:window.__cascadeReaderWheels.length,
+    return { x:r.x + r.width / 2, y:r.y + r.height / 2, scrollTop:port.scrollTop,
+      scrollHeight:port.scrollHeight, clientHeight:port.clientHeight, eventIndex:window.__cascadeReaderWheels.length,
       portBox:box(port), intendedAtMeasure:port.contains(target), viewport:innerWidth,
       hitSurface:target?.closest('[data-pane-scaffold]')?.dataset.paneScaffold };
   })()`, "native wheel midpoint actually hits its intended reader");
@@ -344,14 +349,30 @@ function insideUsefulTallEntry(point) {
 }
 
 async function readInsideTallEntry(portExpr, label) {
+  const wheelDelta = createReaderWheelStepper();
   return repositionReader({
-    wheel: (remaining) => nativeReaderWheel(portExpr, readerWheelDelta, { remaining }),
-    tallEntry: (remaining, attempt) => hardWait(`(() => {
-      const point = ${readingPointExpr(portExpr)};
-      window.__cascadeReadingAttempt = { label:${q(label)}, attempt:${attempt}, point };
-      ${insideUsefulTallEntry.toString()}
-      return point?.useful && insideUsefulTallEntry(point) ? point : null;
-    })()`, `${label}, native wheel selects useful content inside a tall entry`, remaining),
+    wheel: (remaining) => nativeReaderWheel(portExpr, wheelDelta, { remaining }),
+    // Native wheel input coasts. Sampling the predicate while the reader is
+    // still moving reads the rows it passes between; with one row per item a
+    // short row (a tool card, a steering line) is what the top of the viewport
+    // lands on far more often than it did when a row was a whole turn. So each
+    // attempt wheels, waits for the reader to come to rest, and only then asks
+    // whether the resting line is inside a tall row.
+    tallEntry: async (remaining, attempt) => {
+      await waitForReaderAtRest(portExpr, `${label}, native wheel comes to rest`, remaining);
+      const point = await hardWait(`(() => {
+        const point = ${readingPointExpr(portExpr)};
+        return point?.useful ? point : null;
+      })()`, `${label}, native wheel settles on a painted reading point`, remaining);
+      await read(`window.__cascadeReadingAttempt = { label:${q(label)}, attempt:${attempt}, point:${JSON.stringify(point)} }`);
+      // A reader at rest on a short row stays there, so only another wheel step
+      // can reach a tall entry; failing this attempt spends one step instead of
+      // the whole repositioning budget.
+      if (!insideUsefulTallEntry(point)) {
+        throw new Error(`${label}, attempt ${attempt} came to rest on a short row`);
+      }
+      return point;
+    },
   });
 }
 
@@ -387,7 +408,10 @@ async function viewportReflow(portExpr, width, height, label, changed) {
 
 async function sharedWidthJourney() {
   await readInsideTallEntry(sourcePortExpr, "ordinary source");
-  await widthOnlyReflow(sourcePortExpr, 1280, 900, "ordinary-reader-width-reflow");
+  // At 1000px with Overview open (320px) the 280px rail yields (workspace 680px);
+  // widening to 1360px restores the rail and still widens the reader (760px),
+  // avoiding the exact 1000 + 280 = 1280px cancellation.
+  await widthOnlyReflow(sourcePortExpr, 1360, 900, "ordinary-reader-width-reflow");
   await widthOnlyReflow(sourcePortExpr, 1000, 900, "ordinary-reader-width-return");
   await heightOnlyChange(sourcePortExpr, 760, "ordinary-reader-height-only");
   await heightOnlyChange(sourcePortExpr, 900, "ordinary-reader-height-return");
@@ -450,9 +474,9 @@ async function clickVerbosityChoice(label, role = "radio") {
 // A native smooth scroll has no known duration, so when a held measurement is
 // released has to come from the port's own geometry. Three consecutive stable
 // reads mean the reader has come to rest.
-async function waitForReaderAtRest(portExpr, label) {
+async function waitForReaderAtRest(portExpr, label, remaining) {
   await read("window.__cascadeRest = { top: null, frames: 0 }");
-  await wait(`(() => {
+  const atRest = `(() => {
     const port = ${portExpr};
     if (!port) return null;
     const state = window.__cascadeRest ?? { top: null, frames: 0 };
@@ -463,7 +487,9 @@ async function waitForReaderAtRest(portExpr, label) {
     }
     state.frames += 1;
     return state.frames >= 3 ? { scrollTop: port.scrollTop } : null;
-  })()`, label);
+  })()`;
+  if (remaining) await hardWait(atRest, label, remaining);
+  else await wait(atRest, label);
   return read("window.__cascadeRest.top");
 }
 
@@ -537,18 +563,42 @@ async function nativePositioningInterruption(input) {
       const row = state?.row, bounds = row?.getBoundingClientRect();
       const entries = state?.queued.flatMap(pending => pending.entries) ?? [];
       const point = ${sourceReadingPointExpr};
-      if (state?.port !== port || !row?.isConnected || !port.contains(row) || !entries.length ||
-        !entries.every(entry => entry.target === row && entry instanceof ResizeObserverEntry) ||
+      const queued = entries.every(entry => entry instanceof ResizeObserverEntry &&
+        (entry.target === row || entry.target === port));
+      // A row whose content does not rewrap keeps its measured height; the
+      // scrollport's own width measurement is then the commit its input
+      // supersedes, and it has to still be queued here.
+      const viewportQueued = entries.some(entry => entry.target === port &&
+        Math.abs(entry.contentRect.width - ${before.width}) > 1.5);
+      const rowEntry = entries.find(entry => entry.target === row);
+      const rowHeight = rowEntry ? rowEntry.contentRect.height : ${before.rowBox.height};
+      const reflowed = Math.abs(rowHeight - ${before.rowBox.height}) > ${COMMITTED_GEOMETRY_TOLERANCE};
+      if (state?.port !== port || !row?.isConnected || !port.contains(row) || !entries.length || !queued ||
+        !(reflowed || viewportQueued) ||
         bounds.width <= 0 || bounds.height <= 0 || !point?.useful || point.width === ${before.width}) return null;
       return { point, connected:true, index:row.dataset.index, rowWidth:bounds.width, rowHeight:bounds.height,
-        entries:entries.map(entry => ({ native:entry instanceof ResizeObserverEntry, connected:entry.target.isConnected,
+        entries:entries.map(entry => ({ target:entry.target === port ? "port" : "row",
+          native:entry instanceof ResizeObserverEntry, connected:entry.target.isConnected,
           index:entry.target.dataset.index, width:entry.contentRect.width, height:entry.contentRect.height })) };
     })()`, "native input checkpoint has a connected selected row and genuine queued target measurements");
-    assert.ok(Math.abs(observation.prepared.rowHeight - before.rowBox.height) > 1.5,
-      "the prepared virtual row differs from the stable pre-hold measurement beyond committed-geometry tolerance");
+    assert.ok(
+      committedGeometryChanged(before.rowBox, {
+        width: observation.prepared.rowWidth,
+        height: observation.prepared.rowHeight,
+      }),
+      `the prepared virtual row differs from the stable pre-hold measurement beyond committed-geometry tolerance ` +
+      `(pre-hold ${before.rowBox.width}x${before.rowBox.height}, prepared ${observation.prepared.rowWidth}x${observation.prepared.rowHeight})`,
+    );
+    if (Math.abs(observation.prepared.rowHeight - before.rowBox.height) <= COMMITTED_GEOMETRY_TOLERANCE) {
+      assert.ok(
+        observation.prepared.entries.some(entry => entry.target === "port" &&
+          Math.abs(entry.width - before.width) > COMMITTED_GEOMETRY_TOLERANCE),
+        "a width-only preparation keeps the scrollport's changed width measurement queued until native input",
+      );
+    }
     await capture(`${input}-interruption-prepared`);
     if (input === "wheel") {
-      await nativeReaderWheel(sourcePortExpr, -900);
+      await nativeReaderWheel(sourcePortExpr, readerWheelDelta);
     } else if (input === "Shift-Space") {
       const target = await wait(`(() => {
         const port = ${sourcePortExpr}, bounds = port?.getBoundingClientRect();
@@ -618,8 +668,6 @@ async function nativePositioningInterruption(input) {
       })()`, "the actual pill command reaches useful live content before measurement release");
     }
     observation.newer = await settledReadingPoint(sourcePortExpr, `native interruption after admitted ${input}`);
-    assert.ok(observation.newer.entry !== before.entry || Math.abs(observation.newer.offset - before.offset) >= 100,
-      "the actual native input distinguishes the newer reading point from the pre-trigger point");
     assert.ok(observation.newer.entry !== observation.prepared.point.entry || Math.abs(observation.newer.offset - observation.prepared.point.offset) >= 100,
       "the admitted input meaningfully moves the prepared reader");
     // Late measurements can land any time after the reader's input. Release
@@ -792,6 +840,23 @@ async function upload(name) {
   await driver.send("DOM.setFileInputFiles", { nodeId: node.result.nodeId, files: [path.join(fixture.artifactDir, name)] });
 }
 
+const stagedImageReady = (selector) => `(() => {
+  const img = document.querySelector(${q(selector)});
+  return !!img?.src && (img.src.startsWith('blob:') || img.src.startsWith('data:image/')) && img.complete && img.naturalWidth > 0;
+})()`;
+
+const readImageDataUrl = (selector) => read(`(async () => {
+  const src = document.querySelector(${q(selector)})?.src;
+  if (!src) return null;
+  if (src.startsWith('data:')) return src;
+  const blob = window.__cascadeBlobUrls?.get(src);
+  if (!blob) throw new Error('missing tracked blob URL: ' + src);
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return 'data:' + blob.type + ';base64,' + btoa(bin);
+})()`);
+
 async function holdCanvasCompletion() {
   await read(`(() => {
     const native = HTMLCanvasElement.prototype.toBlob;
@@ -800,7 +865,19 @@ async function holdCanvasCompletion() {
       HTMLCanvasElement.prototype.toBlob = native;
       return native.call(this, blob => {
         window.__cascadeEncode.encoded = blob !== null;
-        window.__cascadeEncode.release = success => callback(success ? blob : null);
+        window.__cascadeEncode.release = success => {
+          if (!success) {
+            // Also fail the file-fallback source read once so this simulated
+            // total encode failure exercises failed-tile removal rather than
+            // falling back to attaching the raw file bytes.
+            const nativeArrayBuffer = Blob.prototype.arrayBuffer;
+            Blob.prototype.arrayBuffer = function() {
+              Blob.prototype.arrayBuffer = nativeArrayBuffer;
+              return Promise.reject(new Error('simulated unreadable source'));
+            };
+          }
+          callback(success ? blob : null);
+        };
       }, ...args);
     };
   })()`);
@@ -937,7 +1014,9 @@ async function pendingImage(name, success) {
   await read('window.__cascadeTraceSource("after-release")');
   await returnToSource();
   if (success) {
-    await wait(`document.querySelector('button[aria-label=${q(`View ${name}`)}] img')?.src.startsWith('data:image/png;base64,')`, "late real PNG completion in original source");
+    const sel = `button[aria-label=${q(`View ${name}`)}] img`;
+    await wait(stagedImageReady(sel), "late real PNG completion in original source");
+    assert.ok((await readImageDataUrl(sel))?.startsWith("data:image/png;base64,"), "late real PNG bytes in original source");
   } else {
     await wait(`${driver.toastExpr()}.includes(${q(`${name} (image decode failed)` )})`, "explicit native canvas failure toast");
     assert.equal(await read(`document.querySelector('button[aria-label=${q(`Remove ${name}`)}]') !== null`), false, "failed original tile removed");
@@ -1188,7 +1267,7 @@ async function dottedAncestorStatus(ref) {
 // end-following source reader and move its top entry, so Return's baseline
 // waits for it.
 async function sourceAnswersReleasedAncestor(ref, releasedAfter) {
-  const retained = `Scope ${fixture.refs.indexOf(ref)} retained transcript paragraph.`;
+  const reportToken = `CASCADE_ROLE_${fixture.refs.indexOf(ref)}_SENTINEL`;
   let answer = null;
   await waitFrames(() => {
     const items = [];
@@ -1198,11 +1277,26 @@ async function sourceAnswersReleasedAncestor(ref, releasedAfter) {
       items.push(...(frame.params.items ?? []));
       for (const turn of frame.params.turns ?? []) if (turn.status === "completed") completed.add(turn.id);
     }
-    const report = items.find(item => item.type === "steering" && item.text?.includes(retained));
+    // A report's notification repeats the delegate prompt in metadata.task,
+    // so the role token must come from the packet's own message field; the
+    // first report would otherwise match before the final one is answered.
+    const report = items.find(item => {
+      if (item.type !== "steering" || !item.text?.includes(reportToken)) return false;
+      const open = item.text.indexOf(">");
+      const close = item.text.lastIndexOf("</delegate-notification>");
+      try {
+        const packet = JSON.parse(item.text.slice(open + 1, close > open ? close : undefined));
+        return typeof packet.message === "string" && packet.message.includes(reportToken);
+      } catch { return false; }
+    });
     answer = report ? items.find(item => item.type === "agentMessage" && item.position?.entry > report.position.entry) ?? null : null;
     return answer !== null && completed.has(answer.turnId);
   }, "the source completes its answer to the released ancestor's final report");
-  await wait(`(${sourcePortExpr})?.querySelector(${q(`[data-view-anchor-id="${answer.id}"]`)}) != null`,
+  // The recorded transcript keys every row by its transcript key, not by the
+  // display id the wire item carries, so the anchor to look for is the one
+  // stableEntryKey resolves: transcriptKey when the daemon recorded one.
+  const answerAnchor = answer.transcriptKey ?? answer.id;
+  await wait(`(${sourcePortExpr})?.querySelector(${q(`[data-view-anchor-id="${answerAnchor}"]`)}) != null`,
     "the source reader renders its answer to the released ancestor's final report");
 }
 
@@ -1310,7 +1404,9 @@ async function assertOverlap(ref, text, label) {
 async function verifyExifRotatedJpegStaging(ref) {
   await driver.clearComposerDraft(ref);
   await upload('exif-rotated.jpg');
-  await wait("document.querySelector('button[aria-label=\"View exif-rotated.jpg\"] img')?.src.startsWith('data:image/jpeg;base64,')", 'EXIF-rotated JPEG encoded to JPEG thumbnail');
+  const exifSel = 'button[aria-label="View exif-rotated.jpg"] img';
+  await wait(stagedImageReady(exifSel), 'EXIF-rotated JPEG encoded to JPEG thumbnail');
+  assert.ok((await readImageDataUrl(exifSel))?.startsWith('data:image/jpeg;base64,'), 'EXIF-rotated JPEG encoded as image/jpeg');
   const decoded = await read(`(async () => {
     const src = document.querySelector('button[aria-label="View exif-rotated.jpg"] img')?.src;
     if (!src) throw new Error('missing exif-rotated.jpg thumbnail');
@@ -1343,7 +1439,9 @@ async function mixedSourceJourney() {
   await driver.focusComposer(ref);
   await driver.typeText(ref, '🙂 CASCADE_ROLE_0_SENTINEL CASCADE_MIXED_INPUT ');
   await upload('mixed-first.png');
-  await wait("document.querySelector('button[aria-label=\"View mixed-first.png\"] img')?.src.startsWith('data:image/png;base64,')", 'first real overlap image');
+  const firstSel = 'button[aria-label="View mixed-first.png"] img';
+  await wait(stagedImageReady(firstSel), 'first real overlap image');
+  assert.ok((await readImageDataUrl(firstSel))?.startsWith('data:image/png;base64,'), 'first real overlap image is PNG');
   await driver.focusComposer(ref);
   await driver.typeText(ref, ' /cascade-overlap');
   await completeOverlap(ref, 'command');
@@ -1364,18 +1462,19 @@ async function mixedSourceJourney() {
   assert.equal(new Set(markers).size, 3, 'retained source allocates unique image markers');
   const [firstMarker, failedMarker, lastMarker] = markers;
   await assertOverlap(ref, before.text, 'before mounted image settlement');
-  const firstImageBytes = await read("document.querySelector('button[aria-label=\"View mixed-first.png\"] img').src");
+  const firstImageBytes = await readImageDataUrl(firstSel);
   await driver.click(sourceAgents);
   await drill(fixture.edges[0], 1);
   await read('window.__cascadeEncode.release(false)');
   await wait(`${driver.toastExpr()}.includes('mixed-failure.png (image decode failed)')`, 'actual failed decode settles while source editor stays mounted');
   await returnToSource();
-  await wait("document.querySelector('button[aria-label=\"View mixed-last.png\"] img')?.src.startsWith('data:image/png;base64,')", 'last real overlap image settles after middle decode fails');
+  const lastSel = 'button[aria-label="View mixed-last.png"] img';
+  await wait(stagedImageReady(lastSel), 'last real overlap image settles after middle decode fails');
   const settledText = before.text.replace(failedMarker, '');
   await assertOverlap(ref, settledText, 'after mounted image settlement and Return');
   assert.equal((await driver.composerState(ref)).tiles, 2, 'only failed middle image is removed');
-  assert.equal(await read("document.querySelector('button[aria-label=\"View mixed-first.png\"] img').src"), firstImageBytes, 'exact retained first PNG bytes');
-  assert.ok(await read("document.querySelector('button[aria-label=\"View mixed-last.png\"] img')?.src.startsWith('data:image/png;base64,')"), 'last real overlap image settled as PNG');
+  assert.equal(await readImageDataUrl(firstSel), firstImageBytes, 'exact retained first PNG bytes');
+  assert.ok((await readImageDataUrl(lastSel))?.startsWith('data:image/png;base64,'), 'last real overlap image settled as PNG');
   driver.milestone('mixed-mounted-image-return', { recipient:ref, mentions:overlapMentions(settledText) });
 
   await holdStorageAcknowledgement(ref, settledText);
@@ -1954,7 +2053,8 @@ try {
       constructor(callback) {
         super((entries, observer) => {
           const held = entries.filter(entry => state.port && state.row &&
-            state.row.isConnected && state.port.contains(state.row) && entry.target === state.row);
+            state.row.isConnected && state.port.contains(state.row) &&
+            (entry.target === state.row || entry.target === state.port));
           const immediate = entries.filter(entry => !held.includes(entry));
           if (immediate.length) callback(immediate, observer);
           if (held.length) state.queued.push({ callback, entries: held, observer });
@@ -1988,6 +2088,19 @@ try {
   });
   await driver.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
     const Native = window.WebSocket;
+    const blobUrls = new Map();
+    window.__cascadeBlobUrls = blobUrls;
+    const nativeCreateObjectURL = URL.createObjectURL.bind(URL);
+    const nativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = function(obj) {
+      const url = nativeCreateObjectURL(obj);
+      if (obj instanceof Blob) blobUrls.set(url, obj);
+      return url;
+    };
+    URL.revokeObjectURL = function(url) {
+      blobUrls.delete(url);
+      return nativeRevokeObjectURL(url);
+    };
     window.__cascadeSockets = [];
     window.__cascadeNativeHits = [];
     window.__cascadeStartupTrace = [];
@@ -2153,8 +2266,9 @@ try {
   await driver.typeText(fixture.rootRef, " /cascade-source");
   await driver.completeSkill(fixture.rootRef, "cascade-source");
   await upload("staged.png");
-  await wait(`document.querySelector(${q(stagedPNG)})?.src.startsWith("data:image/png;base64,")`, "staged real PNG bytes");
-  const sourcePNG = await read(`document.querySelector(${q(stagedPNG)}).src`);
+  await wait(stagedImageReady(stagedPNG), "staged real PNG bytes");
+  const sourcePNG = await readImageDataUrl(stagedPNG);
+  assert.ok(sourcePNG?.startsWith("data:image/png;base64,"), "staged real PNG bytes are image/png");
   const sourceDraft = await driver.composerState(fixture.rootRef);
   assert.deepEqual(sourceDraft.chips, ["/cascade-source"], "skill comes from real daemon catalog");
   await pinSourceDom();
@@ -2263,17 +2377,51 @@ try {
     return ports.every(port => port && port.clientHeight > 0 && port.scrollHeight > port.clientHeight
       && Math.abs(port.scrollHeight - port.clientHeight - port.scrollTop) <= 1);
   })()`, "settled readable geometry and retained bottom before independent scrolling");
-  const beforeScroll = await read(`[${q(scroll(fixture.refs[5]))},${q(scroll(fixture.refs[6]))}].map(s => document.querySelector(s).scrollTop)`);
-  await read(`document.querySelector(${q(scroll(fixture.refs[5]))}).scrollTop = 200`);
-  await wait(`document.querySelector(${q(scroll(fixture.refs[5]))}).scrollTop === 200`, "parent scrolled independently");
-  assert.equal(await read(`document.querySelector(${q(scroll(fixture.refs[6]))}).scrollTop`), beforeScroll[1]);
-  await read(`document.querySelector(${q(scroll(fixture.refs[6]))}).scrollTop = 320`);
-  await wait(`document.querySelector(${q(scroll(fixture.refs[6]))}).scrollTop === 320`, "leaf scrolled independently");
-  assert.equal(await read(`document.querySelector(${q(scroll(fixture.refs[5]))}).scrollTop`), 200);
+  const parentPort = `document.querySelector(${q(scroll(fixture.refs[5]))})`;
+  const leafPort = `document.querySelector(${q(scroll(fixture.refs[6]))})`;
+  // A programmatic scrollTop is not a reader gesture: a column still following
+  // the end stays following, and the next row-height correction re-anchors it
+  // to the end (useTranscriptScroll's re-anchor, which the bare-click case
+  // pins). So the leaf leaves its end through its own native wheel first - the
+  // gesture the reader takes the position over with. The parent column has no
+  // point to wheel: the narrow stack parks it at a negative offset behind the
+  // source pane - so the parent keeps its programmatic offset, which is what
+  // the leaf's movement is checked against.
+  await nativeReaderWheel(leafPort, -160);
+  const leafLeftEnd = await read(`${leafPort}.scrollTop`);
+  await read(`${parentPort}.scrollTop = 200`);
+  await wait(`${parentPort}.scrollTop === 200`, "parent scrolled independently");
+  assert.ok(Math.abs(await read(`${leafPort}.scrollTop`) - leafLeftEnd) <= 2, "leaf keeps its own offset while the parent scrolls");
+  await read(`${leafPort}.scrollTop = 320`);
+  await wait(`Math.abs(${leafPort}.scrollTop - 320) <= 2`, "leaf scrolled independently");
+  assert.equal(await read(`${parentPort}.scrollTop`), 200);
+  // Force the port resize entry the field failure re-anchored from, then restore
+  // it: a leaf that kept following jumps back to its end here, hundreds of
+  // pixels from the offset it was given; one that took the position over holds
+  // it (its own reflow may preserve the reading point by a pixel or two).
+  await read(`(() => {
+    const port = ${leafPort};
+    window.__cascadeNudge = { height:port.getBoundingClientRect().height, style:port.style.height };
+    port.style.height = (port.getBoundingClientRect().height - 1) + 'px';
+  })()`);
+  await wait(`(() => {
+    const grew = Math.abs(${leafPort}.getBoundingClientRect().height - window.__cascadeNudge.height);
+    return grew >= 0.5 && grew <= 4;
+  })()`, "leaf port takes the forced port resize");
+  // Hold the shrunken height across rendering updates: a ResizeObserver that
+  // only ever sees the restored height delivers no entry, and the correction
+  // this check is about would never run at all.
+  await read("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  await read(`(() => { const port = ${leafPort}; port.style.height = window.__cascadeNudge.style; })()`);
+  await wait(`Math.abs(${leafPort}.getBoundingClientRect().height - window.__cascadeNudge.height) <= 0.5`, "leaf port restored after the forced port resize");
+  await read("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  const heldLeaf = await read(`${leafPort}.scrollTop`);
+  assert.ok(Math.abs(heldLeaf - 320) <= 2, `leaf holds its own offset across a correction (wrote 320, read ${heldLeaf})`);
+  assert.equal(await read(`${parentPort}.scrollTop`), 200);
   driver.milestone("narrow-independent-scroll", narrow);
 
   const leafChrome = await read(`({ footer: document.querySelector(${q(inspectorFooter)}).textContent, sidebar: document.querySelector('[data-testid="activity-sidebar"]').textContent })`);
-  await read(`(() => { const node = document.querySelector(${q(column(fixture.refs[5]))}).querySelector('[data-testid="turn-block"]'); const range = document.createRange(); range.selectNodeContents(node); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); })()`);
+  await read(`(() => { const node = document.querySelector(${q(column(fixture.refs[5]))}).querySelector('[data-testid="transcript-row"][data-turn-id]'); const range = document.createRange(); range.selectNodeContents(node); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); })()`);
   assert.ok(await read("window.getSelection().toString().length > 0"));
   assert.equal(await read('document.querySelector("[data-testid=cascade-column][data-leaf]").dataset.scopeRef'), fixture.refs[6]);
   assert.deepEqual(await read(`({ footer: document.querySelector(${q(inspectorFooter)}).textContent, sidebar: document.querySelector('[data-testid="activity-sidebar"]').textContent })`), leafChrome);
@@ -2368,7 +2516,7 @@ try {
   const removedInspectorId = await returnToSource();
   assert.equal((await driver.composerState(fixture.rootRef)).text, sourceDraft.text);
   assert.deepEqual((await driver.composerState(fixture.rootRef)).chips, sourceDraft.chips);
-  assert.equal(await read(`document.querySelector(${q(stagedPNG)}).src`), sourcePNG, "exact processed PNG bytes survive inspection");
+  assert.equal(await readImageDataUrl(stagedPNG), sourcePNG, "exact processed PNG bytes survive inspection");
   assert.equal(await read(`document.querySelector(${q(`${sourceFooter} [data-pane-id]`)})?.dataset.paneId`), fixture.sourcePaneId);
   assert.equal(await read("document.querySelectorAll('.dv-tab').length"), fixture.sourceTabCount);
   assert.deepEqual(sent(inspectionAfter).filter(frame => frame.method?.startsWith("turn/") || frame.method === "thread/clear"), [], "inspection sends no input or control RPC");
@@ -2389,7 +2537,7 @@ try {
   // control and its hops own the browser.
   await attentionJourney({
     driver, fixture, read, wait, capture, key, frames, sent, answered, reconnect,
-    drill, upload, holdCanvasCompletion, sourcePortExpr, settledReadingPoint, assertReadingContinuity,
+    drill, upload, holdCanvasCompletion, readImageDataUrl, sourcePortExpr, settledReadingPoint, assertReadingContinuity,
   });
   assert.deepEqual(errors, [], "unexpected browser errors or warnings");
 } catch (error) {

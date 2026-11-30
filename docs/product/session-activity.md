@@ -3,10 +3,32 @@
 Session activity describes the delegates, shell jobs and watches owned by a
 conversation. The primary navigation rail reduces each navigation summary to a
 one-line status and title; its title HoverCard exposes the summary's project,
-host, branch, running-job, subagent, watch, pin-section, tier and age context.
+host, branch, model, running-job, subagent, watch, task progress (settled of
+total, plus the task in progress), session id, start time, pin-section, tier
+and age context.
 Those context rows remain a navigation-domain read. The card's status line is
 the exception: on a working row it reads that session's pulse from the
 hub-level [`evener/activity/read`](pulse-meter.md) while the card is open.
+While the card is open it reuses the session's `ThreadModel` from
+`threadsStore` (`threads` or `watchedThreads`) when the session is already open
+in a pane or watched by a delegate card, surfacing About's read-only goal,
+usage (context ring, cost, work time and tokens), working directory, model
+reasoning effort, Manager role, live session id and refreshed start time with
+zero additional RPCs. For an unopened online session, it calls the hub's
+non-subscribing `evener/thread/metadata/read` snapshot (without turns,
+overlays, or diagnostics) and holds the hydrated model only in local card state
+until the card closes, without starting a `thread/read` subscription or
+growing `threadsStore` watch state. An offline session, offline host, or failed
+metadata read (including `MethodNotFound` on older hubs) keeps its instant
+navigation rows and shows no error. The hover card always wraps the
+full session title untruncated while clamping long status intents and machine
+strings so enriched desktop cards fit inside the viewport. On short viewports
+(`max-height: 860px`), it trims secondary accounting and identity rows; on very
+short viewports (`max-height: 560px`, such as a landscape phone) it also trims
+goal, detail, the activity grid, project and pinned rows and tightens the
+status-intent clamp so the full title, status, context ring, branch, host,
+model with effort and updated time stay inside the viewport while Overview
+About retains full details.
 Hovering the title or focusing its tree row reveals that context; on a
 hoverless device, a long press on the title reveals it, and a tap activates the
 session. The card floats beside the sidebar, aligned with the row, with
@@ -242,7 +264,13 @@ existing delegate controller and journals. The
 carry that contract across local and remote boundaries. A remote reference
 cannot borrow a coincidentally named local session when its source is unavailable.
 Remote adapters qualify structural session refs and preserve opaque job transcript
-anchors such as `job:<id>`. A job's qualified `ownerRef` scopes its output actions;
+anchors such as `job:<id>`. A delegate launch or status result carries a
+structural child ref, so that `transcript_ref` is qualified and the payload is
+re-encoded with every field preserved. A send result prints the delegate's own
+reply ahead of its footer, so that reply text stays byte-for-byte; only a
+complete legacy `job_send_message` JSON receipt is translated, and in every
+send the qualified handle lives in the structured state. A job's qualified
+`ownerRef` scopes its output actions;
 the anchor is not a session routing ref.
 
 Jobs pages and summary job counts share one domain-owned eligibility rule:
@@ -1190,17 +1218,25 @@ cause an `evener/thread/*` activity read for every session in the navigation
 rail; the rail's open title card makes only its own one-ref pulse read, as
 described under [Navigation session status](#navigation-session-status).
 
-The session header carries Find in session beside Overview at every width (44px
-icon buttons below 900px, labeled controls on desktop). Opening Overview from
-the session header, navigation rail, or embedded session action menu opens the
-shared activity sidebar directly for that session (a newly inspected session
-opens on About; a revisited session keeps its last selected tab; an open
-inspection keeps its active tab while drilling; both desktop and mobile use the
-same underline tablist). The menu's
+The desktop session header carries Find in session alone, as the same icon-only
+secondary square as the closed Overview's Show chip. Below 900px the session
+header carries Find in session beside Overview as 44px icon buttons. Opening
+Overview from the navigation rail, an embedded session action menu, the desktop
+edge Show chip, or the phone session header's Overview action opens the shared
+activity sidebar directly for that session (a newly inspected session opens on
+About; a revisited session keeps its last selected tab; an open inspection keeps
+its active tab while drilling; both desktop and mobile use the same underline
+tablist). The menu's
 optional active count sums the subagents running at every depth and the
 session's own running jobs, only when both are known; watches and completed work
-are not part of that number. The sidebar's Jobs, Watches and Tasks tabs use
-session-scoped reads on both viewports, while About and Links use the shared
+are not part of that number. On desktop the sidebar's header carries a Hide
+Overview toggle using the trailing-panel symbol, and a closed sidebar offers the
+same symbol as a Show Overview chip at the shell's right edge, mirroring the
+navigation rail's Hide sidebar / Show sidebar pair. The phone uses the same Hide
+Overview control inside its full-screen Overview and has no edge chip; the phone
+header's trailing-panel Overview action remains its Show control. The
+sidebar's Jobs, Watches and Tasks tabs use session-scoped reads on both
+viewports, while About and Links use the shared
 session model on both desktop and mobile (About rendering the calm five-group
 details body with inline-editable Goal, and Links rendering saved session links
 with recency/grouped organization). The Agents tab and all Agents counts (the desktop pane's activity
@@ -1287,4 +1323,8 @@ archive path does not restore subagent or job/watch detail to navigation.
 
 When changing this boundary, update the [subsystem map](subsystems.md), public
 contracts, domain producers, routing tests and actual client lifetimes together.
-The APIs are useful independently of a particular panel or navigation layout.
+Preserve user-visible assertions when migrating an activity consumer to a new
+API, and verify recorded delegate outcomes in `agent/testdata/subagentwire`
+through the shared adapter and phone renderer. Paging tests must cover refresh
+and reconnect after loading multiple pages, including a visible row on a later
+page. The APIs are useful independently of a particular panel or navigation layout.

@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -16,7 +17,7 @@ import {
   useState,
 } from "react";
 import { useStore } from "zustand";
-import { chromeStore } from "../../shell/chromeStore";
+import { chromeStore, ReaderHeaderPinContext } from "../../shell/chromeStore";
 import { focusedSessionRef } from "../../shell/focusedSession";
 import { useOptionalNeedsYouController } from "../../shell/NeedsYouProvider";
 import { navigate, paneToURL, refParam } from "../../shell/routing";
@@ -66,11 +67,13 @@ import { useTranscriptScrollKeys } from "./transcript/flow/useTranscriptScrollKe
 import { HeldSteerAnnouncements } from "./transcript/messages/HeldSteerAnnouncements";
 import { PendingRowStack, useHeldSteerEpoch } from "./transcript/messages/PendingRowStack";
 import { SelectionQuote } from "./transcript/SelectionQuote";
+import { createStreamSettlementMap } from "./transcript/stableEntryKey";
 import {
   TranscriptBody,
   transcriptAnchorEntriesForRows,
   transcriptFirstRowIndexForTurn,
   transcriptRowsForProjection,
+  transcriptSeenDividerRowIndex,
   transcriptSourceTurnRowIndexesForRows,
 } from "./transcript/TranscriptBody";
 import { TranscriptDetailControl } from "./transcript/TranscriptDetailControl";
@@ -454,15 +457,44 @@ function LiveConversationBody({
     () => (model ? projector.project(model, displayConfig) : undefined),
     [projector, model, displayConfig],
   );
-  const renderRows = useMemo(() => (projection ? transcriptRowsForProjection(projection) : []), [projection]);
+  // The seen divider is its own row (transcriptRows.ts), so the boundary has
+  // to be known before the row list is built - and the same boundary the body
+  // is handed, or the list it scrolls to would not contain the marker.
+  const seenBoundary = useSeenDivider(ref, model);
+  const dividerTurnId = seenBoundary.dividerTurnId ?? undefined;
+  const renderRows = useMemo(
+    () => (projection ? transcriptRowsForProjection(projection, dividerTurnId) : []),
+    [projection, dividerTurnId],
+  );
   const anchorEntries = useMemo(() => transcriptAnchorEntriesForRows(renderRows), [renderRows]);
   const sourceTurnRowIndexes = useMemo(() => transcriptSourceTurnRowIndexesForRows(renderRows), [renderRows]);
+  // A capture made while a reply was streaming names the stream slot; the
+  // recorded reply it became is what the restored rows carry.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new session must start with a fresh settlement map even though the factory takes no arguments
+  const settlement = useMemo(() => createStreamSettlementMap(), [ref]);
+  const projectionEntries = useMemo(() => projection?.turns.flatMap((turn) => turn.entries) ?? [], [projection]);
+  // One reconcile per projection, shared with the body: its disclosure
+  // migrations are what a settled stream's expansion follows, and a second
+  // reconcile of the same map could only report an empty set.
+  const settlementMigrations = useMemo(
+    () => settlement.reconcile(projectionEntries).migratedDisclosures,
+    [settlement, projectionEntries],
+  );
   const preparedView = useMemo(
-    () => (projection ? { projection, rows: renderRows, anchorEntries } : undefined),
-    [projection, renderRows, anchorEntries],
+    () =>
+      projection
+        ? {
+            projection,
+            rows: renderRows,
+            anchorEntries,
+            seenDividerTurnId: dividerTurnId,
+            settlement,
+            settlementMigrations,
+          }
+        : undefined,
+    [projection, renderRows, anchorEntries, dividerTurnId, settlement, settlementMigrations],
   );
 
-  const seenBoundary = useSeenDivider(ref, model);
   const openAtUnreadReplies = usePrefsStore((state) => state.openAtUnreadReplies);
   const retainedCapture = seat.readView?.getCapture();
   const openingTurnId = unseenOpeningTurnId(
@@ -474,10 +506,14 @@ function LiveConversationBody({
     },
     openAtUnreadReplies,
   );
-  const openAtRow = useMemo(
-    () => (openingTurnId === null ? -1 : transcriptFirstRowIndexForTurn(renderRows, openingTurnId)),
-    [renderRows, openingTurnId],
-  );
+  const openAtRow = useMemo(() => {
+    if (openingTurnId === null) return -1;
+    // The divider row is the landing's own row, so it stays reachable even
+    // when a tall opening prompt pushes it outside overscan; the turn's first
+    // row is the fallback for a turn with no divider.
+    const divider = transcriptSeenDividerRowIndex(renderRows, openingTurnId);
+    return divider >= 0 ? divider : transcriptFirstRowIndexForTurn(renderRows, openingTurnId);
+  }, [renderRows, openingTurnId]);
   // A capture that was following the end asks for the end again; the unseen
   // reply replaces that request, so the two never both place the reader.
   const initialViewCapture = openAtRow >= 0 ? undefined : retainedCapture;
@@ -498,6 +534,7 @@ function LiveConversationBody({
     cancelOlder,
     viewKey: configFingerprint(displayConfig),
     anchorEntries,
+    settlement,
     // The synthetic rows are real virtual rows, so every end-targeted scroll
     // path must count them or it lands short: the trailing row when present,
     // and the end inset row whenever any content exists (the phone's
@@ -551,6 +588,13 @@ function LiveConversationBody({
     // transcript, so the scroll port Find marks and observes is not mounted.
     transcriptMounted: model !== undefined && (!isDormantTranscript(model.turns) || pendingRowsVisible),
   });
+  const pinHeader = useContext(ReaderHeaderPinContext);
+  const hasInlineControls = !deletedRef && !!model && keyboardPaneId !== null && (!!find.view || approvalPending);
+  useLayoutEffect(() => {
+    if (!pinHeader || !hasInlineControls) return;
+    pinHeader(true);
+    return () => pinHeader(false);
+  }, [pinHeader, hasInlineControls]);
   // Going to the live end also ends Find's search into older history, so a
   // match arriving later cannot pull the reader back up.
   const { leaveHistory } = find;
@@ -567,6 +611,8 @@ function LiveConversationBody({
     listRef: virtualListRef,
     jumpToBottom: jumpToLatest,
     markGesture: flow.markGesture,
+    markReaderScrolledUp: flow.markReaderScrolledUp,
+    requestOlder: flow.requestOlderAtTop,
     onPositioningCommand: seat.readView?.supersedePositioning,
   });
 
@@ -665,6 +711,7 @@ function LiveConversationBody({
           setViewAnnouncement({ text: `Transcript detail: ${summary}`, key: announcementSequence.current });
         }}
         showSeenDividerTurnId={seenBoundary.dividerTurnId ?? undefined}
+        opensAtRow={flow.openingAtRow}
         loadOlderRow={
           hasOlder && (
             <LoadOlderRow
@@ -674,6 +721,7 @@ function LiveConversationBody({
               error={olderError}
               pageKey={olderPageKey ?? null}
               readerActive={readerActive}
+              readerScrolledUp={flow.isReaderScrolledUp}
               scrollElement={() => virtualListRef.current?.getScrollElement() ?? null}
             />
           )

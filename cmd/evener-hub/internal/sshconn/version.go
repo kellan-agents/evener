@@ -596,8 +596,24 @@ func (m *Manager) hubExecutableMatches(ctx context.Context, host hostreg.Host, e
 		return err
 	}
 	if actual != expected {
-		return fmt.Errorf("%w: %w: host %q hub executable %q (resolves to %q) is not the configured target %q; refusing to restart it",
-			ErrRestart, errOwnerSelectionMismatch, host.Name, exe, actual, expected)
+		// A bare argv[0] resolved through `command -v` is already absolute; a
+		// resolver answer that is still relative cannot be adopted as a
+		// configured evener_path, so the canonical path stands in.
+		runningPath := resolved
+		if !path.IsAbs(runningPath) {
+			runningPath = actual
+		}
+		configuredPath := host.EvenerPath
+		if configuredPath == "" {
+			configuredPath = expected
+		}
+		return fmt.Errorf("%w: %w", ErrRestart, &ExecutableMismatchError{
+			Host:                   host.Name,
+			RunningPath:            runningPath,
+			ResolvedRunningPath:    actual,
+			ConfiguredPath:         configuredPath,
+			ResolvedConfiguredPath: expected,
+		})
 	}
 	return nil
 }
@@ -656,6 +672,20 @@ func (m *Manager) expectedHubExecutable(ctx context.Context, host hostreg.Host) 
 		return "", fmt.Errorf("%w: host %q has no evener on PATH and no configured evener_path to identify the hub by; set evener_path", ErrRestart, host.Name)
 	}
 	return m.resolveRemotePath(ctx, host, p)
+}
+
+// resolveSymlinkAlias resolves p only when p itself is a symlink whose real
+// target lies in a different physical directory than p's parent directory.
+func (m *Manager) resolveSymlinkAlias(ctx context.Context, host hostreg.Host, p string) (string, error) {
+	out, err := m.runner.Run(ctx, rawCommandArgv(m.opts, host, resolveSymlinkAliasCommand(p)), nil)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := ownerPathOutput(out)
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 // resolveRemotePath canonicalizes a remote path, following symlinks, with the

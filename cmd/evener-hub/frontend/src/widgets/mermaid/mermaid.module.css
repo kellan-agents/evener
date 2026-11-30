@@ -12,9 +12,17 @@
 .svg {
   max-width: 100%;
   overflow: hidden;
+  /* Diagrams sit bare on neutral pages; a filled host (an accent user bubble)
+   * supplies a neutral well so ink-mid connectors stay legible. */
+  background: var(--mermaid-surface, transparent);
+  border-radius: var(--mermaid-radius, 0);
+  padding: var(--mermaid-pad, 0);
 }
 
+/* Block layout removes the inline baseline gap, so the container measures the
+ * diagram's own height and a height cached from a previous mount lines up. */
 .svg > svg {
+  display: block;
   pointer-events: none;
   max-width: 100%;
   height: auto;

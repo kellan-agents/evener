@@ -45,9 +45,10 @@ import { focusedSessionPaneId, focusedSessionRef, modalOpenInFocusedWindows } fr
 import { HoldHints } from "./holdhints/HoldHints";
 import { installKeybindings } from "./installKeybindings";
 import { connectIPhoneGlass } from "./iPhoneGlass";
-import { connectIPhoneHost, tellIPhoneHost } from "./iPhoneHost";
+import { connectIPhoneHost, reportIPhoneRoute, tellIPhoneHost } from "./iPhoneHost";
 import { createLiveSessionController } from "./liveSessionController";
 import { StackHost } from "./mobile/StackHost";
+import { MobileOverlayPortalProvider } from "./mobileOverlayPortal";
 import { NeedsYouProvider, useNeedsYou } from "./NeedsYouProvider";
 import { NotFound } from "./NotFound";
 import { CommandPalette } from "./palette/CommandPalette";
@@ -73,7 +74,7 @@ import {
 } from "./sessionPlacement";
 import { isSinglePaneRoute } from "./singlePane";
 import { useBrowserConnection } from "./useBrowserConnection";
-import { isMobileViewport } from "./useIsMobile";
+import { isMobileViewport, LANDSCAPE_PHONE_QUERY, useMediaQuery } from "./useIsMobile";
 import { useKeyboardInset } from "./useKeyboardInset";
 import {
   conversationOpenParentRef,
@@ -527,11 +528,11 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
   const interactiveNavigationRef = useRef<string | null>(null);
   const [pathname, historyRevision] = usePathname(interactiveNavigationRef);
   const scheme = useResolvedScheme();
-  useEffect(connectIPhoneHost, []);
+  useEffect(() => connectIPhoneHost(openPalette), []);
   useEffect(connectIPhoneGlass, []);
   useEffect(() => tellIPhoneHost({ type: "appearance", dark: scheme === "dark" }), [scheme]);
   const hubPath = pathname + window.location.search + window.location.hash;
-  useEffect(() => tellIPhoneHost({ type: "route", path: hubPath }), [hubPath]);
+  useEffect(() => reportIPhoneRoute(hubPath, openPalette), [hubPath]);
   const route = urlToPane(pathname);
   const sessionRouteRef = route?.type === "session" ? refParam(route.params) : null;
   const restoredSessionRef = route?.type === "welcome" ? refParam(workspaceStore.getState().mainPane()?.params) : null;
@@ -567,6 +568,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
     setViewportReady(true);
   }, []);
   const isMobile = viewport === "mobile";
+  const landscapePhone = useMediaQuery(LANDSCAPE_PHONE_QUERY);
   const handoffGeneration = conversationHandoffGeneration(viewport);
   const hasHost = route !== null;
   // A route departure can leave the workspace's retained pane record alive.
@@ -758,10 +760,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
   const routePlacementPathnameRef = useRef<string | null>(null);
   const placedPathnameRef = useRef<string | null>(null);
   const restoredAttentionTokenRef = useRef<string | null>(null);
-  // Restoration writes only a ref, and the workspace restore may publish no
-  // state change at all (a cached location, an already focused reader). This
-  // render epoch makes the completion visible to the host's `routeDeferred`.
-  const [, setAttentionRestoreEpoch] = useState(0);
+  const [, publishRoutePlacement] = useReducer((revision: number) => revision + 1, 0);
   const deferredDocumentRef = useRef<OpenPaneRecord | null>(null);
   const initialPathnameRef = useRef(pathname);
   if (!dockHostHasMountedRef.current && openedForPathnameRef.current !== pathname) {
@@ -790,9 +789,10 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
   // layout's conversation is a valid source while the address bar says "/" -
   // so the deferral follows the token, not the route type.
   const attentionToken = currentAttentionEntryToken();
-  const routeDeferred =
+  const isRouteDeferred = () =>
     (route?.type === "session" && pendingSessionRef.current !== null) ||
     (attentionToken !== null && restoredAttentionTokenRef.current !== attentionToken);
+  const routeDeferred = isRouteDeferred();
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: workspacePanesVersion is a deliberate trigger-only dep for route-owned primary replacement ordering
   useEffect(() => {
@@ -834,12 +834,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       settleNavigationFocus();
       settleRequestedFocus();
     };
-    if (attentionToken === null) {
-      if (restoredAttentionTokenRef.current !== null) {
-        restoredAttentionTokenRef.current = null;
-        setAttentionRestoreEpoch((epoch) => epoch + 1);
-      }
-    }
+    if (attentionToken === null) restoredAttentionTokenRef.current = null;
     const deletedRouteRef = locationGone && route?.type === "session" ? refParam(route.params) : null;
     if (attentionToken !== null && deletedRouteRef !== null && retireDeletedAttentionSession(deletedRouteRef)) {
       restoredAttentionTokenRef.current = null;
@@ -858,7 +853,6 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       restoreCurrentAttentionEntry()
     ) {
       restoredAttentionTokenRef.current = attentionToken;
-      setAttentionRestoreEpoch((epoch) => epoch + 1);
       pendingSessionRef.current = null;
       placedPathnameRef.current = pathname;
       return;
@@ -941,6 +935,14 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
     settlePlacementFocus();
   }, [pathname, historyRevision, route?.type, location, locationTerminal, locationGone, workspacePanesVersion]);
 
+  // Placement can settle on the already focused reader without changing the
+  // workspace. Publish a changed deferral even when no pane rerenders the shell.
+  useEffect(() => {
+    if (routeDeferred !== isRouteDeferred()) publishRoutePlacement();
+  });
+
+  const [mobileOverlayHost, setMobileOverlayHost] = useState<HTMLDivElement | null>(null);
+
   return (
     <ClientProvider client={client}>
       <MotionProvider>
@@ -956,7 +958,6 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
             createClient={bannerCreateClient}
             onClientReplaced={onClientReplaced}
           />
-          <ToastRegion />
           {/* The cheatsheet overlay and the hold-modifier hints (Phase 4a):
             desktop-only, so on a touch viewport no cheatsheet action is ever
             registered and its trigger chords stay inert - RailHost's
@@ -964,38 +965,50 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
             is ever installed. */}
           {viewportReady && !isMobile && <CheatsheetOverlay />}
           {viewportReady && !isMobile && <HoldHints />}
-          <div className={styles.content}>
-            {/* Desktop: the rail sits as a flex sibling of DockHost and
-              collapses itself. Mobile (<900px): StackHost owns the whole
-              region and hosts the rail inside its tree drawer instead
-              (TreeDrawer's children slot, threaded via railSlot), so the
-              flex sibling renders only on desktop. Both hosts read the
-              same pane registry and workspace store. */}
-            {viewportReady && !isMobile && route !== null && !singlePane && <RailHost />}
-            {route === null ? (
-              <NotFound />
-            ) : !viewportReady ? null : isMobile ? (
-              <StackHost railSlot={<RailHost />} routeDeferred={routeDeferred} singlePane={singlePane} />
-            ) : (
-              // The workspace column carries the dock host's row flex share by
-              // class, not by :last-child: the activity sidebar mounts as a
-              // sibling AFTER it, and a positional rule would either stretch
-              // the sidebar or drop the column's sizing the moment it opens.
-              <div className={styles.workspaceColumn} data-testid="workspace-column">
-                <div className={styles.workspaceHost} data-testid="workspace-host">
-                  <DockRegion />
+          <MobileOverlayPortalProvider value={mobileOverlayHost}>
+            <div className={styles.content}>
+              {/* Desktop: the rail sits as a flex sibling of DockHost and
+                collapses itself. Mobile (<900px): StackHost owns the whole
+                region and hosts the rail inside its tree drawer instead
+                (TreeDrawer's children slot, threaded via railSlot), so the
+                flex sibling renders only on desktop. Both hosts read the
+                same pane registry and workspace store. */}
+              {viewportReady && !isMobile && route !== null && !singlePane && <RailHost />}
+              {route === null ? (
+                <NotFound />
+              ) : !viewportReady ? null : isMobile ? (
+                <StackHost railSlot={<RailHost />} routeDeferred={routeDeferred} singlePane={singlePane} />
+              ) : (
+                // The workspace column carries the dock host's row flex share by
+                // class, not by :last-child: the activity sidebar mounts as a
+                // sibling AFTER it, and a positional rule would either stretch
+                // the sidebar or drop the column's sizing the moment it opens.
+                <div className={styles.workspaceColumn} data-testid="workspace-column">
+                  <div className={styles.workspaceHost} data-testid="workspace-host">
+                    <DockRegion />
+                  </div>
                 </div>
-              </div>
-            )}
-            {/* Desktop: the activity sidebar is the zoom system's triage surface,
-              a right shell region scoped to the session being read. Mobile
-              StackHost mounts the same surface as its full-screen overlay. */}
-            {viewportReady && !isMobile && route !== null && <ActivitySidebar />}
-          </div>
+              )}
+              {/* Desktop: the activity sidebar is the zoom system's triage surface,
+                a right shell region scoped to the session being read. Mobile
+                StackHost mounts the same surface as its full-screen overlay. */}
+              {viewportReady && !isMobile && route !== null && <ActivitySidebar hasRail={!singlePane} />}
+            </div>
+          </MobileOverlayPortalProvider>
+          {/* Unclipped mobile overlay host inside .shell (outside .content's
+            overflow-x: clip and before CommandPalette) so mobile Overview's
+            fixed gutter escapes clipping while CommandPalette and ToastRegion
+            still stack above it. */}
+          <div ref={setMobileOverlayHost} data-mobile-overlay-host="" />
           {/* Render after CheatsheetOverlay and .content so the palette's
             --z-dialog scrim paints above open drawers and modals while staying
             below --z-toast. */}
           <CommandPalette />
+        </div>
+        {/* Mounted outside .shell[data-mobile]'s fixed stacking context so
+            --z-toast always paints above portaled Dialog/Sheet overlays. */}
+        <div data-notices-at-top={isMobile || landscapePhone ? "" : undefined}>
+          <ToastRegion />
         </div>
       </MotionProvider>
     </ClientProvider>

@@ -11,7 +11,7 @@ import { resetDisclosureStoreForTests } from "../../../../widgets/disclosure/dis
 import { requireClass } from "../../../../widgets/internal/requireClass";
 import loaderStyles from "../../../../widgets/loader/loader.module.css";
 import rawStreamingStyles from "../streamingtext.module.css";
-import { TurnBlock } from "../TurnBlock";
+import { TurnBlock } from "../TurnBlockTestUtils";
 import { itemRendererFor } from "../types";
 import { ThinkBlock } from "./ThinkBlock";
 import rawThinkStyles from "./thinkblock.module.css";
@@ -413,7 +413,7 @@ test("the settled summary leads with the thought icon, ahead of the label text",
   const summary = document.querySelector("summary");
   const icon = screen.getByTestId("think-block-icon");
   expect(summary?.contains(icon)).toBe(true);
-  expect(summary?.firstElementChild).toBe(icon);
+  expect(summary?.firstElementChild?.firstElementChild).toBe(icon);
 });
 
 test("the thought icon is a centred flex-none glyph (baseline alignment would seat it on its bottom edge)", () => {

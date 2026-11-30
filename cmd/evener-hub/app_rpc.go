@@ -1019,8 +1019,10 @@ var navigationStatsLogFor = hubLogFor
 // head-of-line block the browser's socket. forwardedHostRead admits a proxied
 // host read; forwardedFilesSearch admits order-free read-only evener/files/search
 // across remote refs (per-host pool), local refs, and explicit cwds (local
-// pool); forwardedDaemonControl admits a daemon retire forwarded to the local
-// daemon (#4080, #3921). Each predicate keeps malformed or invalid params
+// pool); forwardedThreadMetadataRead admits non-subscribing metadata previews
+// per ref host so a stalled peer fills only its own pool and fails fast with
+// Unavailable; forwardedDaemonControl admits a daemon retire forwarded to the
+// local daemon (#4080, #3921). Each predicate keeps malformed or invalid params
 // inline so error order stays deterministic.
 func concurrentForwardedRequest(method string, params json.RawMessage) (pool string, ok bool) {
 	if pool, ok := forwardedHostRead(method, params); ok {
@@ -1029,7 +1031,50 @@ func concurrentForwardedRequest(method string, params json.RawMessage) (pool str
 	if pool, ok := forwardedFilesSearch(method, params); ok {
 		return pool, true
 	}
+	if pool, ok := forwardedMutationStatus(method, params); ok {
+		return pool, true
+	}
+	if pool, ok := forwardedThreadMetadataRead(method, params); ok {
+		return pool, true
+	}
 	return forwardedDaemonControl(method, params)
+}
+
+// forwardedMutationStatus admits a reconnect status query into its target's
+// per-host pool: settlement reads must not serialize behind an upload forwarding
+// over the same host's connection.
+func forwardedMutationStatus(method string, params json.RawMessage) (string, bool) {
+	if method != appwire.MethodEvenerMutationStatus {
+		return "", false
+	}
+	var status appwire.MutationStatusParams
+	if json.Unmarshal(params, &status) != nil {
+		return "", false
+	}
+	ref := strings.TrimSpace(status.Ref)
+	if ref == "" {
+		return appwire.LocalSourceID, true
+	}
+	parsed, err := appwire.ParseRef(ref)
+	if err != nil || parsed.SourceID == "" {
+		return "", false
+	}
+	return parsed.SourceID, true
+}
+
+func forwardedThreadMetadataRead(method string, params json.RawMessage) (string, bool) {
+	if method != appwire.MethodEvenerThreadMetadataRead {
+		return "", false
+	}
+	var readParams appwire.ThreadMetadataReadParams
+	if json.Unmarshal(params, &readParams) != nil {
+		return "", false
+	}
+	parsed, err := appwire.ParseRef(strings.TrimSpace(readParams.Ref))
+	if err != nil || parsed.SourceID == "" {
+		return "", false
+	}
+	return parsed.SourceID, true
 }
 
 func forwardedFilesSearch(method string, params json.RawMessage) (string, bool) {
@@ -1222,6 +1267,8 @@ func newHubAppServerWithNavigationAndTrace(cfg hubcore.WebConfig, sources *appso
 			TranscriptDisplaySettings:  true,
 			KeybindingsSettings:        true,
 			ThreadStartIdempotency:     cfg.CreationIdempotencyAvailable(),
+			FileInput:                  true,
+			MutationStatusV1:           true,
 		},
 	})
 	// One credentials store for every credential surface this server builds.
@@ -1341,6 +1388,7 @@ func newHubAppServerWithNavigationAndTrace(cfg hubcore.WebConfig, sources *appso
 	registerTranscriptDisplayHandlers(server, cfg.TranscriptDisplayStore)
 	registerKeybindingsHandlers(server, cfg.KeybindingsStore)
 	registerAgentsDocHandlers(server, hubAgentsDocPath(cfg))
+	registerSkillDirsHandlers(server, hubLaunchConfigRoot(cfg))
 	// Component 07a: the remote-admin proxy and its host-tagged config
 	// notification fan-out. Nothing here reads or writes a credential.
 	//
@@ -1412,6 +1460,9 @@ func registerThreadHandlers(
 	appserver.HandleTyped(server.Router(), appwire.MethodEvenerSessionDocument, func(ctx context.Context, params appwire.SessionDocumentParams) (appwire.SessionDocumentResponse, error) {
 		return sessionDocumentFromHub(ctx, cfg, sources, params)
 	})
+	appserver.HandleTyped(server.Router(), appwire.MethodEvenerMutationStatus, func(ctx context.Context, params appwire.MutationStatusParams) (appwire.MutationStatusResponse, error) {
+		return hubMutationStatus(ctx, cfg, sources, params)
+	})
 	appserver.HandleTyped(server.Router(), appwire.MethodThreadList, func(ctx context.Context, params appwire.ThreadListParams) (appwire.ThreadListResponse, error) {
 		return hubThreadList(ctx, cfg, sources, params)
 	})
@@ -1422,6 +1473,7 @@ func registerThreadHandlers(
 
 	readThread := operations.Read
 	appserver.HandleTyped(server.Router(), appwire.MethodThreadRead, readThread)
+	appserver.HandleTyped(server.Router(), appwire.MethodEvenerThreadMetadataRead, operations.readMetadata)
 	operations.install()
 	registerSessionToolsPeer(server, cfg.HubID)
 	operations.registerRemoteInput()

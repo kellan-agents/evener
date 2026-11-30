@@ -18,16 +18,24 @@ test("is decorative - no accessible name of its own", () => {
 // variant's currentColor rather than hardcoding a token of its own.
 test("draws an SVG stroked with currentColor", () => {
   const { container } = render(<SendIcon />);
-  const path = container.querySelector("svg path");
-  expect(path?.getAttribute("fill")).toBe("none");
-  expect(path?.getAttribute("stroke")).toBe("currentColor");
+  const svg = container.querySelector("svg");
+  expect(svg?.getAttribute("fill")).toBe("none");
+  expect(svg?.getAttribute("stroke")).toBe("currentColor");
 });
 
-test.each(["iPhone", "MacIntel", "Linux armv8l"])("uses the compact submit arrow on %s", (platform) => {
-  const stub = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+test("uses the same paper airplane on each platform", () => {
+  const stub = vi.spyOn(navigator, "platform", "get");
   try {
-    const { container } = render(<SendIcon />);
-    expect(container.querySelector("[data-submit-arrow]")).not.toBeNull();
+    const paths = ["iPhone", "MacIntel", "Linux armv8l"].map((platform) => {
+      stub.mockReturnValue(platform);
+      return render(<SendIcon />)
+        .container.querySelector("path")
+        ?.getAttribute("d");
+    });
+    // The drawn shape itself: the plane's outline and its fold line. An
+    // upright submit arrow would not pass.
+    expect(paths[0]).toBe("M12.8 1.2 8.8 12.8 6.4 7.6 1.2 5.2Z M12.8 1.2 6.4 7.6");
+    expect(new Set(paths).size).toBe(1);
   } finally {
     stub.mockRestore();
   }

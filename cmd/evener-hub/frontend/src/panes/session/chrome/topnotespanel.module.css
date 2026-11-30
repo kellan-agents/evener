@@ -116,11 +116,13 @@
   overflow-x: clip;
 }
 
-/* Below 900px, the collapsed whiteboard rests as one quiet centered line on
- * the reading surface: no card chrome, keeping the body's own top spacing.
- * The card chrome and attach-to-header negative margin apply only while
- * expanded. */
-@media (max-width: 899px) {
+:global([data-notes-hidden]) .topNotesPanel:not([data-expanded="true"]) {
+  display: none;
+}
+
+/* The mobile shell can also occupy a wide viewport with a reserved system
+ * edge. Its collapsed summary takes exactly its own height in the reader. */
+:global([data-mobile]) {
   .topNotesPanel:not([data-expanded="true"]) {
     position: static;
     z-index: auto;
@@ -139,10 +141,6 @@
     margin-top: calc(-1 * var(--space-4));
   }
 
-  :global([data-iphone-header="floating"]) .topNotesPanel:not([data-expanded="true"]) {
-    display: none;
-  }
-
   .summary {
     align-items: center;
     padding: var(--space-1) var(--space-2);
@@ -159,6 +157,35 @@
 
   .summary .summaryLeft {
     justify-content: center;
+  }
+
+  .summaryLine {
+    margin-inline: var(--notes-controls-inset, 0px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* A reversal brings back a tappable label over the conversation. Neither
+   * the viewport nor a line beneath the reader's finger moves to make room. */
+  :global([data-reading-overlay]) .topNotesPanel:not([data-expanded="true"]) {
+    position: absolute;
+    z-index: var(--z-raised);
+    top: var(--reading-title-height, 0px);
+    inset-inline: var(--notes-controls-inset, 0px);
+    width: fit-content;
+    max-width: calc(100% - 2 * var(--notes-controls-inset, 0px));
+    margin-inline: auto;
+    border: 1px solid var(--edge);
+    border-radius: var(--radius-pill);
+    background: var(--glass-panel, var(--surface-1));
+    -webkit-backdrop-filter: var(--glass-filter, none);
+    backdrop-filter: var(--glass-filter, none);
+    box-shadow: var(--shadow-card);
+  }
+
+  :global([data-reading-overlay]) .summaryLine {
+    margin-inline: 0;
   }
 }
 

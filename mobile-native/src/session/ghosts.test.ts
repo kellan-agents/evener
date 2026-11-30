@@ -47,6 +47,7 @@ const pending = (over: Partial<PendingTurnEntry> = {}): PendingTurnEntry => ({
 	method: "send",
 	text: "hello",
 	imageCount: 0,
+	fileCount: 0,
 	skillNames: [],
 	state: "submitting",
 	source: "outbox",
@@ -428,6 +429,19 @@ describe("what can act right now", () => {
 	it("hides a queued message's Edit until the composer can take it", () => {
 		const [queued] = whatCanActNow(list(), { connected: true, composerLoaded: false });
 		expect(queued).toMatchObject({ buttons: ["sendNow", "cancel"], menu: ["cancel"] });
+	});
+
+	it("omits Edit from a queued message carrying attached files while keeping steer and cancel", () => {
+		const [queued] = ghosts(
+			session("active", ["check this csv"], {
+				queue: queue(["check this csv"], { imageCounts: [0], fileCounts: [1] }),
+			}),
+			[],
+			null,
+			[],
+			true,
+		);
+		expect(queued).toMatchObject({ buttons: ["steerNow"], menu: ["cancel"] });
 	});
 });
 

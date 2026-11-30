@@ -4,7 +4,7 @@ import { type SFSymbol, SymbolView } from "expo-symbols";
 import { useLayoutEffect } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { GlassControlGroup } from "../design/GlassControlGroup";
-import type { Palette } from "../design/tokens";
+import { type Palette, radius } from "../design/tokens";
 import type { Routes } from "../screens";
 
 export interface SessionHeaderState {
@@ -12,10 +12,15 @@ export interface SessionHeaderState {
 	sessionRef?: string;
 	title: string;
 	leading: "back" | "sessions" | null;
+	back?: boolean;
 	needsYou: number;
 	collapsed: boolean;
 	height: number;
 	split?: boolean;
+}
+
+export function isNeedsYouCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export function isSessionHeader(value: unknown): value is SessionHeaderState {
@@ -27,9 +32,8 @@ export function isSessionHeader(value: unknown): value is SessionHeaderState {
 		(header.sessionRef === undefined || typeof header.sessionRef === "string") &&
 		typeof header.title === "string" &&
 		(header.leading === "back" || header.leading === "sessions" || header.leading === null) &&
-		typeof header.needsYou === "number" &&
-		Number.isSafeInteger(header.needsYou) &&
-		header.needsYou >= 0 &&
+		(header.back === undefined || typeof header.back === "boolean") &&
+		isNeedsYouCount(header.needsYou) &&
 		typeof header.collapsed === "boolean" &&
 		typeof header.height === "number" &&
 		Number.isFinite(header.height) &&
@@ -38,13 +42,43 @@ export function isSessionHeader(value: unknown): value is SessionHeaderState {
 	);
 }
 
-const controls = {
+const readerControls = {
 	back: { symbol: "chevron.backward", label: "Back" },
 	sessions: { symbol: "sidebar.leading", label: "Sessions" },
 	find: { symbol: "magnifyingglass", label: "Find in session" },
 	overview: { symbol: "sidebar.trailing", label: "Overview" },
 } as const satisfies Record<string, { symbol: SFSymbol; label: string }>;
-export type HeaderAction = keyof typeof controls;
+export type HeaderAction = keyof typeof readerControls;
+
+const controls = {
+	back: { action: "back", ...readerControls.back },
+	sessions: { action: "sessions", ...readerControls.sessions },
+	find: { action: "find", ...readerControls.find },
+	overview: { action: "overview", ...readerControls.overview },
+	open: { action: "open", ...readerControls.sessions },
+	board: { action: "board", ...readerControls.sessions, label: "Board" },
+	hideSessions: { action: "close", ...readerControls.sessions, label: "Hide Sessions" },
+	hideOverview: { action: "close", ...readerControls.overview, label: "Hide Overview" },
+	newSession: { action: "newSession", symbol: "plus", label: "New session" },
+	hubs: { action: "hubs", symbol: "server.rack", label: "Hubs on this iPhone" },
+	settings: { action: "settings", symbol: "gearshape", label: "Settings" },
+} as const satisfies Record<string, { action: string; symbol: SFSymbol; label: string }>;
+type EdgeControl = keyof typeof controls;
+export type EdgeAction = (typeof controls)[EdgeControl]["action"];
+
+const listActions = {
+	list: { leading: "hideSessions", trailing: ["newSession", "hubs", "settings"] },
+	launcher: { leading: "open", trailing: [] },
+} as const;
+const inspectionActions = ["find", "overview"] as const;
+const inspectionBackActions = ["back", "find", "overview"] as const;
+const overviewTrailing = ["hideOverview"] as const;
+const backTrailing = ["back"] as const;
+const emptyTrailing = [] as const;
+export type SessionsToolbar =
+	| { id: string; mode: keyof typeof listActions }
+	| { id: string; mode: "overview"; needsYou: number }
+	| { id: string; mode: "navigation"; back: boolean; destination: "open" | "board" | null; needsYou: number };
 
 interface HeaderProps {
 	header: SessionHeaderState;
@@ -52,29 +86,50 @@ interface HeaderProps {
 	onAction(id: string, action: HeaderAction): void;
 }
 
-function headerControl(action: HeaderAction, needsYou: number) {
-	const { symbol, label } = controls[action];
-	const count = action === "sessions" ? needsYou : 0;
+function edgeControls(
+	header: SessionHeaderState | null,
+	toolbar: SessionsToolbar | null,
+): { leading: EdgeControl | null | undefined; trailing: readonly EdgeControl[]; needsYou: number } {
+	if (!toolbar)
+		return {
+			leading: header?.leading,
+			trailing: header?.back ? inspectionBackActions : inspectionActions,
+			needsYou: header?.needsYou ?? 0,
+		};
+	if (toolbar.mode === "overview")
+		return { leading: "sessions", trailing: overviewTrailing, needsYou: toolbar.needsYou };
+	if (toolbar.mode !== "navigation") return { ...listActions[toolbar.mode], needsYou: 0 };
+	return {
+		leading: toolbar.destination,
+		trailing: toolbar.back ? backTrailing : emptyTrailing,
+		needsYou: toolbar.needsYou,
+	};
+}
+
+function headerControl(control: EdgeControl, needsYou: number) {
+	const { action, symbol, label } = controls[control];
+	const count = action === "sessions" || action === "open" || action === "board" ? needsYou : 0;
 	const spoken = count ? `${label}, ${count} ${count === 1 ? "needs" : "need"} you` : label;
-	return { symbol, label, count, spoken };
+	return { action, symbol, label, count, spoken };
 }
 
 export function EdgeSessionToolbar({
 	header,
+	sessionsToolbar,
 	palette,
 	onAction,
 }: {
 	header: SessionHeaderState | null;
+	sessionsToolbar: SessionsToolbar | null;
 	palette: Palette;
-	onAction(id: string | null, action: HeaderAction): void;
+	onAction(id: string | null, action: EdgeAction): void;
 }) {
-	const id = header?.id ?? null;
-	const leading = header?.leading;
-	const needsYou = header?.needsYou ?? 0;
+	const id = sessionsToolbar?.id ?? header?.id ?? null;
+	const { leading, trailing, needsYou } = edgeControls(header, sessionsToolbar);
 	const navigation = useNavigation<NativeStackNavigationProp<Routes, "Workspace">>();
 	useLayoutEffect(() => {
-		function button(action: HeaderAction): NativeStackHeaderItemButton {
-			const { symbol, label, spoken, count } = headerControl(action, needsYou);
+		function button(control: EdgeControl): NativeStackHeaderItemButton {
+			const { action, symbol, label, spoken, count } = headerControl(control, needsYou);
 			return {
 				type: "button",
 				label,
@@ -93,9 +148,9 @@ export function EdgeSessionToolbar({
 			headerStyle: { backgroundColor: "transparent" },
 			headerTintColor: palette.inkHi,
 			unstable_headerLeftItems: () => (leading ? [button(leading)] : []),
-			unstable_headerRightItems: () => [button("find"), button("overview")],
+			unstable_headerRightItems: () => trailing.map(button),
 		});
-	}, [id, leading, needsYou, palette.inkHi, onAction, navigation]);
+	}, [id, leading, trailing, needsYou, palette.inkHi, onAction, navigation]);
 	useLayoutEffect(() => () => navigation.setOptions({ headerShown: false }), [navigation]);
 	return null;
 }
@@ -121,6 +176,22 @@ export function SessionHeader({ header, glass, palette, onAction }: HeaderProps 
 			</Pressable>
 		);
 	}
+	let leadingMark: React.ReactNode = null;
+	if (!header.collapsed) {
+		leadingMark = (
+			<View
+				testID="native-topbar-mark"
+				accessibilityElementsHidden
+				importantForAccessibility="no-hide-descendants"
+				style={[styles.mark, { backgroundColor: palette.accentFill }]}
+			>
+				<View style={[styles.markBar, { backgroundColor: palette.onFill }]} />
+				<View style={[styles.markBar, { backgroundColor: palette.onFill }]} />
+			</View>
+		);
+	} else if (header.leading) {
+		leadingMark = <View pointerEvents="none" style={styles.mark} />;
+	}
 	return (
 		<View
 			pointerEvents="box-none"
@@ -132,11 +203,14 @@ export function SessionHeader({ header, glass, palette, onAction }: HeaderProps 
 				},
 			]}
 		>
-			{header.leading && (
-				<GlassControlGroup glass={glass} palette={palette}>
-					{control(header.leading)}
-				</GlassControlGroup>
-			)}
+			<View pointerEvents="box-none" style={styles.leadingCluster}>
+				{leadingMark}
+				{header.leading && (
+					<GlassControlGroup glass={glass} palette={palette}>
+						{control(header.leading)}
+					</GlassControlGroup>
+				)}
+			</View>
 			{!header.collapsed && (
 				<Text accessibilityRole="header" numberOfLines={1} style={[styles.title, { color: palette.inkHi }]}>
 					{header.title}
@@ -159,9 +233,20 @@ const styles = StyleSheet.create({
 		flexDirection: "row",
 		alignItems: "center",
 		justifyContent: "space-between",
-		paddingHorizontal: 8,
-		gap: 10,
+		paddingLeft: 16,
+		paddingRight: 8,
+		gap: 8,
 	},
+	leadingCluster: { flexDirection: "row", alignItems: "center", gap: 8 },
+	mark: {
+		width: 24,
+		height: 24,
+		borderRadius: 6,
+		alignItems: "center",
+		justifyContent: "center",
+		gap: 3,
+	},
+	markBar: { width: 12, height: 2, borderRadius: 1 },
 	title: { flex: 1, fontSize: 17, fontWeight: "600" },
 	button: {
 		alignItems: "center",
@@ -172,5 +257,5 @@ const styles = StyleSheet.create({
 		gap: 3,
 		paddingHorizontal: 9,
 	},
-	badge: { fontSize: 12, fontWeight: "700", borderRadius: 8, overflow: "hidden", paddingHorizontal: 4 },
+	badge: { fontSize: 12, fontWeight: "700", borderRadius: radius.capsule, overflow: "hidden", paddingHorizontal: 4 },
 });

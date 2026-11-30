@@ -35,15 +35,14 @@ import type {
   ThreadModel,
   ThreadReadResponse,
   ThreadTurnsListResponse,
-  UrlsRemoveResponse,
 } from "@evener/appwire-client";
 import {
   acquireThreadSubscription,
   applyHistoryReadFailure,
   applyNotification,
   applyReadResponse,
-  buildComposerInput,
-  buildInput,
+  buildDehydratedComposerInput,
+  buildDehydratedInput,
   ClientNotReadyError,
   canonicalSkillNames,
   collectAuthoritativeMutationIds,
@@ -53,6 +52,7 @@ import {
   errorText,
   frontierFromCursor,
   historyFallback,
+  hostRequest,
   hydrateThread,
   type InputAttachment,
   invalidateHistory,
@@ -60,6 +60,7 @@ import {
   issueLatestWindowRead,
   isTranscriptHistoryFailedError,
   isTranscriptIndexRebuildingError,
+  LOCAL_HOST,
   mergeOlderItemPage,
   mutationErrorData,
   notificationRoutingKey,
@@ -82,6 +83,7 @@ import {
   type MutationDiscoveryReason,
   MutationDispatcher,
   notificationMutationIdentities,
+  type PendingMessageFile,
   type PendingMessageImage,
   type PendingTurnEntry,
   queueEntryAt,
@@ -93,7 +95,14 @@ import {
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { base64ToBytes } from "../panes/session/composer/attachments/encodeImage";
 import { releaseSubagentRows } from "../panes/session/transcript/tools/subagentModuleStore";
+import {
+  computeBase64Digest,
+  computeBlobDigest,
+  hydrateMutationPayload,
+  type WebInputAttachment,
+} from "./attachmentHydration";
 import { backgroundTranscriptOptions } from "./backgroundTranscriptOptions";
 import { browserBroadcastChannelFactory } from "./browserBroadcastChannel";
 import {
@@ -148,6 +157,7 @@ import {
   MutationOutbox,
   type MutationOutboxOptions,
   type MutationOutboxRecord,
+  type MutationRecord,
   type MutationRecoveryRecord,
   type MutationStopBarrier,
   type MutationStopCapture,
@@ -218,23 +228,13 @@ import {
 
 export type { InputAttachment } from "@evener/appwire-client";
 
-// InputAttachment is this store's real-attachment shape: base64 bytes, not a
-// hosted URL. The wire's InputItem (appwire/types_turn.go) supports EITHER
-// a Data+MediaType+Name triple OR a URL string (both fields are independently
-// optional on the same struct), but nothing in this codebase ever constructs
-// a url-based InputItem (verified: no caller of send/steer/queue/drainAsSteer
-// exists yet outside this store's own tests) - a pasted/dropped/picked image
-// is always bytes, never a pre-hosted URL, so that half of InputItem's shape
-// is left unexercised here rather than invented into this store's public
-// surface. A future caller that genuinely has a hosted URL can still reach
-// it at the wire layer; it just isn't this parameter.
-//
-// `marker` is the one field here that never reaches the wire: it is the
-// composer marker number this attachment was staged under, carried so that
-// every consumer downstream - the submit boundary's marker translation, the
-// durable outbox record, the recovery draft that rebuilds a composer - pairs
-// text and attachment by identity instead of re-deriving the pairing from
-// array position. buildInput drops it when it assembles the wire input.
+// InputAttachment is this store's attachment shape: the staged bytes, either
+// base64 (a legacy caller, a recovery restore) or the Blob a picker produced.
+// The wire's InputItem (appwire/types_turn.go) carries a Data+MediaType+Name
+// triple, and the marker rides its metadata so the daemon can pair the bytes
+// with the composer's "[image N]" anchor. The outbox row keeps the bytes as a
+// Blob instead, and its dehydrated payload carries the client-only identity
+// (attachmentRefId, contentSha, size) in metadata until hydration strips it.
 export type ComposerMutationRoute = "send" | "queue" | "steer" | "drain";
 
 // ForkFromTurnOptions mirrors ThreadForkParams verbatim (appwire/types_turn.go)
@@ -268,6 +268,11 @@ export interface PromoteDisplayInput {
   skillNames?: readonly string[];
   commandNames?: readonly string[];
   images?: readonly PendingMessageImage[];
+  files?: readonly PendingMessageFile[];
+  /** The queue row's own staged bytes, when this client still holds them. The
+   * optimistic input is dehydrated, so it previews the same attachment counts
+   * without re-encoding the bytes. */
+  attachments?: readonly MutationAttachment[];
 }
 
 export interface ThreadsStoreState {
@@ -523,11 +528,6 @@ export interface ThreadsStoreState {
     expectedInstanceId?: string,
     onCommitted?: (record: MutationOutboxRecord) => void,
   ): Promise<MutationOutboxRecord>;
-  // Removes one session URL list entry by id. The response carries no
-  // state; the evener/urls/updated push is the authority. Local list edits
-  // on success are the push's business, not this response's — unlike
-  // setGoal/setHumanNote there is no response-derived local commit here.
-  removeURL(ref: string, id: string): Promise<UrlsRemoveResponse>;
   rename(ref: string, name: string): Promise<void>;
   compact(ref: string): Promise<void>;
   // Clears the thread's conversation through the durable mutation outbox. The
@@ -544,14 +544,9 @@ export interface ThreadsStoreState {
   // the parent's own tracked model; the caller (T5) opens the child as its
   // own pane via ensureThread on the returned ref.
   forkFromTurn(ref: string, opts: ForkFromTurnOptions): Promise<ThreadForkResponse>;
-  // Lists available models (model/list) with launch diagnostics, feeding
-  // the chrome stream's model-switch picker. Session-lifetime cached
-  // (models don't change mid-session, and no live push exists for them
-  // either - unlike ThreadModel.capabilities, which thread/status/changed
-  // now refreshes); pass refresh:true to bypass the cache and
-  // force a fresh request. A failed request never poisons the cache with a
-  // rejected promise - the next call (with or without refresh) retries.
-  listModels(refresh?: boolean): Promise<ModelListResponse>;
+  // The session owner's catalog, shared by its pickers until that host's
+  // credentials or models change. Refresh asks the owner for a live listing.
+  listModels(host: string, refresh?: boolean): Promise<ModelListResponse>;
   // Lists the session's task rows. Null is unavailable; [] is an authoritative
   // empty list. The caller adapts the wire fields with parseTaskListData.
   listTasks(ref: string): Promise<TaskListResponse["data"]>;
@@ -949,11 +944,7 @@ async function acceptEntryTranscriptHydration(
   const claimedRetirement = pending.entryRetirement ?? entryRouteRetirementCount(ref);
   const claimedRepository = fixture.repository;
   const authorities = await readEntryRouteAuthorities(fixture, historyKey);
-  if (
-    entryTranscriptRoute(ref) !== fixture ||
-    pending.client !== getWiredClient() ||
-    pending.epoch !== getReadyEpoch()
-  ) {
+  if (existingEntryRoute(ref) !== fixture || pending.client !== getWiredClient() || pending.epoch !== getReadyEpoch()) {
     return;
   }
   if (
@@ -2701,6 +2692,7 @@ function getMutationRuntime(): MutationRuntime | null {
     isCurrentMutationRuntime(runtime) ? currentDispatchClient(targetRef, method) : null;
   const dispatcher = new MutationDispatcher(storage, {
     getClient,
+    hydratePayload: hydrateMutationPayload,
     getReplayClient: (targetRef, method) =>
       isCurrentMutationRuntime(runtime) ? currentDispatchClient(targetRef, method, false) : null,
     onStorageChange: (targetRefs, cause) => {
@@ -2766,7 +2758,7 @@ function getMutationRuntime(): MutationRuntime | null {
           notesUpdateGenerations.get(ref) === generation &&
           notesLatestIntentSequences.get(ref) === record.intentSequence;
         if (current) {
-          entryTranscriptRoute(ref)?.repository?.acceptResponseFields({ humanNote: response.note });
+          existingEntryRoute(ref)?.repository?.acceptResponseFields({ humanNote: response.note });
           threadsStore.setState((state) => ({
             threads: replaceThread(state.threads, ref, (model) => ({ ...model, humanNote: response.note })),
             watchedThreads: replaceThread(state.watchedThreads, ref, (model) => ({
@@ -4061,10 +4053,17 @@ export async function updateRecoveryMutation(
 ): Promise<MutationRecoveryRecord | undefined> {
   const runtime = requireMutationRuntime();
   await runtime.start;
+  const durable = await durableAttachments(attachments);
   const record = await runtime.storage.updateRecoveryInput(
     clientMutationId,
-    buildInput(text, attachments, skillNames, commandNames, mentions),
-    durableAttachments(attachments),
+    buildDehydratedComposerInput(
+      text,
+      dehydratedAttachmentRefs(durable, attachments),
+      skillNames,
+      commandNames,
+      mentions,
+    ),
+    durable,
     composerText ?? text,
     mentions,
     consumeRecoveryIds,
@@ -4098,10 +4097,17 @@ export async function preserveRecoveryMutation(
 ): Promise<MutationRecoveryRecord | undefined> {
   const runtime = requireMutationRuntime();
   await runtime.start;
+  const durable = await durableAttachments(attachments);
   const record = await runtime.storage.preserveRecoveryComposition(
     base,
-    buildInput(text, attachments, skillNames, commandNames, mentions),
-    durableAttachments(attachments),
+    buildDehydratedComposerInput(
+      text,
+      dehydratedAttachmentRefs(durable, attachments),
+      skillNames,
+      commandNames,
+      mentions,
+    ),
+    durable,
     text,
     mentions,
     compositionOwnerId,
@@ -4156,7 +4162,7 @@ export async function resendRecoveryMutation(
   // The resend is this pane's own send: its intent carries the same seat, so
   // a row a later refusal bounces from it restores into its authoring pane
   // instead of landing ownerless.
-  const intent = composerMutationIntent(
+  const intent = await composerMutationIntent(
     targetRef,
     route,
     { text, attachments, skillNames, commandNames, mentions },
@@ -4212,45 +4218,16 @@ export function setMutationStorageForTests(storage: MutationOutboxIndexedDB): vo
   mutationStorageForTests = storage;
 }
 
-// listModels' own session-lifetime cache (models are not per-ref, so this
-// is a single slot, not a Map): modelsCache holds the last successful
-// response; inflightModelsList de-dupes concurrent non-refresh callers the
-// same way inflightHydrates does for ensureThread, and always holds the
-// NEWEST request - a refresh supersedes whatever older non-refresh request
-// was waiting there, so a concurrent caller joins the newest request rather
-// than receiving the list the refresh was issued to replace.
-// inflightModelsListIsRefresh records whether the slot's request is a
-// refresh, so a non-refresh caller with a warm cache can tell "the slot is a
-// read I may skip in favor of the cache" from "the slot is a refresh whose
-// answer is newer than the cache I hold" - the latter must join the refresh
-// rather than hand back the listing the refresh was issued to replace (two
-// concurrent model pickers otherwise receive different listings). A
-// rejection is never written to modelsCache (so a prior good cache survives a
-// later failed refresh, and a first-ever failure leaves nothing stale to keep
-// serving), and the call that owns inflightModelsList clears it in a
-// `finally` so a failed call never poisons the next one with a repeated
-// rejection — only while the slot still holds its own request, because
-// evener/auth/updated drops the slot and a newer call may have claimed it
-// since.
-let modelsCache: ModelListResponse | null = null;
-// modelsEpoch advances on every evener/auth/updated: a credential change can
-// make models discoverable (a stored Vertex credential JSON enables the
-// publisher-model listing) or take them away, so a listing cached before it
-// is stale, and a listing still in flight answers the old credentials and
-// must not become the cache either.
-let modelsEpoch = 0;
-// modelsListGeneration advances on every new model/list request, and a
-// response becomes the cache only while it is still the NEWEST request:
-// refresh:true deliberately does not cancel an older in-flight listing, and
-// when no evener/auth/updated intervenes (a keyless connection, a
-// config-only save) the epoch guard alone cannot stop the older answer from
-// landing last and overwriting the fresher one. Every caller still receives
-// its own response; only the cache write is gated.
-let modelsListGeneration = 0;
-let inflightModelsList: Promise<ModelListResponse> | null = null;
-// True exactly while inflightModelsList holds a refresh:true request. Cleared
-// with the slot so the flag is never read for a request it does not describe.
-let inflightModelsListIsRefresh = false;
+// Each host owns its provider instances. Removing its slot also detaches
+// outstanding requests: they can still answer their callers, but cannot
+// populate the next slot after credentials change or the store resets.
+const modelListsByHost = new Map<string, { cached?: ModelListResponse; pending?: Promise<ModelListResponse> }>();
+
+export function modelCatalogUpdatedHost(n: AnyNotification): string | undefined {
+  if (n.method === "evener/auth/updated") return LOCAL_HOST;
+  if (n.method === "evener/host/notification" && n.params.method === "evener/auth/updated") return n.params.host;
+  return undefined;
+}
 
 // watchThread's own refcount/inflight bookkeeping - independent of
 // refCounts/inflightHydrates above, so a watch and a real pane on the
@@ -4731,17 +4708,58 @@ function olderItemsParams(ref: string, cursor: string) {
 }
 
 function attachmentBlob(attachment: InputAttachment): Blob {
-  const bytes = Uint8Array.from(atob(attachment.data), (character) => character.charCodeAt(0));
-  return new Blob([bytes], { type: attachment.mediaType });
+  if (attachment.data === undefined) throw new Error("attachment bytes are not hydrated");
+  return new Blob([base64ToBytes(attachment.data)], { type: attachment.mediaType });
 }
 
-function durableAttachments(attachments?: InputAttachment[]): MutationAttachment[] {
-  return (attachments ?? []).map((attachment) => ({
-    presentationId: createSecureUUID(),
+// The durable form of a composer composition's attachments: one staging per
+// attachment, carrying the bytes a picker produced (or the legacy caller's
+// base64, decoded once) and the identifying metadata the dehydrated payload
+// names. The hash is measured from the bytes this record actually holds, so a
+// restore can pair a tile with bytes it already has.
+async function durableAttachments(attachments?: readonly InputAttachment[]): Promise<MutationAttachment[]> {
+  return Promise.all(
+    (attachments ?? []).map(async (attachment) => {
+      const withBlob = attachment as WebInputAttachment;
+      const blob = withBlob.blob ?? attachmentBlob(attachment);
+      // A recovery autosave hands back the composition it restored, hash
+      // included; re-reading and re-hashing an unchanged Blob there would only
+      // spend the press's window. Base64 bytes hash synchronously for the same
+      // reason.
+      const contentSha =
+        attachment.contentSha ??
+        (withBlob.blob === undefined && attachment.data !== undefined
+          ? computeBase64Digest(attachment.data)
+          : await computeBlobDigest(blob));
+      return {
+        presentationId: attachment.attachmentRefId ?? createSecureUUID(),
+        marker: attachment.marker,
+        kind: attachment.kind ?? "image",
+        name: attachment.name ?? "attachment",
+        mediaType: attachment.mediaType,
+        size: attachment.size ?? blob.size,
+        contentSha,
+        blob,
+      };
+    }),
+  );
+}
+
+// The durable outbox holds the payload without bytes; each placeholder names
+// the staging hydration reads the bytes from. Names come from the caller's own
+// attachment so an unnamed image stays unnamed on the wire.
+function dehydratedAttachmentRefs(
+  durable: readonly MutationAttachment[],
+  attachments?: readonly InputAttachment[],
+): InputAttachment[] {
+  return durable.map((attachment, index) => ({
     marker: attachment.marker,
-    name: attachment.name ?? "attachment",
+    kind: attachment.kind,
     mediaType: attachment.mediaType,
-    blob: attachmentBlob(attachment),
+    ...(attachments?.[index]?.name === undefined ? {} : { name: attachments[index].name }),
+    size: attachment.size,
+    contentSha: attachment.contentSha,
+    attachmentRefId: attachment.presentationId,
   }));
 }
 
@@ -4754,7 +4772,25 @@ function threadInstanceID(model: ThreadModel | undefined): string | undefined {
   return model?.instanceId ?? model?.threadId;
 }
 
-async function sendMutationIntent(intent: MutationIntent): Promise<void> {
+// The click's own Stop capture, requested before any await in the click's
+// handler. The composer's intent now hashes the staged Blobs asynchronously,
+// and a Stop pressed inside that hashing window must still land inside the
+// enqueue's cancel comparison: reading the epoch later would see the
+// post-Stop value and commit the row born un-canceled, where it would then
+// dispatch after the Stop.
+function captureComposerStopBarrier(ref: string): Promise<number> | undefined {
+  const captured = getMutationRuntime()?.storage.readStopEpoch(ref);
+  // The capture is taken before the enqueue knows whether it will be admitted
+  // (a fence refusal, a not-ready client, no storage), so a refused click never
+  // awaits this read. Attaching a handler now keeps that read's own rejection -
+  // a superseded open, a storage timeout - from surfacing as an unhandled
+  // rejection, while the promise handed to the write still rejects for the
+  // enqueue that does await it.
+  captured?.catch(() => {});
+  return captured;
+}
+
+async function sendMutationIntent(intent: MutationIntent, stopBarrier?: Promise<number>): Promise<void> {
   // The recovery fence is enforced at the shared admission every durable
   // action funnels through (enqueueMutationIntent's central check), so the
   // alternate send paths - the palette's slash fallthrough, the ask dock's
@@ -4776,7 +4812,7 @@ async function sendMutationIntent(intent: MutationIntent): Promise<void> {
   // the composer already marked owns the marker, so this call does not end it.
   const release = markInputSubmission(intent.targetRef);
   try {
-    await enqueueMutationIntent(intent);
+    await enqueueMutationIntent(intent, undefined, "enqueue", stopBarrier);
     if (sendResumesModel(intent.targetRef)) void resumeFencedForSend(intent.targetRef);
   } finally {
     release();
@@ -4804,7 +4840,7 @@ interface ComposerSubmission {
   adoptedImageRanges?: readonly ImageMarkerRange[];
 }
 
-function composerMutationIntent(
+async function composerMutationIntent(
   ref: string,
   route: ComposerMutationRoute,
   {
@@ -4817,14 +4853,14 @@ function composerMutationIntent(
     adoptedImageRanges,
   }: ComposerSubmission,
   compositionOwnerId?: string,
-): MutationIntent {
+): Promise<MutationIntent> {
   const model = trackedThreadModel(ref);
   // The store-side half of the skillInput gate (Task 12 gates the hub's
   // forwarding the same way): a target that does not advertise the
   // capability never receives a request carrying a selection, so no queue
   // entry, journal payload, or turn is created for it. An absent capability
   // reads exactly like a false one - an older daemon never sends it.
-  // The gate measures what the request will actually carry: buildComposerInput
+  // The gate measures what the request will actually carry: the dehydrated builder
   // canonicalizes (trims, drops empties and duplicates), so a whitespace-only
   // or empty-name list would send zero skill items and must not be refused.
   if (canonicalSkillNames(skillNames).length > 0 && model?.capabilities?.skillInput !== true) {
@@ -4833,11 +4869,22 @@ function composerMutationIntent(
   if (canonicalSkillNames(commandNames).length > 0 && model?.capabilities?.commandInput !== true) {
     throw new Error("command selections are not supported on this target");
   }
-  // Translated HERE, not inside buildInput: this is the submit boundary. The
-  // untranslated text rides along as composerText so a record that fails and
-  // lands in recovery can be restored into a composer with its marker anchors
-  // intact - the tiles remove those anchors, and prose is not one.
-  const input = buildComposerInput(text, attachments, skillNames, commandNames, mentions);
+  // The file half of the same capability gate: the daemon materializes files
+  // only when the target advertises it, so a payload carrying one is refused
+  // here rather than journaled as a request the target cannot serve.
+  if (
+    (attachments ?? []).some((attachment) => (attachment.kind ?? "image") === "file") &&
+    model?.capabilities?.fileInput !== true
+  ) {
+    throw new Error("file attachments are not supported on this target");
+  }
+  // Translated HERE, at the submit boundary. The untranslated text rides along
+  // as composerText so a record that fails and lands in recovery can be
+  // restored into a composer with its marker anchors intact - the tiles remove
+  // those anchors, and prose is not one.
+  const durable = await durableAttachments(attachments);
+  const refs = dehydratedAttachmentRefs(durable, attachments);
+  const input = buildDehydratedComposerInput(text, refs, skillNames, commandNames, mentions);
   const expectedInstanceId = threadInstanceID(model);
   const base = {
     targetRef: ref,
@@ -4846,7 +4893,7 @@ function composerMutationIntent(
     // cleanup and Retry can compare the fused identity (instanceId ??
     // threadId) the fence uses — see discardCanceledOfInstance.
     instanceId: model?.instanceId,
-    attachments: durableAttachments(attachments),
+    attachments: durable,
     composerText: text,
     composerMentions: mentions,
     // The missing-reference provenance rides the row: a record that restores
@@ -5249,6 +5296,7 @@ async function enqueueMutationIntent(
   intent: MutationIntent,
   onCommitted?: (record: MutationOutboxRecord) => void,
   durableWrite: "enqueue" | "interruptAndCancel" = "enqueue",
+  capturedStopBarrier?: Promise<number>,
 ): Promise<MutationOutboxRecord | undefined> {
   const ref = intent.targetRef;
   // The recovery fence, enforced at the one funnel every durable action
@@ -5309,7 +5357,8 @@ async function enqueueMutationIntent(
   // unfenceable order is a Stop whose write is created before the capture's
   // transaction can exist at all (§4's honest boundary). The Stop's own
   // interrupt record passes no barrier (it IS the click the epoch records).
-  const barrierRead = durableWrite === "enqueue" ? runtime.storage.readStopEpoch(ref) : undefined;
+  const barrierRead =
+    durableWrite === "enqueue" ? (capturedStopBarrier ?? runtime.storage.readStopEpoch(ref)) : undefined;
   await runtime.start;
   // Enqueue schedules discovery before returning; preserve the hydrated replay
   // gate now, but only a durable commit may pin this ref after its pane closes.
@@ -5560,6 +5609,18 @@ export function subscribeDirectSendAdmission(listener: (admission: DirectSendAdm
 // conflict the same way the non-durable operations do.
 async function dispatchMutationDirectly(client: AppwireClientLike, intent: MutationIntent): Promise<void> {
   const clientMutationId = createSecureUUID();
+  // The fallback carries a dehydrated composer payload just like the durable
+  // row does: hydrate the record's own Blobs here, since no outbox row and no
+  // dispatcher will do it for this transport.
+  const record: MutationRecord = {
+    ...intent,
+    payload: { ...intent.payload, clientMutationId },
+    version: 1,
+    clientMutationId,
+    intentSequence: 0,
+    createdAt: Date.now(),
+  };
+  const payload = await hydrateMutationPayload(record);
   let target = client;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -5570,7 +5631,7 @@ async function dispatchMutationDirectly(client: AppwireClientLike, intent: Mutat
         method: string,
         params: Record<string, unknown>,
       ) => Promise<unknown>;
-      await request.call(target, intent.method, { ...intent.payload, clientMutationId });
+      await request.call(target, intent.method, payload);
       // Provenance for the id no durable row records: see pendingTurns'
       // recordDirectSend.
       directSendAdmissions.publish({ clientMutationId, createdAt: Date.now() });
@@ -5636,7 +5697,7 @@ async function enqueueMutation(
   method: MutationIntent["method"],
   payload: Record<string, unknown>,
   optimisticDisplay: unknown,
-  attachments?: InputAttachment[],
+  attachments?: readonly MutationAttachment[],
   durableWrite: "enqueue" | "interruptAndCancel" = "enqueue",
 ): Promise<void> {
   await enqueueCommittedMutation(
@@ -5646,7 +5707,7 @@ async function enqueueMutation(
       instanceId: threadsStore.getState().threads.get(ref)?.instanceId,
       method,
       payload,
-      attachments: durableAttachments(attachments),
+      attachments: [...(attachments ?? [])],
       optimisticDisplay,
     },
     undefined,
@@ -5900,7 +5961,7 @@ function collectPendingRefs(
   const ref = notificationRef(n);
   for (const [pendingRef, pending] of pendingHydrations) {
     if (targetsPendingHydration(n, pending)) {
-      const entry = entryAcceptedRefs?.has(pendingRef) ? entryTranscriptRoute(pendingRef) : undefined;
+      const entry = entryAcceptedRefs?.has(pendingRef) ? existingEntryRoute(pendingRef) : undefined;
       bufferPendingNotification(
         pendingRef,
         pending,
@@ -6107,7 +6168,7 @@ function beginWatchedHydration(
   }
   const { baseModel, requestGeneration } = issuedGenerationFor(model);
   if (baseModel && baseModel !== model) putWatchedThreadModel(ref, baseModel);
-  const entryRoute = entryTranscriptRoute(ref);
+  const entryRoute = existingEntryRoute(ref);
   const pending = {
     client,
     epoch,
@@ -6441,7 +6502,7 @@ async function publishAndReconcileThreadHydration(
   // complete-window guard judges the display the replacement actually
   // established. One shot per replacement: the mark the seam left fires this
   // once, and every later publication keeps the chain's ordinary arming.
-  const replacedRoute = entryTranscriptRoute(ref);
+  const replacedRoute = existingEntryRoute(ref);
   if (replacedRoute?.ref === ref && replacedRoute.pendingReplacementRecovery) {
     replacedRoute.pendingReplacementRecovery = false;
     scheduleReplacementEntryRecovery(ref);
@@ -6931,7 +6992,7 @@ function currentClearReplayOwner(owner: ClearReplayOwner): boolean {
   const { fixture, repository, lifetime, client, epoch } = owner;
   const ref = fixture.ref;
   return (
-    entryTranscriptRoute(ref) === fixture &&
+    existingEntryRoute(ref) === fixture &&
     fixture.repository === repository &&
     fixture.lifetime === lifetime &&
     !fixture.clearInert &&
@@ -7018,12 +7079,8 @@ function handleNotification(n: AnyNotification): void {
     if (client) void handleReady(client, getReadyEpoch(), n.params.ref);
     return;
   }
-  if (n.method === "evener/auth/updated") {
-    modelsEpoch += 1;
-    modelsCache = null;
-    inflightModelsList = null;
-    inflightModelsListIsRefresh = false;
-  }
+  const updatedHost = modelCatalogUpdatedHost(n);
+  if (updatedHost !== undefined) modelListsByHost.delete(updatedHost);
   const mutationIdentities = notificationMutationIdentities(n);
   const now = Date.now();
   const wiredClient = getWiredClient();
@@ -7053,8 +7110,11 @@ function handleNotification(n: AnyNotification): void {
       }
     }
     for (const ref of refs) {
-      const fixture = entryTranscriptRoute(ref);
-      if (fixture && threadsStore.getState().clearInFlight !== undefined && canonicalThreadOwnerActive(ref)) {
+      // Only canonical owners may allocate a route here; watched-only and unowned
+      // refs reuse an existing route without creating an orphaned entry.
+      const ownerActive = canonicalThreadOwnerActive(ref);
+      const fixture = ownerActive ? entryTranscriptRoute(ref) : existingEntryRoute(ref);
+      if (fixture && threadsStore.getState().clearInFlight !== undefined && ownerActive) {
         fixture.clearRefreshGeneration = hydrationOwnerGeneration("thread", ref);
       }
       if (fixture?.ref === ref && fixture.repository && threadsStore.getState().clearInFlight === undefined) {
@@ -7073,7 +7133,7 @@ function handleNotification(n: AnyNotification): void {
         !threadsStore.getState().deletedRefs.has(ref) &&
         !threadsStore.getState().cacheLifetimes.get(ref)?.suppressed &&
         !pendingThreadHydrations.has(ref) &&
-        canonicalThreadOwnerActive(ref) &&
+        ownerActive &&
         wiredClient?.state === "ready"
       ) {
         // A content clear leaves a bare new thread and retires the old cache
@@ -8087,6 +8147,7 @@ function consumeQueueRows(
       text: queued.text,
       textComplete: queued.fullText !== undefined,
       imageCount: queued.imageCount,
+      fileCount: queued.fileCount,
       skillNames: queued.skillNames,
       commandNames: queued.commandNames,
     });
@@ -8616,7 +8677,7 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
 
   async releaseThreadAndWait(ref) {
     threadsStore.getState().releaseThread(ref);
-    return entryTranscriptRoute(ref)?.retirement;
+    return existingEntryRoute(ref)?.retirement;
   },
 
   releaseThread(ref) {
@@ -8870,7 +8931,7 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     await trackedHydrationCompletions.get(ref);
     const client = getWiredClient();
     const capturedEpoch = getReadyEpoch();
-    const fixture = entryTranscriptRoute(ref);
+    const fixture = existingEntryRoute(ref);
     const fixtureState = fixture?.ref === ref ? fixture : undefined;
     const fixtureRepository = fixtureState?.repository;
     const model = threadsStore.getState().threads.get(ref);
@@ -8895,7 +8956,7 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
         (threadsStore.getState().hydrations.get(ref) ?? 0) === capturedHydrations &&
         olderPageGeneration(ref) === capturedPageGeneration &&
         !pendingThreadHydrations.has(ref) &&
-        entryTranscriptRoute(ref) === fixtureState &&
+        existingEntryRoute(ref) === fixtureState &&
         fixtureState?.repository === fixtureRepository &&
         !threadsStore.getState().deletedRefs.has(ref)
       );
@@ -9132,13 +9193,15 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
   },
 
   async send(ref, text, attachments, skillNames, commandNames, mentions, compositionOwnerId) {
+    const stopBarrier = captureComposerStopBarrier(ref);
     await sendMutationIntent(
-      composerMutationIntent(
+      await composerMutationIntent(
         ref,
         "send",
         { text, attachments, skillNames, commandNames, mentions },
         compositionOwnerId,
       ),
+      stopBarrier,
     );
   },
 
@@ -9174,24 +9237,32 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     // continuation that dispatches after the new message. The same guard
     // refuses a second Retry press while this one's enqueue is in flight.
     if (!beginSharedSubmission(ref)) return;
+    const stopBarrier = captureComposerStopBarrier(ref);
     try {
-      await sendMutationIntent({
-        ...composerMutationIntent(ref, "send", { text: TURN_CONTINUATION_TEXT }),
-        preserveComposer: true,
-      });
+      await sendMutationIntent(
+        {
+          ...(await composerMutationIntent(ref, "send", { text: TURN_CONTINUATION_TEXT })),
+          preserveComposer: true,
+        },
+        stopBarrier,
+      );
     } finally {
       endSharedSubmission(ref);
     }
   },
 
   async steer(ref, text, attachments, skillNames, commandNames, mentions, compositionOwnerId) {
+    const stopBarrier = captureComposerStopBarrier(ref);
     await enqueueMutationIntent(
-      composerMutationIntent(
+      await composerMutationIntent(
         ref,
         "steer",
         { text, attachments, skillNames, commandNames, mentions },
         compositionOwnerId,
       ),
+      undefined,
+      "enqueue",
+      stopBarrier,
     );
   },
 
@@ -9200,14 +9271,18 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     // window so Retry cannot enqueue a continuation ahead of the queued row
     // becoming visible in the projection.
     const release = markInputSubmission(ref);
+    const stopBarrier = captureComposerStopBarrier(ref);
     try {
       await enqueueMutationIntent(
-        composerMutationIntent(
+        await composerMutationIntent(
           ref,
           "queue",
           { text, attachments, skillNames, commandNames, mentions },
           compositionOwnerId,
         ),
+        undefined,
+        "enqueue",
+        stopBarrier,
       );
     } finally {
       release();
@@ -9240,13 +9315,17 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
   },
 
   async drainAsSteer(ref, text, attachments, skillNames, commandNames, mentions, compositionOwnerId) {
+    const stopBarrier = captureComposerStopBarrier(ref);
     await enqueueMutationIntent(
-      composerMutationIntent(
+      await composerMutationIntent(
         ref,
         "drain",
         { text, attachments, skillNames, commandNames, mentions },
         compositionOwnerId,
       ),
+      undefined,
+      "enqueue",
+      stopBarrier,
     );
   },
 
@@ -9258,6 +9337,46 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     // input while the promotion is in flight (and after a refusal), and a
     // text-only input would zero the merged row's image count for exactly the
     // window in which the entry's Edit must stay refused.
+    // The optimistic input previews the composition the promoted message
+    // becomes. It is dehydrated exactly like a composer send's: the bytes stay
+    // in the outbox attachments, and only the markers and identity ride the
+    // payload. A queue row this client no longer holds bytes for keeps its
+    // count through a placeholder built from the projection's own images and
+    // files - never by parsing a preview URL's base64.
+    const durable = (display.attachments ?? []).map((attachment) => ({
+      ...attachment,
+      kind: attachment.kind ?? "image",
+    }));
+    const refs: InputAttachment[] = durable.map((attachment) => ({
+      marker: attachment.marker,
+      kind: attachment.kind,
+      mediaType: attachment.mediaType,
+      name: attachment.name,
+      size: attachment.size,
+      contentSha: attachment.contentSha,
+      attachmentRefId: attachment.presentationId,
+    }));
+    if (!durable.some((attachment) => (attachment.kind ?? "image") === "image")) {
+      for (const image of display.images ?? []) {
+        refs.push({
+          marker: refs.length + 1,
+          kind: "image",
+          mediaType: image.src.startsWith("data:") ? image.src.slice(5, image.src.indexOf(";")) : "image/png",
+          ...(image.name === undefined ? {} : { name: image.name }),
+        });
+      }
+    }
+    if (!durable.some((attachment) => attachment.kind === "file")) {
+      for (const file of display.files ?? []) {
+        refs.push({
+          marker: refs.length + 1,
+          kind: "file",
+          mediaType: file.mediaType ?? "application/octet-stream",
+          name: file.name,
+          ...(file.size === undefined ? {} : { size: file.size }),
+        });
+      }
+    }
     await enqueueMutation(
       ref,
       COMPOSER_METHODS.promote,
@@ -9270,18 +9389,11 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
         // (the recorded lineage speaks in it), where expectedEntryId's
         // ownership mapping no longer exists.
         ...(sourceMutationId !== undefined ? { sourceMutationId } : {}),
-        input: [
-          ...(display.text !== "" ? [{ type: "text", text: display.text }] : []),
-          ...(display.images ?? []).map((image) => ({
-            type: "image",
-            mediaType: image.src.startsWith("data:") ? image.src.slice(5, image.src.indexOf(";")) : "image/png",
-            data: image.src.slice(image.src.indexOf(";base64,") + ";base64,".length),
-            ...(image.name ? { name: image.name } : {}),
-          })),
-          ...(display.skillNames ?? []).map((name) => ({ type: "skill", name })),
-          ...(display.commandNames ?? []).map((name) => ({ type: "command", name })),
-        ],
+        // display.text is already wire-translated; only the composer's own text
+        // needs the marker translator.
+        input: buildDehydratedInput(display.text, refs, display.skillNames, display.commandNames),
       },
+      durable,
     );
   },
 
@@ -9314,7 +9426,7 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
       const response = await client.request("goal/set", { ref, objective });
       if (goalUpdateGenerations.get(ref) !== generation) return response;
       const goal = objective === "" ? null : { objective, status: "active", iterations: 0 };
-      entryTranscriptRoute(ref)?.repository?.acceptResponseFields({ goal });
+      existingEntryRoute(ref)?.repository?.acceptResponseFields({ goal });
       threadsStore.setState((state) => {
         const threads = replaceThread(state.threads, ref, (model) => ({ ...model, goal }));
         const watchedThreads = replaceThread(state.watchedThreads, ref, (model) => ({ ...model, goal }));
@@ -9350,18 +9462,6 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
         onCommitted?.(record);
       },
     );
-  },
-
-  async removeURL(ref, id) {
-    const model = trackedThreadModel(ref);
-    if (!canWriteSharedNotes(model)) throw new Error("Session cannot accept notes");
-    // The response carries no state; evener/urls/updated is authoritative.
-    return requestMappingConflict("urls/remove", {
-      ref,
-      clientMutationId: createSecureUUID(),
-      expectedInstanceId: threadInstanceID(model) ?? "",
-      id,
-    });
   },
 
   async rename(ref, name) {
@@ -9479,47 +9579,23 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     return requestMappingConflict("thread/fork", { ...opts, ref });
   },
 
-  async listModels(refresh) {
-    // Cache/inflight hits below need no wire call at all, so they must not
-    // block on a reconnect that a warm cache makes irrelevant - check them
-    // BEFORE waiting for a ready client, unlike the other read-only actions
-    // here (which always need the wire, so the order doesn't matter).
-    if (!refresh && modelsCache && !inflightModelsListIsRefresh) return modelsCache;
-    if (!refresh && inflightModelsList) return inflightModelsList;
-    // The ready-wait (issue #195's RCA - read-only, so it waits out a
-    // reconnect instead of failing with AppwireClient's synchronous "cannot
-    // call ... while reconnecting" rejection; see requireReadyClient's own
-    // comment) lives INSIDE this inner async call, not awaited directly
-    // here, so the inflightModelsList assignment right below still runs
-    // synchronously relative to a concurrent caller of this same method -
-    // two callers racing listModels() must agree on one in-flight request
-    // before either of them suspends, same as before this method waited on
-    // anything.
-    // No mapConflict here: model/list is a read-only listing with no
-    // turn-CAS concept (verified against every server-side handler - see
-    // this file's own describe block for the exact citations).
-    const epoch = modelsEpoch;
-    const generation = ++modelsListGeneration;
-    const request = (async () => {
-      const client = await requireReadyClient();
-      return client.request("model/list", refresh ? { refresh: true } : {});
-    })();
-    // Supersede the shared in-flight slot with the newest request either way.
-    // A refresh must not leave an older non-refresh request there: a
-    // concurrent non-refresh caller would await that pre-refresh request and
-    // receive the list the refresh was issued to replace. Every caller still
-    // receives a response; de-dupe joins the newest one.
-    inflightModelsList = request;
-    inflightModelsListIsRefresh = refresh === true;
+  async listModels(host, refresh) {
+    const slot = modelListsByHost.get(host) ?? {};
+    // Join a refresh ahead of the cached listing it replaces. Neither kind
+    // of hit needs to wait for a reconnect.
+    if (!refresh && slot.pending) return slot.pending;
+    if (!refresh && slot.cached) return slot.cached;
+    const request = requireReadyClient().then((client) =>
+      hostRequest(client, host, "model/list", refresh ? { refresh: true } : {}),
+    );
+    slot.pending = request;
+    modelListsByHost.set(host, slot);
     try {
       const resp = await request;
-      if (epoch === modelsEpoch && generation === modelsListGeneration) modelsCache = resp;
+      if (slot.pending === request) slot.cached = resp;
       return resp;
     } finally {
-      if (inflightModelsList === request) {
-        inflightModelsList = null;
-        inflightModelsListIsRefresh = false;
-      }
+      if (slot.pending === request) delete slot.pending;
     }
   },
 
@@ -9528,7 +9604,6 @@ export const threadsStore = createStore<ThreadsStoreState>(() => ({
     // failing with AppwireClient's synchronous "cannot call ... while
     // reconnecting" rejection - see requireReadyClient's own comment.
     const client = await requireReadyClient();
-    // No mapConflict here either, same reasoning as listModels above.
     const resp = await client.request("evener/tasks/list", { ref });
     return resp.data;
   },
@@ -9872,7 +9947,7 @@ function transcriptResidency(): TranscriptResidency {
 function syncTranscriptResidencyOwners(ref: string): void {
   residencyIfCreated?.connection(getReadyEpoch(), getWiredClient()?.state === "ready");
   syncCacheLifetimeForeground(ref);
-  const route = entryTranscriptRoute(ref);
+  const route = existingEntryRoute(ref);
   if (!route?.repository) return;
   // A history or mutation hold owns repository retention, not the lifetime of
   // the already-published display. Pane release drops its display separately.
@@ -9900,7 +9975,7 @@ export async function settleEntryTranscriptForTests(ref: string): Promise<void> 
   // still pending. Await the chain's own span as well, so a caller that
   // settles at that instant still waits for the convergence it observes.
   await Promise.all([trackedHydrationCompletions.get(ref), openingRecoveryCompletion(ref)]);
-  await entryTranscriptRoute(ref)?.repository?.settled();
+  await existingEntryRoute(ref)?.repository?.settled();
 }
 
 export function backgroundTranscriptSnapshotForTests(): TranscriptResidencySnapshot {
@@ -10103,14 +10178,7 @@ export function resetThreadsStoreForTests(): void {
   releaseThreadSubscriptions();
   threadsIndex.clear();
   watchedThreadsIndex.clear();
-  modelsCache = null;
-  // A request already in flight when the store resets must not repopulate the
-  // fresh cache: advancing the epoch and generation makes its late answer lose
-  // both guards, exactly as an auth change or a newer request would.
-  modelsEpoch += 1;
-  modelsListGeneration += 1;
-  inflightModelsList = null;
-  inflightModelsListIsRefresh = false;
+  modelListsByHost.clear();
   unwireNotification?.();
   unwireReady?.();
   unwireNotification = null;

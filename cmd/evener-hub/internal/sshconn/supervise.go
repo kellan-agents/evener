@@ -448,7 +448,7 @@ func (m *Manager) reconnectOnceWithMode(ctx context.Context, host hostreg.Host, 
 		// superseding attach or Close) owns the terminal announcement.
 		return false
 	}
-	m.stateEvent(host.Name, StateReconnecting)
+	m.stateEventWithErr(host.Name, StateReconnecting, err)
 	return true
 }
 
@@ -472,13 +472,15 @@ func (m *Manager) hasActiveSupervisorLocked(name string, generation uint64) bool
 }
 
 // stateAfterFailedAttach announces StateReconnecting when a loop for this
-// registration still owns recovery, and StateDisconnected otherwise.
-func (m *Manager) stateAfterFailedAttach(name string, generation uint64) {
+// registration still owns recovery, and StateDisconnected otherwise, carrying
+// the retryable attempt error so observers can surface its diagnostic without
+// treating the failure as terminal.
+func (m *Manager) stateAfterFailedAttach(name string, generation uint64, err error) {
 	if m.hasActiveSupervisor(name, generation) {
-		m.stateEvent(name, StateReconnecting)
+		m.stateEventWithErr(name, StateReconnecting, err)
 		return
 	}
-	m.stateEvent(name, StateDisconnected)
+	m.stateEventWithErr(name, StateDisconnected, err)
 }
 
 func (m *Manager) jitterFor(d time.Duration) time.Duration {
@@ -512,6 +514,9 @@ func nextBackoff(delay, limit time.Duration) time.Duration {
 // a remote command's stderr and exit status, so the refusal cannot be attributed
 // to ssh, and retrying is the safe side of that ambiguity (see ErrSSHAuth).
 func isTerminal(err error) bool {
+	if _, ok := errors.AsType[*ExecutableMismatchError](err); ok {
+		return true
+	}
 	switch {
 	case errors.Is(err, ErrProtocolIncompatible),
 		errors.Is(err, ErrHostProtocolNewer),
@@ -529,6 +534,7 @@ func isTerminal(err error) bool {
 		errors.Is(err, ErrOwnExecutableCannotServe),
 		errors.Is(err, ErrDeployUnstamped),
 		errors.Is(err, ErrDeployDisabled),
+		errors.Is(err, ErrControllerRestartRequired),
 		errors.Is(err, errRetainedInstaller),
 		errors.Is(err, errEntryBinding),
 		errors.Is(err, ErrManagerClosed):

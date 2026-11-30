@@ -196,6 +196,18 @@ func (s *RemoteHubSource) ThreadStartIdempotencySupportedIfAttached() bool {
 	return ok && client != nil && client.Features().ThreadStartIdempotency
 }
 
+// FileInputSupportedIfAttached reports whether this source is online and its
+// currently attached remote hub negotiated FeatureSet.FileInput, without
+// dialing. A missing connection is unknown and reads as unsupported, so
+// thread/start rejects a file-bearing forward before it sends anything.
+func (s *RemoteHubSource) FileInputSupportedIfAttached() bool {
+	if s == nil || !s.Online() || s.clientIfAttached == nil {
+		return false
+	}
+	client, ok := s.clientIfAttached(s.id)
+	return ok && client != nil && client.Features().FileInput
+}
+
 // call forwards one request over the current remote client and translates any
 // refs in the response back into the controller namespace. Errors bypass
 // response translation; StartThread translates its createdRef error evidence
@@ -571,6 +583,52 @@ func (s *RemoteHubSource) ReadThread(ctx context.Context, params appwire.ThreadR
 		return appwire.ThreadReadResponse{}, err
 	}
 	return out, nil
+}
+
+// ReadThreadMetadata forwards evener/thread/metadata/read to a remote peer so
+// the peer takes its own non-relaying direct snapshot path without acquiring or
+// mutating relay state. When a peer does not implement the method, it falls
+// back to a non-subscribing thread/read only when that same peer negotiated
+// SessionTools (the capability floor that honors bridge-origin snapshot reads);
+// earlier peers force a daemon subscription on thread/read, so we propagate
+// MethodNotFound and leave the shared peer connection unsubscribed.
+func (s *RemoteHubSource) ReadThreadMetadata(ctx context.Context, rawRef string) (appwire.ThreadReadResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return appwire.ThreadReadResponse{}, err
+	}
+	ref, err := s.toRemoteRef(rawRef, "")
+	if err != nil {
+		return appwire.ThreadReadResponse{}, err
+	}
+	client, err := s.resolveClient(ctx)
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return appwire.ThreadReadResponse{}, cerr
+		}
+		return appwire.ThreadReadResponse{}, s.mapConnectError(err)
+	}
+	var out appwire.ThreadReadResponse
+	err = s.callOn(ctx, client, appwire.MethodEvenerThreadMetadataRead, appwire.ThreadMetadataReadParams{Ref: ref.String()}, &out)
+	if err == nil {
+		return out, nil
+	}
+	var wireErr appwire.WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != appwire.CodeMethodNotFound {
+		return appwire.ThreadReadResponse{}, err
+	}
+	if !client.Features().SessionTools {
+		return appwire.ThreadReadResponse{}, err
+	}
+	fallback := stripRemoteSubscription(appwire.ThreadReadParams{
+		Ref:          ref.String(),
+		IncludeTurns: false,
+		Subscribe:    false,
+	})
+	var fallbackOut appwire.ThreadReadResponse
+	if err := s.callOn(ctx, client, appwire.MethodThreadRead, fallback, &fallbackOut); err != nil {
+		return appwire.ThreadReadResponse{}, err
+	}
+	return fallbackOut, nil
 }
 
 // stripRemoteSubscription removes the controller's subscription intent from a
@@ -1090,13 +1148,13 @@ func (s *RemoteHubSource) FetchRetainedItem(
 
 // TranslateItem applies the item-level translation a remote thread read
 // applies to every item: manager and authorship refs move into the controller
-// namespace, and the remote hub's own origin-relative image routes become the
-// host-qualified controller routes this hub proxies. Callers that resolve one
-// retained encoding directly, rather than reading a whole thread, use it so the
-// bytes they keep are the encoding the window showed.
+// namespace, a hub-authored delegate payload's child ref does too, and the
+// remote hub's own origin-relative image routes become the host-qualified
+// controller routes this hub proxies. Callers that resolve one retained
+// encoding directly, rather than reading a whole thread, use it so the bytes
+// they keep are the encoding the window showed.
 func (s *RemoteHubSource) TranslateItem(item appwire.ThreadItem) appwire.ThreadItem {
-	s.translateItemActor(&item)
-	s.translateItemAuthorship(&item)
+	s.translateItemRefs(&item)
 	rewriteItemImageURLs(s.id, &item)
 	return item
 }

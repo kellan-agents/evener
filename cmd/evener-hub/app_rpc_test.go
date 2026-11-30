@@ -1378,6 +1378,7 @@ func TestHubRPCRegistersExpectedHandlerSet(t *testing.T) {
 		appwire.MethodEvenerJobsOutput,
 		appwire.MethodEvenerJobsGet,
 		appwire.MethodEvenerThreadActivityRead,
+		appwire.MethodEvenerThreadMetadataRead,
 		appwire.MethodEvenerThreadDelegatesList,
 		appwire.MethodEvenerThreadJobsList,
 		appwire.MethodEvenerThreadTranscriptsList,
@@ -1404,6 +1405,7 @@ func TestHubRPCRegistersExpectedHandlerSet(t *testing.T) {
 		appwire.MethodEvenerSettingsKeybindingsPatch,
 		appwire.MethodEvenerSettingsAgentsDocGet,
 		appwire.MethodEvenerSettingsAgentsDocSet,
+		appwire.MethodEvenerSettingsSkillDirsGet,
 		appwire.MethodEvenerMarketplaceList,
 		appwire.MethodEvenerMarketplaceAdd,
 		appwire.MethodEvenerMarketplaceRemove,
@@ -1460,6 +1462,7 @@ func TestHubRPCRegistersExpectedHandlerSet(t *testing.T) {
 		appwire.MethodEvenerHostTeardownRecover,
 		appwire.MethodEvenerDaemonList,
 		appwire.MethodEvenerDaemonRetire,
+		appwire.MethodEvenerMutationStatus,
 	}
 
 	// The list is a lock, not a sample: nothing may be registered that it does

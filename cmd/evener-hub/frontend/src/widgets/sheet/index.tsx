@@ -1,10 +1,11 @@
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, useCallback, useRef, useState } from "react";
 import dialogStyles from "../dialog/dialog.module.css";
-import { OverlayPanel } from "../dialog/OverlayPanel";
+import { OverlayPanel, type SheetDismissControl } from "../dialog/OverlayPanel";
 import { requireClass } from "../internal/requireClass";
 import styles from "./sheet.module.css";
 import { useSheetSwipe } from "./useSheetSwipe";
 
+export type { SheetDismissControl };
 export type SheetSide = "right" | "bottom" | "left";
 export type SheetSize = "standard" | "wide";
 
@@ -14,8 +15,20 @@ export interface SheetProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  /** Decorative leading content anchored at the start of the header row,
+   * ahead of any leading dismiss control and title (e.g. the brand mark). */
+  headerLeading?: ReactNode;
   /** Actions beside the title, before the sheet's Close control. */
   headerActions?: ReactNode;
+  /** Omits the visible header and Close button when an external edge gutter
+   * owns the sheet's dismiss and navigation controls, keeping a visually-hidden
+   * `<h2>` title wired to `aria-labelledby`. */
+  hideHeader?: boolean;
+  /** Customizes the sheet's header dismiss button. Defaults to a trailing
+   * `CloseIcon` named `"Close"`; `placement: "leading"` renders a `size="md"`
+   * button before the `<h2>` title so a left navigation drawer's toggle aligns
+   * with its top-bar opener. */
+  dismissControl?: SheetDismissControl;
   children: ReactNode;
   footer?: ReactNode;
   /** Optional extra class appended to the panel element after the side and
@@ -64,13 +77,24 @@ export function Sheet({
   open,
   onClose,
   title,
+  headerLeading,
   headerActions,
+  hideHeader,
+  dismissControl,
   children,
   footer,
   panelClassName,
   bodyClassName,
 }: SheetProps) {
   const panelRef = useRef<HTMLDivElement>(null);
+  // OverlayPanel portals once its host marker resolves the owning document, so
+  // the panel DOM node can attach one commit after open turns true. Mirroring
+  // it in state re-runs useSheetSwipe's listener effect once the node mounts.
+  const [panelNode, setPanelNode] = useState<HTMLDivElement | null>(null);
+  const setPanel = useCallback((node: HTMLDivElement | null) => {
+    panelRef.current = node;
+    setPanelNode(node);
+  }, []);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrimRef = useRef<HTMLDivElement>(null);
 
@@ -79,6 +103,7 @@ export function Sheet({
     side,
     onClose,
     panelRef,
+    panelNode,
     bodyRef,
     scrimRef,
   });
@@ -96,7 +121,10 @@ export function Sheet({
       open={open}
       onClose={onClose}
       title={title}
+      headerLeading={headerLeading}
       headerActions={headerActions}
+      hideHeader={hideHeader}
+      dismissControl={dismissControl}
       footer={footer}
       panelClassName={composedPanelClassName}
       handle={
@@ -114,7 +142,7 @@ export function Sheet({
       headerClassName={bottomHeaderClassName}
       bodyClassName={composedBodyClassName}
       motion="slide"
-      panelRef={panelRef}
+      panelRef={setPanel}
       bodyRef={bodyRef}
       scrimRef={scrimRef}
       headerProps={bottomHeaderProps}

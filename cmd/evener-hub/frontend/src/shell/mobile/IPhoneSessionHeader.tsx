@@ -1,19 +1,26 @@
 import { type RefObject, useEffectEvent, useLayoutEffect, useState } from "react";
-import { type IPhoneHeader, type IPhoneHeaderAction, iPhoneCommand, tellIPhoneHost } from "../iPhoneHost";
+import {
+  activeWebLayerElement,
+  FLOATING_WEB_LAYER,
+  type IPhoneHeader,
+  type IPhoneHeaderAction,
+  iPhoneCommand,
+  MODAL_WEB_LAYER,
+  observeWebLayerChanges,
+  tellIPhoneHost,
+} from "../iPhoneHost";
 
-// Floating layers cover the toolbar. Inline Find docks beneath it.
-const WEB_LAYER = '[data-focus-layer], [role="listbox"], [aria-modal="true"]';
-const TOOLBAR_SURFACES = `${WEB_LAYER}, [data-find-bar]`;
-
-function containsLayer(node: Node): boolean {
-  return node instanceof Element && (node.matches(TOOLBAR_SURFACES) || node.querySelector(TOOLBAR_SURFACES) !== null);
+/** Dispatch the document-level mousedown outside-press that Menu and Popover
+ * already listen to, closing non-modal popups before an accepted native
+ * side-toolbar action opens another surface beneath --z-menu. */
+function dismissWebFloatingLayers(): void {
+  document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
 }
 
-type Props = Pick<IPhoneHeader, "id" | "sessionRef" | "title" | "leading" | "collapsed" | "needsYou"> & {
+type Props = Pick<IPhoneHeader, "id" | "sessionRef" | "title" | "leading" | "back" | "collapsed" | "needsYou"> & {
   bar: RefObject<HTMLDivElement | null>;
   edgeToolbar: boolean;
   split: boolean;
-  onFindChange(open: boolean): void;
   onAction(action: IPhoneHeaderAction): void;
 };
 
@@ -25,52 +32,52 @@ export function IPhoneSessionHeader({
   sessionRef,
   title,
   leading,
+  back,
   needsYou,
   collapsed,
   edgeToolbar,
   split,
   onAction,
-  onFindChange,
 }: Props) {
   const [height, setHeight] = useState(0);
   useLayoutEffect(() => {
     const element = bar.current;
     if (!element) return;
+    // The Duo side toolbar sits outside the WebView so non-modal menus never
+    // collide with it; the in-content top header floats over the WebView and
+    // must still yield to floating menus and listboxes.
+    const suppressingSelector = edgeToolbar ? MODAL_WEB_LAYER : FLOATING_WEB_LAYER;
     const measure = () => {
-      onFindChange(document.querySelector("[data-find-bar]") !== null);
-      setHeight(document.querySelector(WEB_LAYER) ? 0 : element.offsetHeight);
+      setHeight(activeWebLayerElement(suppressingSelector, document) ? 0 : element.offsetHeight);
     };
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(element);
-    const layers = new MutationObserver((records) => {
-      if (records.some((record) => [...record.addedNodes, ...record.removedNodes].some(containsLayer))) measure();
-    });
-    layers.observe(document.body, { childList: true, subtree: true });
+    const stopLayerObserver = observeWebLayerChanges(suppressingSelector, measure);
     return () => {
       resize.disconnect();
-      layers.disconnect();
-      onFindChange(false);
+      stopLayerObserver();
     };
-  }, [bar, onFindChange]);
+  }, [bar, edgeToolbar]);
 
   const receive = useEffectEvent((event: MessageEvent) => {
     const command = iPhoneCommand(event);
     if (command?.type !== "headerAction" || command.id !== id) return;
     const action = command.action;
-    if (leading && action === leading) onAction(leading);
-    else if (action === "find" || action === "overview") onAction(action);
+    let accepted: IPhoneHeaderAction | null = null;
+    if (leading && action === leading) accepted = leading;
+    else if (back && action === "back") accepted = "back";
+    else if (action === "find" || action === "overview") accepted = action;
+    if (!accepted) return;
+    dismissWebFloatingLayers();
+    onAction(accepted);
   });
   const shown = height > 0;
   useLayoutEffect(() => {
     const element = bar.current;
-    if (!element || !shown || (split && !edgeToolbar)) return;
-    element.toggleAttribute("inert", !edgeToolbar);
-    element.toggleAttribute("data-system-edge-actions", edgeToolbar);
-    return () => {
-      element.removeAttribute("inert");
-      element.removeAttribute("data-system-edge-actions");
-    };
+    if (!element || !shown || split || edgeToolbar) return;
+    element.setAttribute("inert", "");
+    return () => element.removeAttribute("inert");
   }, [bar, shown, edgeToolbar, split]);
   useLayoutEffect(() => {
     if (!shown) return;
@@ -84,8 +91,8 @@ export function IPhoneSessionHeader({
     if (height)
       tellIPhoneHost({
         type: "sessionHeader",
-        header: { id, sessionRef, title, leading, needsYou, collapsed, height, split },
+        header: { id, sessionRef, title, leading, ...(back ? { back: true } : {}), needsYou, collapsed, height, split },
       });
-  }, [id, sessionRef, title, leading, needsYou, collapsed, height, split]);
+  }, [id, sessionRef, title, leading, back, needsYou, collapsed, height, split]);
   return null;
 }

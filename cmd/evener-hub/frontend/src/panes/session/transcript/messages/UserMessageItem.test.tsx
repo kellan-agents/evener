@@ -1,15 +1,20 @@
-import type { ItemModel, Thread, TurnModel } from "@evener/appwire-client";
+import { formatBytes, type ItemModel, type Thread, type TurnModel } from "@evener/appwire-client";
 import { FakeClient } from "@evener/appwire-client/testing/fakeClient";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { lazy } from "react";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { registerPaneForTests } from "../../../../shell/paneRegistry";
-import { documentPaneState, resetWorkspaceStoreForTests, workspaceStore } from "../../../../shell/workspace";
+import {
+  documentPaneState,
+  type OpenPaneRecord,
+  resetWorkspaceStoreForTests,
+  workspaceStore,
+} from "../../../../shell/workspace";
 import { installLocalStorage, MemoryStorage } from "../../../../storageTestUtils";
 import { connectionStore, resetConnectionStoreForTests } from "../../../../stores/connection";
 import { resetThreadsStoreForTests } from "../../../../stores/threads";
-import { readModuleCss } from "../../../../styles/cssBlock";
+import { readModuleCss, topRuleBlock } from "../../../../styles/cssBlock";
 import { ALL_CAPABILITIES as FORK_CAPABILITIES } from "../../../../threadTestUtils";
 import { TranscriptRenderProvider } from "../../../../transcriptDisplay/renderContext";
 import "../../../doc";
@@ -18,6 +23,7 @@ import { hoverForTooltip } from "../../../../widgets/tooltip/tooltipTestUtils";
 import { readDraft } from "../../composer/draft";
 import { SessionNowContext } from "../../liveness";
 import { ignoringTurn, itemRendererFor } from "../types";
+import { SteeringItem } from "./SteeringItem";
 import speakerStyles from "./speakerheader.module.css";
 import { UserMessageItem, UserMessageView } from "./UserMessageItem";
 import styles from "./usermessageitem.module.css";
@@ -197,18 +203,91 @@ test("the body renders as a bubble wrapping the text and attachments", () => {
 
 test("user prose spans its content column, pins the prose size, and avoids pre-wrap on markdown", () => {
   const css = readModuleCss(import.meta.url, "usermessageitem.module.css");
-  const body = /\.body\s*\{([^}]*)\}/.exec(css);
-  expect(body).not.toBeNull();
-  expect(body![1]).toMatch(/(?:^|\n)\s*width:\s*100%/);
-  expect(body![1]).toMatch(/max-width:\s*100%/);
-  expect(body![1]).toMatch(/--prose-font-size:\s*var\(--font-size-prose\)/);
-  expect(body![1]).not.toMatch(/white-space:\s*pre-wrap/);
-  expect(body![1]).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-  const text = /\.text\s*\{([^}]*)\}/.exec(css);
-  expect(text?.[1]).toMatch(/font-family:\s*var\(--font-prose\)/);
-  expect(text?.[1]).toMatch(/font-size:\s*var\(--font-size-prose\)/);
-  const provisionalBody = /\.provisional\s+\.body\s*\{([^}]*)\}/.exec(css);
-  expect(provisionalBody?.[1]).toMatch(/width:\s*fit-content/);
+  const body = topRuleBlock(css, ".body");
+  expect(body).toMatch(/(?:^|\n)\s*width:\s*100%/);
+  expect(body).toMatch(/max-width:\s*100%/);
+  expect(body).toMatch(/--prose-font-size:\s*var\(--font-size-prose\)/);
+  expect(body).not.toMatch(/white-space:\s*pre-wrap/);
+  expect(body).not.toMatch(/background:\s*var\(--accent-fill\)/);
+  expect(body).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  const text = topRuleBlock(css, ".text");
+  expect(text).toMatch(/font-family:\s*var\(--font-prose\)/);
+  expect(text).toMatch(/font-size:\s*var\(--font-size-prose\)/);
+  const provisionalBody = topRuleBlock(css, ".provisional .body");
+  expect(provisionalBody).toMatch(/width:\s*fit-content/);
+  expect(provisionalBody).toMatch(/background:\s*var\(--surface-1\)/);
+  expect(provisionalBody).toMatch(/border:\s*1px dashed var\(--accent\)/);
+});
+
+test("delivered user bubbles paint white on accent-fill while leaving agent and provisional rows neutral", () => {
+  const css = readModuleCss(import.meta.url, "usermessageitem.module.css");
+  const deliveredBody = topRuleBlock(css, '.message[data-speaker="user"]:not(.provisional) .body');
+  expect(deliveredBody).toMatch(/width:\s*fit-content/);
+  expect(deliveredBody).toMatch(/align-self:\s*flex-start/);
+  expect(deliveredBody).toMatch(/justify-self:\s*start/);
+  expect(deliveredBody).toMatch(/padding:\s*var\(--space-2\)\s+var\(--space-3\)/);
+  expect(deliveredBody).toMatch(/background:\s*var\(--accent-fill\)/);
+  expect(deliveredBody).toMatch(/color:\s*var\(--on-fill\)/);
+  expect(deliveredBody).toMatch(
+    /border-radius:\s*var\(--radius-chip\)\s+var\(--radius-pane\)\s+var\(--radius-pane\)\s+var\(--radius-pane\)/,
+  );
+  expect(deliveredBody).toMatch(/--markdown-ink:\s*var\(--on-fill\)/);
+  expect(deliveredBody).toMatch(/--markdown-link:\s*var\(--on-fill\)/);
+  expect(deliveredBody).toMatch(/--quiet-ink:\s*var\(--on-fill\)/);
+  expect(deliveredBody).toMatch(/--selection-surface:\s*var\(--on-fill\)/);
+  expect(deliveredBody).toMatch(/--selection-ink:\s*var\(--accent-fill\)/);
+  expect(deliveredBody).toMatch(/--mermaid-surface:\s*var\(--surface-1\)/);
+  expect(deliveredBody).toMatch(/--mermaid-radius:\s*var\(--radius-pane\)/);
+  expect(deliveredBody).toMatch(/--mermaid-pad:\s*var\(--space-2\)/);
+  expect(css).toMatch(
+    /\.provisional\s+\.body:has\(pre,\s*hr,\s*table\),\s*\.message\[data-speaker="user"\]:not\(\.provisional\)\s+\.body:has\(pre,\s*hr,\s*table\)\s*\{[^}]*width:\s*100%/,
+  );
+  expect(css).not.toMatch(/\.message\[data-speaker="user"\]:not\(\.provisional\)\s+\.text\s*\{/);
+});
+
+test("inline markdown, entity triggers, quiet controls, and selection honor host overrides while self-surfaced blocks reset them", () => {
+  const globalCss = readModuleCss(import.meta.url, "../../../../styles/global.css");
+  const selection = topRuleBlock(globalCss, "::selection");
+  expect(selection).toMatch(/background:\s*var\(--selection-surface,\s*var\(--selection-bg\)\)/);
+  expect(selection).toMatch(/color:\s*var\(--selection-ink,\s*var\(--ink-hi\)\)/);
+
+  const markdownCss = readModuleCss(import.meta.url, "../../../../widgets/markdown/markdown.module.css");
+  expect(topRuleBlock(markdownCss, ".root a")).toMatch(/color:\s*var\(--markdown-link,\s*var\(--accent-ink\)\)/);
+  expect(topRuleBlock(markdownCss, ".inlineCode")).toMatch(/color:\s*var\(--markdown-ink,\s*var\(--ink-hi\)\)/);
+  expect(topRuleBlock(markdownCss, ".tableReflow")).toMatch(
+    /contain-intrinsic-inline-size:\s*var\(--session-measure\)/,
+  );
+  expect(markdownCss).toMatch(
+    /@container\s*\(max-width:\s*559px\)\s*\{[\s\S]*\.root \.tableReflow :where\(tbody tr\)\s*\{[^}]*--markdown-ink:\s*var\(--ink-hi\)/,
+  );
+  expect(markdownCss).toMatch(
+    /@container\s*\(max-width:\s*559px\)\s*\{[\s\S]*\.root \.tableReflow :where\(tbody tr\)\s*\{[^}]*--selection-surface:\s*var\(--selection-bg\)/,
+  );
+  expect(markdownCss).not.toMatch(/--markdown-hover:\s*var\(--hover-1\)/);
+
+  const codeblockCss = readModuleCss(import.meta.url, "../../../../widgets/codeblock/codeblock.module.css");
+  const codeRoot = topRuleBlock(codeblockCss, ".root");
+  expect(codeRoot).not.toMatch(/--quiet-/);
+  expect(codeRoot).toMatch(/--selection-surface:\s*var\(--selection-bg\)/);
+  expect(codeRoot).toMatch(/--selection-ink:\s*var\(--ink-hi\)/);
+
+  const galleryCss = readModuleCss(import.meta.url, "../flow/imagegallery.module.css");
+  const thumb = topRuleBlock(galleryCss, ".thumb");
+  expect(thumb).toMatch(/--selection-surface:\s*var\(--selection-bg\)/);
+  expect(thumb).toMatch(/--selection-ink:\s*var\(--ink-hi\)/);
+
+  const entityCss = readModuleCss(import.meta.url, "../entityref.module.css");
+  const trigger = topRuleBlock(entityCss, ".trigger");
+  expect(trigger).toMatch(/color:\s*var\(--markdown-link,\s*var\(--accent-ink\)\)/);
+
+  const buttonCss = readModuleCss(import.meta.url, "../../../../widgets/button/button.module.css");
+  expect(topRuleBlock(buttonCss, ".quiet")).toMatch(/color:\s*var\(--quiet-ink,\s*var\(--ink-hi\)\)/);
+
+  const mermaidCss = readModuleCss(import.meta.url, "../../../../widgets/mermaid/mermaid.module.css");
+  const mermaidSvg = topRuleBlock(mermaidCss, ".svg");
+  expect(mermaidSvg).toMatch(/background:\s*var\(--mermaid-surface,\s*transparent\)/);
+  expect(mermaidSvg).toMatch(/border-radius:\s*var\(--mermaid-radius,\s*0\)/);
+  expect(mermaidSvg).toMatch(/padding:\s*var\(--mermaid-pad,\s*0\)/);
 });
 
 test("renders GFM markdown in user messages and escapes raw HTML", () => {
@@ -622,4 +701,72 @@ test("absent provisional renders exactly today's output (regression pin)", () =>
   render(<UserMessageView item={item({ text: "delivered body", startedAt: "2026-09-21T16:00:00.000Z" })} />);
   expect(document.querySelector('[data-testid="user-message-item"][data-provisional]')).toBeNull();
   expect(screen.getByTestId("user-bubble").textContent).toContain("delivered body");
+});
+
+// --- attached files ---------------------------------------------------------
+// A delivered user item carries the wire's file metadata. The staged bytes are
+// named by `path`; a pathless pending record names no readable file yet.
+
+function sourcePaneFor(ref: string): void {
+  resetWorkspaceStoreForTests();
+  const source: OpenPaneRecord = { id: "source", type: "session", params: { ref }, slot: "main" };
+  workspaceStore.setState({ panes: [source], focusedPaneId: source.id });
+}
+
+test("a user message renders its files as openable controls beside the image gallery", async () => {
+  const user = userEvent.setup();
+  sourcePaneFor("local:sess_1");
+  const file = { name: "report.pdf", size: 2048, path: "/scratch/uploads/report.pdf" };
+  render(
+    <TranscriptRenderProvider sessionRef="local:sess_1" sourcePaneId="source">
+      <UserMessageItem
+        item={item({ text: "see attached", images: [{ src: "data:image/png;base64,x" }], files: [file] })}
+        turn={turn}
+        live={false}
+        sessionRef="local:sess_1"
+      />
+    </TranscriptRenderProvider>,
+  );
+
+  const control = screen.getByTestId("file-attachment-button");
+  expect(control.textContent).toContain(file.name);
+  expect(control.textContent).toContain(formatBytes(file.size));
+  expect(screen.getByTestId("image-gallery-thumb")).toBeTruthy();
+
+  await user.click(control);
+  const document = workspaceStore
+    .getState()
+    .panes.find((pane) => pane.type === "doc" && (pane.params as { root?: string }).root === "attached");
+  if (!document) throw new Error("clicking the file did not open an attached document");
+  expect(document.params).toEqual({
+    session: "local:sess_1",
+    path: file.name,
+    root: "attached",
+    attachedTarget: file.path,
+    kind: "file",
+  });
+});
+
+test("a user-sourced steering item renders the same file controls", () => {
+  sourcePaneFor("local:sess_1");
+  const file = { name: "notes.txt", size: 1024, path: "/scratch/uploads/notes.txt" };
+  render(
+    <TranscriptRenderProvider sessionRef="local:sess_1" sourcePaneId="source">
+      <SteeringItem
+        item={item({ type: "steering", source: "user", text: "steer", files: [file] })}
+        turn={turn}
+        live={false}
+        sessionRef="local:sess_1"
+      />
+    </TranscriptRenderProvider>,
+  );
+  expect(screen.getByTestId("file-attachment-button").textContent).toContain(file.name);
+});
+
+test("a pathless pending file renders a non-interactive marker, not a button", () => {
+  render(<UserMessageView item={item({ text: "", files: [{ name: "waiting.pdf", size: 512 }] })} />);
+  const marker = screen.getByTestId("file-attachment-chip");
+  expect(marker.textContent).toContain("waiting.pdf");
+  expect(marker.textContent).toContain(formatBytes(512));
+  expect(screen.queryByTestId("file-attachment-button")).toBeNull();
 });

@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"primeradiant.com/evener/appwire"
+	"primeradiant.com/evener/buildinfo"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostops"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostreg"
+	"primeradiant.com/evener/internal/hubendpoint"
 )
 
 func TestRefreshLaunchContractUpdatesAbsenceOnlyOnSuccessfulProbe(t *testing.T) {
@@ -309,4 +314,726 @@ func TestOperationRestartReconcilesDeployment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsTerminalDrift(t *testing.T) {
+	mismatch := &ExecutableMismatchError{Host: "alpha"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "typed executable mismatch", err: fmt.Errorf("%w: %w", ErrRestart, mismatch), want: true},
+		{name: "controller restart required", err: ErrControllerRestartRequired, want: true},
+		{name: "controller restart required wrapped in a restart", err: fmt.Errorf("%w: %w", ErrRestart, ErrControllerRestartRequired), want: true},
+		{name: "plain restart", err: ErrRestart, want: false},
+	} {
+		if got := isTerminal(tc.err); got != tc.want {
+			t.Fatalf("%s: isTerminal(%v) = %t, want %t", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestChannelLost(t *testing.T) {
+	ch := &Channel{lost: make(chan struct{})}
+	select {
+	case <-ch.Lost():
+		t.Fatal("a fresh channel reported its link lost")
+	default:
+	}
+	ch.markLost()
+	select {
+	case <-ch.Lost():
+	default:
+		t.Fatal("markLost did not close Lost()")
+	}
+	ch.markLost()
+	select {
+	case <-ch.Lost():
+	default:
+		t.Fatal("a repeated markLost reopened Lost()")
+	}
+}
+
+func TestInPlaceRestartLifecycle(t *testing.T) {
+	host := hostreg.Host{Name: "alpha", SSH: "dev@alpha.example", EvenerPath: "/opt/evener/bin/evener"}
+	registry := testRegistry(t, host)
+	host, _ = registry.Get(host.Name)
+	m := newTestManager(t, registry, &fakeRunner{startFn: goodStartFn(t)}, Options{})
+	holder := attachUnderGateCaller()
+	if err := m.MarkInPlaceRestartDispatched(host.Name, holder); !errors.Is(err, hostops.ErrGateNotHeld) {
+		t.Fatalf("MarkInPlaceRestartDispatched without the gate = %v, want ErrGateNotHeld", err)
+	}
+	if err := m.ClearPendingRestartForOperation(host.Name, holder); !errors.Is(err, hostops.ErrGateNotHeld) {
+		t.Fatalf("ClearPendingRestartForOperation without the gate = %v, want ErrGateNotHeld", err)
+	}
+	if err := m.RetainStartupRecoveryForOperation(host, holder, "tipsha1234", nil); !errors.Is(err, hostops.ErrGateNotHeld) {
+		t.Fatalf("RetainStartupRecoveryForOperation without the gate = %v, want ErrGateNotHeld", err)
+	}
+	release, err := m.TryAcquire(host.Name, holder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	seed := func() {
+		m.storePendingRestart(host.Name, pendingRestartState{
+			deployment: true, restart: true, writeAcknowledged: true, expectedVersion: "tipsha1234",
+			installTarget: host.EvenerPath,
+			replaced:      hubIdentity{version: "oldsha", startedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		})
+	}
+	attempt := &ensureAttempt{
+		m:            m,
+		ctx:          t.Context(),
+		host:         host,
+		facts:        Preflight{OS: "linux", Arch: "amd64", Protocol: appwire.ProtocolVersion, Version: "tipsha1234"},
+		report:       hubendpoint.Report{State: "running"},
+		runningKnown: true,
+		running:      hubIdentity{version: "tipsha1234", startedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)},
+	}
+	seed()
+	if ch, err := attempt.attachLive(); err != nil || ch != nil {
+		t.Fatalf("attachLive before an in-place dispatch = (%v, %v), want the pending effect to block the attach", ch, err)
+	}
+	if err := m.MarkInPlaceRestartDispatched(host.Name, holder); err != nil {
+		t.Fatal(err)
+	}
+	if pending := m.pendingRestart(host.Name); !pending.inPlaceDispatched || !pending.active() || !pending.deployment {
+		t.Fatalf("after MarkInPlaceRestartDispatched: %+v, want the intent preserved and marked dispatched", pending)
+	}
+	// settlePending must NOT clear an in-place deployment intent during reattach
+	// even when the endpoint report already shows the new build and start time:
+	// the operation clears or converts the intent only after AppWire verification.
+	if err := attempt.settlePending(); err != nil {
+		t.Fatalf("settlePending while in-place restart is dispatched: %v", err)
+	}
+	if pending := m.pendingRestart(host.Name); !pending.inPlaceDispatched || !pending.active() || !pending.deployment {
+		t.Fatalf("settlePending cleared or altered in-place deployment intent before AppWire verification: %+v", pending)
+	}
+	stoppedAttempt := &ensureAttempt{
+		m:      m,
+		ctx:    t.Context(),
+		host:   host,
+		facts:  Preflight{OS: "linux", Arch: "amd64", Protocol: appwire.ProtocolVersion},
+		report: hubendpoint.Report{State: "stopped"},
+	}
+	if ch, err := stoppedAttempt.attachLive(); ch != nil || !errors.Is(err, ErrSSHStart) || isTerminal(err) {
+		t.Fatalf("attachLive while in-place restart endpoint is momentarily stopped = (%v, %v), want retryable ErrSSHStart so reattach stays read-only", ch, err)
+	}
+	ch, err := attempt.attachLive()
+	if err != nil || ch == nil {
+		t.Fatalf("attachLive after an in-place dispatch = (%v, %v), want a direct attach", ch, err)
+	}
+	t.Cleanup(func() { _ = ch.Close() })
+	if !m.pendingRestart(host.Name).active() {
+		t.Fatal("attaching cleared the in-place restart intent before verification")
+	}
+	if err := m.ClearPendingRestartForOperation(host.Name, holder); err != nil {
+		t.Fatal(err)
+	}
+	if m.pendingRestart(host.Name).active() {
+		t.Fatal("ClearPendingRestartForOperation left the verified intent active")
+	}
+
+	seed()
+	if err := m.RetainStartupRecoveryForOperation(host, holder, "tipsha1234", nil); err != nil {
+		t.Fatal(err)
+	}
+	if pending := m.pendingRestart(host.Name); !pending.start || pending.deployment || pending.inPlaceDispatched || !pending.active() {
+		t.Fatalf("after RetainStartupRecoveryForOperation: %+v, want start recovery retained and the deployment cleared", pending)
+	}
+	if err := m.ClearPendingRestartForOperation(host.Name, holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MarkInPlaceRestartDispatched(host.Name, holder); err != nil {
+		t.Fatal(err)
+	}
+	if pending := m.pendingRestart(host.Name); pending.active() || pending.inPlaceDispatched {
+		t.Fatalf("MarkInPlaceRestartDispatched without prior intent fabricated %+v", pending)
+	}
+	if err := m.RetainStartupRecoveryForOperation(host, holder, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if pending := m.pendingRestart(host.Name); pending.active() {
+		t.Fatalf("RetainStartupRecoveryForOperation without prior intent or version fabricated %+v", pending)
+	}
+	validateCalls := 0
+	if err := m.RetainStartupRecoveryForOperation(host, holder, "v1.2.3", func() error {
+		validateCalls++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending := m.pendingRestart(host.Name)
+	if !pending.active() || !pending.start || pending.deployment || pending.expectedVersion != "v1.2.3" || pending.binding == nil {
+		t.Fatalf("standalone RetainStartupRecoveryForOperation = %+v, want entry-bound start intent for v1.2.3", pending)
+	}
+	if err := m.checkEffectBinding(pending.binding); err != nil || validateCalls != 1 {
+		t.Fatalf("checkEffectBinding = %v (calls=%d), want nil with 1 call", err, validateCalls)
+	}
+}
+
+func TestDeployWithSpec(t *testing.T) {
+	const targetPath = "/srv/evener/evener"
+	newRunner := func() *fakeRunner {
+		return &fakeRunner{runFn: func(_ context.Context, argv []string, stdin io.Reader) ([]byte, error) {
+			switch classifyRemote(argv) {
+			case opInstallDirProbe:
+				return nil, nil
+			case opResolveExec:
+				return []byte(targetPath + "\n"), nil
+			case opBinaryInstall:
+				if stdin != nil {
+					_, _ = io.Copy(io.Discard, stdin)
+				}
+				return nil, nil
+			case opPresenceProbe:
+				return nil, nil
+			case opLaunchCheck:
+				return launchContract("newsha"), nil
+			default:
+				return nil, fmt.Errorf("unexpected remote command: %v", argv)
+			}
+		}}
+	}
+	seedRetained := func(t *testing.T, m *Manager, host hostreg.Host) {
+		t.Helper()
+		m.storePendingRestart(host.Name, pendingRestartState{
+			deployment: true, restart: true, command: "evener hub start --config x",
+			expectedVersion: "oldsha", installTarget: targetPath,
+			selected: &selectedOwner{host: host, report: hubendpoint.Report{State: "running"}},
+		})
+	}
+
+	t.Run("skip-owner-probe supersedes an ensure intent", func(t *testing.T) {
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example"}
+		registry := testRegistry(t, host)
+		host, _ = registry.Get(host.Name)
+		fr := newRunner()
+		m := newTestManager(t, registry, fr, Options{controllerVersionOverride: "newsha", BuildBinary: writeStageBinary})
+		seedRetained(t, m, host)
+		target, _, err := m.DeployForOperationWithSpec(t.Context(), host, Preflight{OS: "linux", Arch: "amd64"}, true, nil, nil, DeployTargetSpec{
+			TargetPath: targetPath, ExpectedVersion: "newsha", SkipOwnerProbe: true,
+		})
+		if err != nil || target != targetPath {
+			t.Fatalf("DeployForOperationWithSpec = (%q, %v), want %q", target, err, targetPath)
+		}
+		pending := m.pendingRestart(host.Name)
+		if pending.selected != nil || pending.command != "" || !pending.deployment || !pending.restart {
+			t.Fatalf("pending after a skip-owner-probe deploy = %+v, want no selected owner or command", pending)
+		}
+		if pending.installTarget != targetPath || pending.expectedVersion != "newsha" {
+			t.Fatalf("pending write identity = %+v, want target %q and version %q", pending, targetPath, "newsha")
+		}
+		if got := m.resolvedTarget(host.Name); got != targetPath {
+			t.Fatalf("resolved target = %q, want the spec target %q", got, targetPath)
+		}
+		requireNoRemoteOps(t, fr, "skip-owner-probe deploy", opHubEndpoint, opProcessFiles, opProcessArgv, opLaunchdList, opUserName, opSystemdUnits)
+	})
+
+	t.Run("skip-owner-probe supersedes an explicit operation", func(t *testing.T) {
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example"}
+		registry := testRegistry(t, host)
+		host, _ = registry.Get(host.Name)
+		fr := newRunner()
+		m := newTestManager(t, registry, fr, Options{controllerVersionOverride: "newsha", BuildBinary: writeStageBinary})
+		prior := pendingRestartState{
+			deployment: true, restart: true, command: "evener hub start --config x",
+			expectedVersion: "oldsha", installTarget: targetPath,
+			selected: &selectedOwner{host: host, report: hubendpoint.Report{State: "running"}},
+			binding:  &effectBinding{registration: host, operationID: "op-1"},
+		}
+		m.storePendingRestart(host.Name, prior)
+		superseded := ""
+		journal := &DeploymentJournal{OperationID: "op-2", Supersede: func(priorOperationID string) error {
+			superseded = priorOperationID
+			return nil
+		}}
+		target, _, err := m.DeployForOperationWithSpec(t.Context(), host, Preflight{OS: "linux", Arch: "amd64"}, true, func() error { return nil }, journal, DeployTargetSpec{
+			TargetPath: targetPath, ExpectedVersion: "newsha", SkipOwnerProbe: true,
+		})
+		if err != nil || target != targetPath || superseded != "op-1" {
+			t.Fatalf("DeployForOperationWithSpec = (%q, %v, superseded %q), want %q and op-1", target, err, superseded, targetPath)
+		}
+		if pending := m.pendingRestart(host.Name); pending.selected != nil || pending.command != "" {
+			t.Fatalf("pending after an explicit skip-owner-probe supersession = %+v, want no selected owner or command", pending)
+		}
+		requireNoRemoteOps(t, fr, "skip-owner-probe explicit deploy", opHubEndpoint, opProcessFiles, opProcessArgv, opLaunchdList, opUserName, opSystemdUnits)
+	})
+
+	t.Run("skip-owner-probe repair refuses redirected symlink target", func(t *testing.T) {
+		const (
+			symlinkPath      = "/srv/evener/bin/evener"
+			recordedTarget   = "/srv/evener/v1/evener"
+			redirectedTarget = "/srv/evener/v2/evener"
+		)
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: symlinkPath}
+		registry := testRegistry(t, host)
+		host, _ = registry.Get(host.Name)
+		writes := 0
+		fr := &fakeRunner{runFn: func(_ context.Context, argv []string, stdin io.Reader) ([]byte, error) {
+			remote := sshRemoteCommand(argv)
+			switch classifyRemote(argv) {
+			case opInstallDirProbe:
+				return nil, nil
+			case opResolveExec:
+				if strings.Contains(remote, recordedTarget) {
+					return []byte(recordedTarget + "\n"), nil
+				}
+				return []byte(redirectedTarget + "\n"), nil
+			case opBinaryInstall:
+				writes++
+				if stdin != nil {
+					_, _ = io.Copy(io.Discard, stdin)
+				}
+				return nil, nil
+			case opLaunchCheck:
+				return launchContract("oldsha"), nil
+			default:
+				return nil, fmt.Errorf("unexpected remote command: %v", argv)
+			}
+		}}
+		m := newTestManager(t, registry, fr, Options{controllerVersionOverride: "newsha", BuildBinary: writeStageBinary})
+		m.storePendingRestart(host.Name, pendingRestartState{
+			deployment: true, restart: true, skipOwnerProbe: true,
+			expectedVersion: "newsha", installTarget: recordedTarget,
+		})
+		_, err := m.RestartForOperation(t.Context(), host, Preflight{OS: "linux", Arch: "amd64"}, nil)
+		if !errors.Is(err, errOwnerSelectionMismatch) || writes != 0 {
+			t.Fatalf("RestartForOperation on redirected symlink = %v (writes=%d), want errOwnerSelectionMismatch and 0 writes", err, writes)
+		}
+	})
+}
+
+func TestCheckInstalledProtocolRefusesNewerProtocol(t *testing.T) {
+	host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: "/opt/evener/bin/evener"}
+	t.Run("newer staged protocol refused", func(t *testing.T) {
+		fr := &fakeRunner{runFn: func(_ context.Context, _ []string, _ io.Reader) ([]byte, error) {
+			return []byte(`{"protocol":"evener-appwire-v999","version":"v9.9.9","hub_endpoint_schema":1}`), nil
+		}}
+		m := newTestManager(t, testRegistry(t, host), fr, Options{})
+		if _, err := m.CheckInstalledProtocol(t.Context(), host, Preflight{OS: "linux", Arch: "amd64"}); !errors.Is(err, ErrHostProtocolNewer) {
+			t.Fatalf("CheckInstalledProtocol = %v, want ErrHostProtocolNewer", err)
+		}
+	})
+	t.Run("compatible staged protocol accepted", func(t *testing.T) {
+		fr := &fakeRunner{runFn: func(_ context.Context, _ []string, _ io.Reader) ([]byte, error) {
+			return launchContract("v1.0.0"), nil
+		}}
+		m := newTestManager(t, testRegistry(t, host), fr, Options{})
+		version, err := m.CheckInstalledProtocol(t.Context(), host, Preflight{OS: "linux", Arch: "amd64"})
+		if err != nil || version != "v1.0.0" {
+			t.Fatalf("CheckInstalledProtocol = (%q, %v), want (\"v1.0.0\", nil)", version, err)
+		}
+	})
+}
+
+func TestValidateEndpointConfigAndWillPush(t *testing.T) {
+	host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: "/opt/evener/bin/evener"}
+	facts := Preflight{OS: "linux", Arch: "amd64", LaunchCheckKnown: true, HubEndpointSchema: 1}
+	t.Run("ValidateEndpointConfig rejects malformed hub.toml and accepts valid report", func(t *testing.T) {
+		badFR := &fakeRunner{runFn: func(_ context.Context, _ []string, _ io.Reader) ([]byte, error) {
+			return []byte("[hub] config: toml: line 1: invalid syntax\n"), &RunError{Err: exitStatus(t, 1)}
+		}}
+		mBad := newTestManager(t, testRegistry(t, host), badFR, Options{})
+		if err := mBad.ValidateEndpointConfig(t.Context(), host, facts); !errors.Is(err, ErrSSHStart) {
+			t.Fatalf("ValidateEndpointConfig malformed = %v, want ErrSSHStart", err)
+		}
+
+		goodFR := &fakeRunner{runFn: func(_ context.Context, _ []string, _ io.Reader) ([]byte, error) {
+			return []byte(`{"schema_version":1,"state":"running","config_path":"/home/dev/.config/evener/hub.toml","hub_state_root":"/home/dev/.local/state/evener","configured_listen_addr":"127.0.0.1:9180","listen_source":"default","running":{"schema_version":1,"boot_id":"boot-1","pid":4242,"started_at":"2026-10-15T00:00:00Z","config_path":"/home/dev/.config/evener/hub.toml","hub_state_root":"/home/dev/.local/state/evener","requested_listen_addr":"127.0.0.1:9180","listen_source":"default","bound_addr":"127.0.0.1:9180","local_url":"http://127.0.0.1:9180","loopback_url":"http://127.0.0.1:9180","version":"dev"}}`), nil
+		}}
+		mGood := newTestManager(t, testRegistry(t, host), goodFR, Options{})
+		if err := mGood.ValidateEndpointConfig(t.Context(), host, facts); err != nil {
+			t.Fatalf("ValidateEndpointConfig valid = %v, want nil", err)
+		}
+	})
+
+	t.Run("WillPush distinguishes binary pushes from cross-platform installer fallback", func(t *testing.T) {
+		reg := testRegistry(t, host)
+		ownMgr := newTestManager(t, reg, &fakeRunner{}, Options{BuildBinary: writeStageBinary, OwnExecutable: true})
+		if ownMgr.WillPush(Preflight{OS: "plan9", Arch: "riscv64"}) {
+			t.Fatal("OwnExecutable WillPush returned true for a foreign platform")
+		}
+		buildSrcMgr := newTestManager(t, reg, &fakeRunner{}, Options{BuildSource: "/srv/evener-src"})
+		if !buildSrcMgr.WillPush(Preflight{OS: "darwin", Arch: "arm64"}) {
+			t.Fatal("BuildSource WillPush returned false for a cross-platform target")
+		}
+		noBuildMgr := newTestManager(t, reg, &fakeRunner{}, Options{})
+		if noBuildMgr.WillPush(Preflight{OS: "linux", Arch: "amd64"}) {
+			t.Fatal("no-build WillPush returned true")
+		}
+	})
+}
+
+func TestHostServiceManagedDetectsSystemdAndLaunchd(t *testing.T) {
+	host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: "/opt/evener/bin/evener"}
+	runningReport := `{"schema_version":1,"state":"running","config_path":"/home/dev/.config/evener/hub.toml","hub_state_root":"/home/dev/.local/state/evener","configured_listen_addr":"127.0.0.1:9180","listen_source":"default","running":{"schema_version":1,"boot_id":"boot-1","pid":4242,"started_at":"2026-10-15T00:00:00Z","config_path":"/home/dev/.config/evener/hub.toml","hub_state_root":"/home/dev/.local/state/evener","requested_listen_addr":"127.0.0.1:9180","listen_source":"default","bound_addr":"127.0.0.1:9180","local_url":"http://127.0.0.1:9180","loopback_url":"http://127.0.0.1:9180","version":"dev"}}`
+
+	cases := []struct {
+		name      string
+		osName    string
+		secondOut string
+		want      bool
+	}{
+		{name: "linux system systemd unit", osName: "linux", secondOut: "0::/system.slice/evener-hub.service\n", want: true},
+		{name: "linux user systemd unit", osName: "linux", secondOut: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/evener-hub.service\n", want: true},
+		{name: "linux ad-hoc session scope", osName: "linux", secondOut: "0::/user.slice/user-1000.slice/session-42.scope\n", want: false},
+		{name: "linux container root cgroup", osName: "linux", secondOut: "0::/\n", want: false},
+		{name: "darwin launchd evener-hub job", osName: "darwin", secondOut: "PID\tStatus\tLabel\n4242\t0\tcom.primeradiant.evener-hub\n", want: true},
+		{name: "darwin ad-hoc process absent from launchctl", osName: "darwin", secondOut: "PID\tStatus\tLabel\n9999\t0\tcom.apple.Finder\n", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			fr := &fakeRunner{runFn: func(_ context.Context, _ []string, _ io.Reader) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					return []byte(runningReport), nil
+				}
+				return []byte(tc.secondOut), nil
+			}}
+			m := newTestManager(t, testRegistry(t, host), fr, Options{})
+			got, err := m.HostServiceManaged(t.Context(), host, Preflight{OS: tc.osName, Arch: "amd64", LaunchCheckKnown: true, HubEndpointSchema: 1})
+			if err != nil {
+				t.Fatalf("HostServiceManaged: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("HostServiceManaged(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeployInstallerWithSpecChannelTipAndProtocolNewer(t *testing.T) {
+	origChannel, origSHA, origDirty := buildinfo.Channel, buildinfo.GitSHA, buildinfo.GitDirty
+	t.Cleanup(func() {
+		buildinfo.Channel, buildinfo.GitSHA, buildinfo.GitDirty = origChannel, origSHA, origDirty
+	})
+	buildinfo.Channel = "snapshot"
+	buildinfo.GitSHA = "aaaaaaa"
+	buildinfo.GitDirty = ""
+
+	const targetPath = "/Users/dev/.local/bin/evener"
+	runInstallerCase := func(t *testing.T, installedContract []byte, spec DeployTargetSpec) (*Manager, Preflight, error, bool) {
+		t.Helper()
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: targetPath}
+		reg := testRegistry(t, host)
+		host, _ = reg.Get(host.Name)
+		installed := false
+		fr := &fakeRunner{runFn: func(_ context.Context, argv []string, stdin io.Reader) ([]byte, error) {
+			if stdin != nil {
+				_, _ = io.Copy(io.Discard, stdin)
+			}
+			remote := sshRemoteCommand(argv)
+			switch {
+			case strings.Contains(remote, "EVENER_INSTALL_VERSION="):
+				installed = true
+				return nil, nil
+			case strings.Contains(remote, "launch-check"):
+				if !installed {
+					return launchContract("aaaaaaa"), nil
+				}
+				if strings.Contains(remote, "--protocol") && strings.Contains(string(installedContract), "evener-appwire-v999") {
+					return fmt.Appendf(nil, "unsupported appwire protocol %q (supported %q)\n", appwire.ProtocolVersion, "evener-appwire-v999"), &RunError{Err: exitStatus(t, 1)}
+				}
+				return installedContract, nil
+			default:
+				return nil, nil
+			}
+		}}
+		m := newTestManager(t, reg, fr, Options{controllerVersionOverride: "aaaaaaa"})
+		_, after, err := m.DeployForOperationWithSpec(t.Context(), host, Preflight{OS: "darwin", Arch: "arm64", Home: "/Users/dev"}, true, nil, nil, spec)
+		return m, after, err, installed
+	}
+
+	t.Run("accepts planned snapshot tip without post-install tip lookup", func(t *testing.T) {
+		tipCalls := 0
+		m, after, err, installed := runInstallerCase(t, launchContract("bbbbbbb"), DeployTargetSpec{
+			TargetPath:      targetPath,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+			CheckChannelTip: func(context.Context, string) (string, error) {
+				tipCalls++
+				return "bbbbbbb1234567890", nil
+			},
+		})
+		if err != nil || !installed {
+			t.Fatalf("DeployForOperationWithSpec = %v (installed=%t), want nil and true", err, installed)
+		}
+		// One pre-install snapshot capture; zero post-install lookups needed.
+		if after.Version != "bbbbbbb" || tipCalls != 1 {
+			t.Fatalf("after.Version=%q tipCalls=%d, want bbbbbbb and 1", after.Version, tipCalls)
+		}
+		if pending := m.pendingRestart("alpha"); pending.expectedVersion != "bbbbbbb" || pending.expectedGitSHA != "" {
+			t.Fatalf("pending = %+v, want expectedVersion=bbbbbbb and empty expectedGitSHA", pending)
+		}
+	})
+
+	t.Run("accepts moved snapshot tip verified by CheckChannelTip and stamps pending intent", func(t *testing.T) {
+		tipCalls := 0
+		m, after, err, installed := runInstallerCase(t, launchContract("ccccccc"), DeployTargetSpec{
+			TargetPath:      targetPath,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+			CheckChannelTip: func(context.Context, string) (string, error) {
+				tipCalls++
+				return "ccccccc9876543210", nil
+			},
+		})
+		if err != nil || !installed {
+			t.Fatalf("DeployForOperationWithSpec = %v (installed=%t), want nil and true", err, installed)
+		}
+		// Resolved once pre-install and cached in acceptedChannelTip (no duplicate lookup in completeDeployLegWithSpec).
+		if after.Version != "ccccccc" || tipCalls != 1 {
+			t.Fatalf("after.Version=%q tipCalls=%d, want ccccccc and 1", after.Version, tipCalls)
+		}
+		if pending := m.pendingRestart("alpha"); pending.expectedVersion != "ccccccc" || pending.expectedGitSHA != "" {
+			t.Fatalf("pending = %+v, want expectedVersion=ccccccc and empty expectedGitSHA", pending)
+		}
+	})
+
+	t.Run("accepts pre-install snapshot tip even if channel advances again or lookup fails post-install", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			postTip string
+			postErr error
+		}{
+			{name: "channel advances again during download", postTip: "eeeeeee1111111111"},
+			{name: "post-install tip lookup returns network error", postErr: errors.New("github unreachable")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls := 0
+				m, after, err, installed := runInstallerCase(t, launchContract("ccccccc"), DeployTargetSpec{
+					TargetPath:      targetPath,
+					ExpectedVersion: "bbbbbbb",
+					AllowChannelTip: true,
+					Channel:         "snapshot",
+					SkipOwnerProbe:  true,
+					CheckChannelTip: func(context.Context, string) (string, error) {
+						calls++
+						if calls == 1 {
+							return "ccccccc9876543210", nil
+						}
+						return tc.postTip, tc.postErr
+					},
+				})
+				if err != nil || !installed {
+					t.Fatalf("DeployForOperationWithSpec = %v (installed=%t), want nil and true", err, installed)
+				}
+				if after.Version != "ccccccc" || calls != 1 {
+					t.Fatalf("after.Version=%q calls=%d, want ccccccc and 1", after.Version, calls)
+				}
+				if pending := m.pendingRestart("alpha"); pending.expectedVersion != "ccccccc" {
+					t.Fatalf("pending.expectedVersion = %q, want ccccccc", pending.expectedVersion)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects unverified commit with ErrVersionMismatch", func(t *testing.T) {
+		_, _, err, installed := runInstallerCase(t, launchContract("ddddddd"), DeployTargetSpec{
+			TargetPath:      targetPath,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+			CheckChannelTip: func(context.Context, string) (string, error) {
+				return "ccccccc9876543210", nil
+			},
+		})
+		if !installed || !errors.Is(err, ErrVersionMismatch) {
+			t.Fatalf("DeployForOperationWithSpec = %v (installed=%t), want ErrVersionMismatch after install", err, installed)
+		}
+	})
+
+	t.Run("refuses installed binary speaking newer AppWire protocol before restart", func(t *testing.T) {
+		newerContract := []byte(`{"protocol":"evener-appwire-v999","version":"bbbbbbb","hub_endpoint_schema":1,"launch_flags":["api-log"]}`)
+		_, _, err, installed := runInstallerCase(t, newerContract, DeployTargetSpec{
+			TargetPath:      targetPath,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+		})
+		if !installed || !errors.Is(err, ErrHostProtocolNewer) {
+			t.Fatalf("DeployForOperationWithSpec = %v (installed=%t), want ErrHostProtocolNewer after install", err, installed)
+		}
+	})
+
+	t.Run("preserves shared backing file when evener_path is a cross-prefix symlink alias so SSH ownership matches", func(t *testing.T) {
+		const (
+			configuredAlias = "/usr/local/bin/evener"
+			servingLaunch   = "/Users/jesse/.local/bin/evener"
+			sharedBacking   = "/Users/jesse/.local/share/evener/bin/evener"
+		)
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: configuredAlias}
+		reg := testRegistry(t, host)
+		host, _ = reg.Get(host.Name)
+		links := map[string]string{
+			configuredAlias: sharedBacking,
+			servingLaunch:   sharedBacking,
+		}
+		installed := false
+		var gotShareBindir string
+		fr := &fakeRunner{runFn: func(_ context.Context, argv []string, stdin io.Reader) ([]byte, error) {
+			if stdin != nil {
+				_, _ = io.Copy(io.Discard, stdin)
+			}
+			remote := sshRemoteCommand(argv)
+			switch {
+			case strings.Contains(remote, "EVENER_INSTALL_VERSION="):
+				installed = true
+				for field := range strings.FieldsSeq(remote) {
+					if v, ok := strings.CutPrefix(field, "EVENER_SHARE_BINDIR="); ok {
+						gotShareBindir = strings.Trim(v, "'\"")
+					}
+				}
+				if gotShareBindir != "" {
+					// Model install.sh's `ln -s "$share_bindir/evener" "$bindir/evener"`.
+					links[configuredAlias] = gotShareBindir + "/evener"
+				}
+				return nil, nil
+			case strings.Contains(remote, "launch-check"):
+				if !installed {
+					return launchContract("aaaaaaa"), nil
+				}
+				return launchContract("bbbbbbb"), nil
+			case strings.Contains(remote, "evener_resolve_alias"), classifyRemote(argv) == opResolveExec:
+				for p, target := range links {
+					if strings.Contains(remote, p) {
+						return []byte(target + "\n"), nil
+					}
+				}
+				return []byte(sharedBacking + "\n"), nil
+			default:
+				return nil, nil
+			}
+		}}
+		m := newTestManager(t, reg, fr, Options{controllerVersionOverride: "aaaaaaa"})
+		_, after, err := m.DeployForOperationWithSpec(t.Context(), host, Preflight{OS: "darwin", Arch: "arm64", Home: "/Users/jesse"}, true, nil, nil, DeployTargetSpec{
+			TargetPath:      configuredAlias,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+		})
+		if err != nil || !installed || after.Version != "bbbbbbb" {
+			t.Fatalf("DeployForOperationWithSpec alias = (%+v, %v, installed=%t), want bbbbbbb installed", after, err, installed)
+		}
+		if gotShareBindir != "/Users/jesse/.local/share/evener/bin" {
+			t.Fatalf("EVENER_SHARE_BINDIR = %q, want /Users/jesse/.local/share/evener/bin", gotShareBindir)
+		}
+		if err := m.hubExecutableMatches(t.Context(), host, servingLaunch); err != nil {
+			t.Fatalf("hubExecutableMatches after cross-prefix alias installer deploy failed: %v (alias now resolves to %q)", err, links[configuredAlias])
+		}
+	})
+
+	t.Run("regular executable under symlinked parent directory keeps standard EVENER_SHARE_BINDIR", func(t *testing.T) {
+		const (
+			configuredRegular = "/var/opt/evener/bin/evener"
+			physicalRegular   = "/private/var/opt/evener/bin/evener"
+		)
+		host := hostreg.Host{Name: "alpha", SSH: "alpha.example", EvenerPath: configuredRegular}
+		reg := testRegistry(t, host)
+		host, _ = reg.Get(host.Name)
+		installed := false
+		var gotShareBindir string
+		fr := &fakeRunner{runFn: func(_ context.Context, argv []string, stdin io.Reader) ([]byte, error) {
+			if stdin != nil {
+				_, _ = io.Copy(io.Discard, stdin)
+			}
+			remote := sshRemoteCommand(argv)
+			switch {
+			case strings.Contains(remote, "EVENER_INSTALL_VERSION="):
+				installed = true
+				for field := range strings.FieldsSeq(remote) {
+					if v, ok := strings.CutPrefix(field, "EVENER_SHARE_BINDIR="); ok {
+						gotShareBindir = strings.Trim(v, "'\"")
+					}
+				}
+				return nil, nil
+			case strings.Contains(remote, "launch-check"):
+				if !installed {
+					return launchContract("aaaaaaa"), nil
+				}
+				return launchContract("bbbbbbb"), nil
+			case strings.Contains(remote, "evener_resolve_alias"):
+				// Regular file, not a symlink: evener_resolve_alias exits 1.
+				return nil, &RunError{Err: exitStatus(t, 1)}
+			case classifyRemote(argv) == opResolveExec:
+				// Physical parent /var -> /private/var spells a different string for the same directory.
+				return []byte(physicalRegular + "\n"), nil
+			default:
+				return nil, nil
+			}
+		}}
+		m := newTestManager(t, reg, fr, Options{controllerVersionOverride: "aaaaaaa"})
+		_, after, err := m.DeployForOperationWithSpec(t.Context(), host, Preflight{OS: "darwin", Arch: "arm64", Home: "/Users/jesse"}, true, nil, nil, DeployTargetSpec{
+			TargetPath:      configuredRegular,
+			ExpectedVersion: "bbbbbbb",
+			AllowChannelTip: true,
+			Channel:         "snapshot",
+			SkipOwnerProbe:  true,
+		})
+		if err != nil || !installed || after.Version != "bbbbbbb" {
+			t.Fatalf("DeployForOperationWithSpec symlinked parent = (%+v, %v, installed=%t), want bbbbbbb installed", after, err, installed)
+		}
+		if gotShareBindir != "/var/opt/evener/share/evener/bin" {
+			t.Fatalf("EVENER_SHARE_BINDIR = %q, want /var/opt/evener/share/evener/bin (must not collide with BINDIR physical dir)", gotShareBindir)
+		}
+	})
+
+	t.Run("resolveSymlinkAliasCommand distinguishes real cross-prefix symlink from symlinked parent directory", func(t *testing.T) {
+		root := t.TempDir()
+		realParent := filepath.Join(root, "private", "var", "opt", "evener", "bin")
+		if err := os.MkdirAll(realParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realExe := filepath.Join(realParent, "evener")
+		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkParentRoot := filepath.Join(root, "var")
+		if err := os.Symlink(filepath.Join(root, "private", "var"), linkParentRoot); err != nil {
+			t.Fatal(err)
+		}
+		viaParentLink := filepath.Join(linkParentRoot, "opt", "evener", "bin", "evener")
+		if out, err := exec.Command("sh", "-c", resolveSymlinkAliasCommand(viaParentLink)).CombinedOutput(); err == nil {
+			t.Fatalf("resolveSymlinkAliasCommand accepted regular file under symlinked parent dir: out=%q", string(out))
+		}
+
+		sameDirAlias := filepath.Join(linkParentRoot, "opt", "evener", "bin", "evener-alias")
+		if err := os.Symlink(realExe, sameDirAlias); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("sh", "-c", resolveSymlinkAliasCommand(sameDirAlias)).CombinedOutput(); err == nil {
+			t.Fatalf("resolveSymlinkAliasCommand accepted symlink inside the same physical directory: out=%q", string(out))
+		}
+
+		aliasDir := filepath.Join(root, "usr", "local", "bin")
+		if err := os.MkdirAll(aliasDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		crossPrefixAlias := filepath.Join(aliasDir, "evener")
+		if err := os.Symlink(realExe, crossPrefixAlias); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("sh", "-c", resolveSymlinkAliasCommand(crossPrefixAlias)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("resolveSymlinkAliasCommand rejected cross-prefix symlink alias: %v (out=%q)", err, string(out))
+		}
+		wantReal, err := filepath.EvalSymlinks(realExe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(out)); got != wantReal {
+			t.Fatalf("resolveSymlinkAliasCommand(crossPrefixAlias) = %q, want %q", got, wantReal)
+		}
+	})
 }

@@ -26,6 +26,7 @@ import (
 	"primeradiant.com/evener/buildinfo"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostops"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
+	"primeradiant.com/evener/internal/testfs"
 )
 
 // runningTestManager builds a manager whose running handler is wired the way
@@ -86,6 +87,71 @@ func TestHostRunningServesItsOwnRevisionHealthAndStartTime(t *testing.T) {
 	}
 	if response.ProcessStartTime != "2026-09-27T12:00:00Z" {
 		t.Fatalf("processStartTime = %q, want the hub's own start instant", response.ProcessStartTime)
+	}
+}
+
+// TestHubProcessStartMatchesHealthAndEndpointStartTime pins that the process
+// start instant wired into evener/host/running (hubProcessStart) is identical
+// to hubProcessStartedAt (published in hub-endpoint.json and /api/health), so
+// post-start equality checks compare the exact same nanosecond timestamp.
+func TestHubProcessStartMatchesHealthAndEndpointStartTime(t *testing.T) {
+	if !hubProcessStart.Equal(hubProcessStartedAt) {
+		t.Fatalf("hubProcessStart (%s) != hubProcessStartedAt (%s)",
+			hubProcessStart.Format(time.RFC3339Nano), hubProcessStartedAt.Format(time.RFC3339Nano))
+	}
+}
+
+// TestHostRunningSelfReportsLaunchAndRestartState pins HostRunning's
+// self-reported launch path, canonical target, and restart support using a
+// canonical temp root so macOS /var vs /private/var symlinks match.
+func TestHostRunningSelfReportsLaunchAndRestartState(t *testing.T) {
+	home := testfs.CanonicalTempDir(t)
+	binDir := filepath.Join(home, ".local", "bin")
+	shareBinDir := filepath.Join(home, ".local", "share", "evener", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shareBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managed := filepath.Join(shareBinDir, "evener")
+	if err := os.WriteFile(managed, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launch := filepath.Join(binDir, "evener")
+	if err := os.Symlink(managed, launch); err != nil {
+		t.Fatal(err)
+	}
+
+	previousPath := hubLaunchEntrypoint
+	hubLaunchEntrypoint = launch
+	t.Cleanup(func() { hubLaunchEntrypoint = previousPath })
+	previousLaunchErr := errHubLaunchEntrypoint
+	errHubLaunchEntrypoint = nil
+	t.Cleanup(func() { errHubLaunchEntrypoint = previousLaunchErr })
+	previousSupported := hubRestartSupported
+	hubRestartSupported = func() bool { return true }
+	t.Cleanup(func() { hubRestartSupported = previousSupported })
+
+	m := runningTestManager(t, hostRunningConfig{
+		freeSpace:         func(string) (uint64, error) { return 1 << 40, nil },
+		writeProbe:        func(string) error { return nil },
+		minFreeSpaceBytes: DefaultHostMinFreeSpaceBytes,
+	})
+	response, err := m.HostRunning(bridgeCtx(), appwire.HostRunningParams{
+		FencingEpoch: appwire.FencingEpoch{BootID: "boot-1", OpSeq: 1},
+	})
+	if err != nil {
+		t.Fatalf("HostRunning: %v", err)
+	}
+	if response.LaunchPath != launch {
+		t.Fatalf("launchPath = %q, want %q", response.LaunchPath, launch)
+	}
+	if response.ResolvedLaunchPath != managed {
+		t.Fatalf("resolvedLaunchPath = %q, want %q", response.ResolvedLaunchPath, managed)
+	}
+	if !response.RestartSupported {
+		t.Fatal("a hub with a usable restart path reported restartSupported false")
 	}
 }
 
