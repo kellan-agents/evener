@@ -24,6 +24,7 @@ import {
   Button,
   Chip,
   CodeBlock,
+  CopyButton,
   Dialog,
   EmptyState,
   InlineNotice,
@@ -258,9 +259,27 @@ function BoundDocument({
         ) : undefined
       }
       actions={
-        <Button size="sm" variant="quiet" onClick={read.reload}>
-          Reload
-        </Button>
+        <>
+          {/* Markdown files render through the Markdown widget, which carries
+           * no copy control of its own - unlike the CodeBlock view every
+           * other text file gets, whose top-right inset already has one. The
+           * pane header carries the copy for them, so a whole file's raw
+           * source can reach the clipboard with one tap (hopeless to
+           * hand-select on a phone). */}
+          {read.content !== undefined && !read.content.binary && isMarkdownPath(reference.path) && (
+            <CopyButton
+              text={read.content.text}
+              label="Copy"
+              presentation="text"
+              variant="secondary"
+              size="sm"
+              data-testid="doc-copy-header"
+            />
+          )}
+          <Button size="sm" variant="quiet" onClick={read.reload}>
+            Reload
+          </Button>
+        </>
       }
     >
       {hasContent && read.notice && <InlineNotice>{read.notice}</InlineNotice>}
