@@ -6,24 +6,33 @@ import { resolveDevice } from '../src/devices.js'
 import { parseScreenshotBody, parsePdfBody } from '../src/validate.js'
 import { WebsnapError } from '../src/errors.js'
 
-const FIXTURE_HTML = `<!doctype html><html><body>
+const FIXTURE_HTML = `<!doctype html><html><head>
+<!-- Without this tag, mobile Chrome renders the page at its 980px fallback
+     layout width (zoomed out to fit the screen), so innerWidth would not
+     report the emulated viewport. -->
+<meta name="viewport" content="width=device-width">
+</head><body>
 <div id="hero" style="width:100vw;height:10px;background:rebeccapurple"></div>
 <script>
-  console.log('viewport ' + window.innerWidth)
+  // Report the 100vw marker's width, not window.innerWidth: innerWidth
+  // includes the scrollbar, which desynchronizes it from the emulated
+  // viewport on some presets.
+  console.log('viewport ' + document.getElementById('hero').getBoundingClientRect().width)
   setTimeout(() => { throw new Error('fixture-page-error') }, 0)
 </script>
 </body></html>`
 
 let fixturePromise = null
+let fixtureServer = null
 async function getFixture() {
   if (fixturePromise === null) {
     fixturePromise = new Promise((resolve) => {
-      const server = http.createServer((req, res) => {
+      fixtureServer = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
-      server.listen(0, '127.0.0.1', () => {
-        resolve(`http://127.0.0.1:${server.address().port}/`)
+      fixtureServer.listen(0, '127.0.0.1', () => {
+        resolve(`http://127.0.0.1:${fixtureServer.address().port}/`)
       })
     })
   }
@@ -43,9 +52,14 @@ async function getCore() {
 }
 
 after(async () => {
+  // Stop the browser before closing the fixture server: open keep-alive
+  // connections from Chromium keep server.close() from settling.
   if (corePromise !== null) {
     const core = await corePromise
     await core.stop()
+  }
+  if (fixtureServer !== null) {
+    await new Promise((resolve) => fixtureServer.close(resolve))
   }
 })
 
