@@ -4,6 +4,7 @@ import http from 'node:http'
 import { createCore, probeChromium } from '../src/core.js'
 import { resolveDevice } from '../src/devices.js'
 import { parseScreenshotBody, parsePdfBody } from '../src/validate.js'
+import { assertAllowedHost } from '../src/addresses.js'
 import { WebsnapError } from '../src/errors.js'
 
 const FIXTURE_HTML = `<!doctype html><html><head>
@@ -39,6 +40,28 @@ async function getFixture() {
   return fixturePromise
 }
 
+let redirectFixturePromise = null
+let redirectFixtureServer = null
+async function getRedirectFixture() {
+  if (redirectFixturePromise === null) {
+    redirectFixturePromise = new Promise((resolve) => {
+      redirectFixtureServer = http.createServer((req, res) => {
+        if (req.url === '/redirect') {
+          res.writeHead(302, { Location: '/' })
+          res.end()
+        } else {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(FIXTURE_HTML)
+        }
+      })
+      redirectFixtureServer.listen(0, '127.0.0.1', () => {
+        resolve(`http://127.0.0.1:${redirectFixtureServer.address().port}/redirect`)
+      })
+    })
+  }
+  return redirectFixturePromise
+}
+
 let corePromise = null
 async function getCore() {
   if (corePromise === null) {
@@ -60,6 +83,9 @@ after(async () => {
   }
   if (fixtureServer !== null) {
     await new Promise((resolve) => fixtureServer.close(resolve))
+  }
+  if (redirectFixtureServer !== null) {
+    await new Promise((resolve) => redirectFixtureServer.close(resolve))
   }
 })
 
@@ -146,4 +172,38 @@ test('pdf of the fixture page produces a real PDF', async (t) => {
   const doc = await core.pdf(parsePdfBody({ url: await getFixture(), timeout_ms: 10000 }).req)
   assert.ok(Buffer.isBuffer(doc))
   assert.equal(doc.subarray(0, 4).toString(), '%PDF')
+})
+
+test('a redirect followed by real Chromium is stopped by the post-goto host check', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  // Integration shape of the redirect barrier: main.js wires the real
+  // assertAllowedHost as the hook, so a navigation that lands on a host the
+  // policy refuses (here: loopback, the always-refused class) must fail
+  // with blocked_address after goto — and the hook must see the URL the
+  // navigation actually landed on, not the one that was requested.
+  const requested = await getRedirectFixture()
+  const landing = requested.replace(/redirect$/, '')
+  const seen = []
+  const core = createCore({
+    assertAllowed: async (url) => {
+      seen.push(url)
+      await assertAllowedHost(url, { allowPrivate: false })
+    },
+  })
+  await core.start()
+  try {
+    await assert.rejects(
+      core.screenshot(shot({ url: requested, timeout_ms: 10000 })),
+      (err) => {
+        assert.ok(err instanceof WebsnapError)
+        assert.equal(err.code, 'blocked_address')
+        assert.equal(err.status, 400)
+        return true
+      }
+    )
+    assert.deepEqual(seen, [landing], 'the hook must judge the post-redirect URL')
+  } finally {
+    await core.stop()
+  }
 })
