@@ -40,6 +40,9 @@ const screenshotFailures = [
   ['device must be a string', { url, device: 5 }, 'device'],
   ['selector must be a non-empty string', { url, selector: '' }, 'selector'],
   ['format outside enum', { url, format: 'webp' }, 'format'],
+  ['viewport device-pixel area over budget', { url, viewport: { width: 16384, height: 16384 } }, 'viewport'],
+  ['viewport area over budget via dpr', { url, viewport: { width: 4096, height: 2048, device_scale_factor: 3 } }, 'viewport'],
+  ['full_page with a viewport over the capture budget', { url, viewport: { width: 5000, height: 2048 }, full_page: true }, 'full_page'],
 ]
 
 for (const [name, body, field, code] of screenshotFailures) {
@@ -47,6 +50,16 @@ for (const [name, body, field, code] of screenshotFailures) {
     assertInvalid(parseScreenshotBody(body), field, code)
   })
 }
+
+test('a modest viewport with full_page is accepted', () => {
+  const result = parseScreenshotBody({ url, viewport: { width: 1024, height: 768, device_scale_factor: 2 }, full_page: true })
+  assert.equal(result.ok, true)
+})
+
+test('a device preset with full_page is accepted (presets are known-small)', () => {
+  const result = parseScreenshotBody({ url, device: 'iPhone 15', full_page: true })
+  assert.equal(result.ok, true)
+})
 
 test('screenshot minimal body normalizes with all defaults', () => {
   const result = parseScreenshotBody({ url })

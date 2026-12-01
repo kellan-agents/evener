@@ -1,10 +1,11 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import os from 'node:os'
 import { createCore, probeChromium } from '../src/core.js'
 import { resolveDevice } from '../src/devices.js'
 import { parseScreenshotBody, parsePdfBody } from '../src/validate.js'
-import { assertAllowedHost } from '../src/addresses.js'
+import { assertAllowedHost, assertAllowedIp } from '../src/addresses.js'
 import { WebsnapError } from '../src/errors.js'
 
 const FIXTURE_HTML = `<!doctype html><html><head>
@@ -40,28 +41,6 @@ async function getFixture() {
   return fixturePromise
 }
 
-let redirectFixturePromise = null
-let redirectFixtureServer = null
-async function getRedirectFixture() {
-  if (redirectFixturePromise === null) {
-    redirectFixturePromise = new Promise((resolve) => {
-      redirectFixtureServer = http.createServer((req, res) => {
-        if (req.url === '/redirect') {
-          res.writeHead(302, { Location: '/' })
-          res.end()
-        } else {
-          res.writeHead(200, { 'Content-Type': 'text/html' })
-          res.end(FIXTURE_HTML)
-        }
-      })
-      redirectFixtureServer.listen(0, '127.0.0.1', () => {
-        resolve(`http://127.0.0.1:${redirectFixtureServer.address().port}/redirect`)
-      })
-    })
-  }
-  return redirectFixturePromise
-}
-
 let corePromise = null
 async function getCore() {
   if (corePromise === null) {
@@ -74,6 +53,206 @@ async function getCore() {
   return corePromise
 }
 
+// ---------------------------------------------------------------------------
+// Security regression tests: re-run each reproduction from the security
+// review (reviews/2026-12-01-security-review.md) as a browser test.
+//
+// Shape: attack pages are served from an origin the policy ALLOWS (a LAN
+// address, with allowPrivate: true), and every victim is a loopback listener
+// — the always-refused class, lifted by no flag. If any page-driven request
+// (navigation, popup, form post, redirect hop) reaches the victim, or any
+// internal bytes are returned, the test fails.
+// ---------------------------------------------------------------------------
+
+function lanAddress() {
+  for (const ifaces of Object.values(os.networkInterfaces())) {
+    for (const i of ifaces ?? []) {
+      if (i.family === 'IPv4' && !i.internal) return i.address
+    }
+  }
+  return null
+}
+
+// The "internal service": loopback listener that logs everything it sees.
+let victim = null
+const victimLog = []
+async function getVictim() {
+  if (victim === null) {
+    victim = await new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        victimLog.push(`${req.method} ${req.url}`)
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end('<pre>internal-secret</pre>')
+      })
+      server.listen(0, '127.0.0.1', () =>
+        resolve({ server, port: server.address().port })
+      )
+    })
+  }
+  return victim
+}
+
+// Attack-page origin: bound to all interfaces, addressed by LAN IP — allowed
+// under allowPrivate, unlike the loopback victims.
+let attack = null
+async function getAttack() {
+  if (attack === null) {
+    attack = await new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        // Every page-driven attack below targets the loopback victim — the
+        // always-refused class — from this allowed origin.
+        const victimTarget = (path) => `http://127.0.0.1:${victim ? victimPort() : 1}/${path}`
+        if (req.url === '/attack-nav') {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><pre>attack</pre>
+<script>setTimeout(() => { location.href = '${victimTarget('nav-target')}' }, 100)</script></body>`)
+        } else if (req.url === '/attack-popup') {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><pre>attack</pre>
+<script>
+  window.open('${victimTarget('popup')}')
+  const form = document.createElement('form')
+  form.method = 'POST'
+  form.action = '${victimTarget('popup-post')}'
+  form.target = '_blank'
+  const field = document.createElement('input')
+  field.name = 'payload'
+  field.value = 'x'
+  form.appendChild(field)
+  document.body.appendChild(form)
+  form.submit()
+</script></body>`)
+        } else if (req.url === '/redirect-to-open' || req.url === '/redirect-to-closed') {
+          const port = req.url === '/redirect-to-open' ? victimPort() : 9 // closed
+          res.writeHead(302, { Location: `http://127.0.0.1:${port}/redirect-landing` })
+          res.end()
+        } else {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end('<pre>attack</pre>')
+        }
+      })
+      server.listen(0, '0.0.0.0', () =>
+        resolve({ server, port: server.address().port })
+      )
+    })
+  }
+  return attack
+}
+
+const victimPort = () => victim.server.address().port
+
+const realPolicy = {
+  assertUrl: (u) => assertAllowedHost(u, { allowPrivate: true }),
+  assertIp: (ip) => assertAllowedIp(ip, { allowPrivate: true }),
+}
+
+let securityCorePromise = null
+async function getSecurityCore() {
+  if (securityCorePromise === null) {
+    securityCorePromise = (async () => {
+      const core = createCore({ policy: realPolicy })
+      await core.start()
+      return core
+    })()
+  }
+  return securityCorePromise
+}
+
+function assertBlocked(promise) {
+  return assert.rejects(promise, (err) => {
+    assert.ok(err instanceof WebsnapError, `expected WebsnapError, got ${err}`)
+    assert.equal(err.code, 'blocked_address')
+    assert.equal(err.status, 400)
+    return true
+  })
+}
+
+test('review finding 1: *.localhost and trailing-dot names cannot reach loopback', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const { port } = await getVictim()
+  const core = await getSecurityCore()
+  for (const host of ['foo.localhost', 'FOO.LOCALHOST', 'a.b.localhost', 'localhost.', 'LOCALHOST.']) {
+    await assertBlocked(core.screenshot(shot({ url: `http://${host}:${port}/secret`, timeout_ms: 10000 })))
+  }
+  assert.equal(victimLog.length, 0, 'the loopback listener must never see a request')
+})
+
+test('review finding 2: a timed navigation after goto cannot capture internal pages', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  await getVictim()
+  const { port } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  const core = await getSecurityCore()
+  const logBefore = victimLog.length
+  // The selector keeps the job open past the timer; on the old code the
+  // screenshot captured the loopback page after the final-URL check ran.
+  // Two secure outcomes: the aborted navigation leaves the page on the
+  // allowed origin (image returned), or the landing check refuses what got
+  // committed (blocked_address, no bytes). Both must leave the victim alone.
+  let refused = false
+  try {
+    const result = await core.screenshot(
+      shot({ url: `http://${lan}:${port}/attack-nav`, selector: 'pre', timeout_ms: 10000, console: true })
+    )
+    assert.ok(!result.final_url.includes('127.0.0.1'), 'the rendered page must not be the internal one')
+  } catch (err) {
+    refused = true
+    // blocked_address = the landing/rendered URL was refused; capture_failed
+    // = a policy abort interrupted the in-flight capture. Both mean no
+    // internal bytes were returned.
+    assert.ok(
+      err instanceof WebsnapError && ['blocked_address', 'capture_failed'].includes(err.code),
+      'refusal must be blocked_address or capture_failed, got ' + (err?.code ?? err)
+    )
+  }
+  assert.equal(victimLog.slice(logBefore).length, 0, 'the navigation to the loopback victim must never be sent')
+})
+
+test('review finding 3: popups and form POSTs never reach the internal listener', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  await getVictim()
+  const { port } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  const core = await getSecurityCore()
+  const logBefore = victimLog.length
+  const result = await core.screenshot(
+    shot({ url: `http://${lan}:${port}/attack-popup`, timeout_ms: 10000, console: true })
+  )
+  assert.ok(result.final_url.startsWith(`http://${lan}:`), 'the main frame stays on the allowed origin')
+  assert.equal(victimLog.slice(logBefore).length, 0, 'neither the popup GET nor the form POST may arrive')
+})
+
+test('review finding 5: redirects to loopback give one answer for open and closed ports (no oracle)', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  await getVictim()
+  const { port } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  const core = await getSecurityCore()
+  const logBefore = victimLog.length
+  const errors = []
+  for (const path of ['/redirect-to-open', '/redirect-to-closed']) {
+    try {
+      await core.screenshot(shot({ url: `http://${lan}:${port}${path}`, timeout_ms: 10000 }))
+    } catch (err) {
+      errors.push(err)
+    }
+  }
+  assert.equal(errors.length, 2, 'both redirects must be refused')
+  for (const err of errors) {
+    assert.equal(err.code, 'blocked_address')
+    assert.equal(err.status, 400)
+  }
+  assert.equal(errors[0].code, errors[1].code, 'open and closed ports must be indistinguishable')
+  assert.equal(victimLog.slice(logBefore).length, 0, 'the redirect hop must be aborted before it is sent')
+})
+
 after(async () => {
   // Stop the browser before closing the fixture server: open keep-alive
   // connections from Chromium keep server.close() from settling.
@@ -81,11 +260,18 @@ after(async () => {
     const core = await corePromise
     await core.stop()
   }
+  if (securityCorePromise !== null) {
+    const core = await securityCorePromise
+    await core.stop()
+  }
   if (fixtureServer !== null) {
     await new Promise((resolve) => fixtureServer.close(resolve))
   }
-  if (redirectFixtureServer !== null) {
-    await new Promise((resolve) => redirectFixtureServer.close(resolve))
+  if (victim !== null) {
+    await new Promise((resolve) => victim.server.close(resolve))
+  }
+  if (attack !== null) {
+    await new Promise((resolve) => attack.server.close(resolve))
   }
 })
 
@@ -174,36 +360,8 @@ test('pdf of the fixture page produces a real PDF', async (t) => {
   assert.equal(doc.subarray(0, 4).toString(), '%PDF')
 })
 
-test('a redirect followed by real Chromium is stopped by the post-goto host check', async (t) => {
-  const version = await probeChromium()
-  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
-  // Integration shape of the redirect barrier: main.js wires the real
-  // assertAllowedHost as the hook, so a navigation that lands on a host the
-  // policy refuses (here: loopback, the always-refused class) must fail
-  // with blocked_address after goto — and the hook must see the URL the
-  // navigation actually landed on, not the one that was requested.
-  const requested = await getRedirectFixture()
-  const landing = requested.replace(/redirect$/, '')
-  const seen = []
-  const core = createCore({
-    assertAllowed: async (url) => {
-      seen.push(url)
-      await assertAllowedHost(url, { allowPrivate: false })
-    },
-  })
-  await core.start()
-  try {
-    await assert.rejects(
-      core.screenshot(shot({ url: requested, timeout_ms: 10000 })),
-      (err) => {
-        assert.ok(err instanceof WebsnapError)
-        assert.equal(err.code, 'blocked_address')
-        assert.equal(err.status, 400)
-        return true
-      }
-    )
-    assert.deepEqual(seen, [landing], 'the hook must judge the post-redirect URL')
-  } finally {
-    await core.stop()
-  }
-})
+// The redirect barrier is covered by the security regression test for
+// review finding 5 ("redirects to loopback give one answer for open and
+// closed ports"), which stages a real redirect with the real policy wired
+// the way main.js wires it. The earlier hook-based version of this test
+// used the removed assertAllowed API.

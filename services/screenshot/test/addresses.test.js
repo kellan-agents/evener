@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { WebsnapError } from '../src/errors.js'
-import { isBlockedIp, assertAllowedHost, classifyIp } from '../src/addresses.js'
+import { isBlockedIp, assertAllowedHost, classifyIp, isLocalhostName } from '../src/addresses.js'
 
 const blockedIps = [
   '127.0.0.1',
@@ -174,6 +174,58 @@ test('classifyIp: 0.0.0.0 is loopback, never lifted by allowPrivate', () => {
   assert.equal(classifyIp('0.0.0.0'), 'loopback')
 })
 
-test('a hostname that fails DNS passes through to navigation', async () => {
-  await assertAllowedHost('http://no-such-host-websnap.invalid/', { allowPrivate: false })
+test('assertAllowedIp judges a connected address directly', async () => {
+  const { assertAllowedIp } = await import('../src/addresses.js')
+  await assertAllowedIp('8.8.8.8', { allowPrivate: false })
+  await assertAllowedIp('10.0.0.1', { allowPrivate: true })
+  await assert.rejects(assertAllowedIp('10.0.0.1', { allowPrivate: false }), (err) => {
+    assert.equal(err.code, 'blocked_address')
+    return true
+  })
+  await assert.rejects(assertAllowedIp('127.0.0.1', { allowPrivate: true }), (err) => {
+    assert.equal(err.code, 'blocked_address')
+    return true
+  })
+})
+
+test('an unresolvable hostname is refused — the check fails closed', async () => {
+  // A name that doesn't resolve for the service must not reach Chromium,
+  // which may resolve it anyway (its own resolver, *.localhost handling).
+  await assertBlocked('http://no-such-host-websnap.invalid/')
+})
+
+test('localhost and *.localhost names are refused before any lookup', async () => {
+  // Chromium maps every *.localhost name and trailing-dot form to loopback
+  // (RFC 6761), regardless of the system resolver — so the policy must
+  // refuse them by name, not depend on the resolver's answer. The name rule
+  // is asserted directly so the test holds even on resolvers that map
+  // .localhost themselves (which would mask a missing rule).
+  for (const h of ['localhost', 'foo.localhost', 'FOO.LOCALHOST', 'a.b.localhost', 'localhost.', 'LOCALHOST.']) {
+    assert.equal(isLocalhostName(h), true, h)
+  }
+  for (const h of ['example.com', 'localhost.com', 'evil-localhost.example', 'notlocalhost.org']) {
+    assert.equal(isLocalhostName(h), false, h)
+  }
+  // And the URL-level refusal, resolver-independent for the same reason.
+  for (const u of [
+    'http://localhost/x',
+    'http://foo.localhost/x',
+    'http://FOO.LOCALHOST/x',
+    'http://a.b.localhost/x',
+    'http://localhost./x',
+    'http://LOCALHOST./x',
+  ]) {
+    await assertBlocked(u)
+  }
+})
+
+test('localhost names stay refused even with allowPrivate', async () => {
+  for (const u of ['http://localhost/x', 'http://foo.localhost/x', 'http://localhost./x']) {
+    await assert.rejects(assertAllowedHost(u, { allowPrivate: true }), (err) => {
+      assert.ok(err instanceof WebsnapError)
+      assert.equal(err.code, 'blocked_address')
+      assert.equal(err.status, 400)
+      return true
+    })
+  }
 })

@@ -10,13 +10,52 @@ const url = 'https://example.com/'
 // Failure injection is configured per test through the overrides.
 function fakeChromium(overrides = {}) {
   const listeners = {}
-  const calls = { newContext: [], goto: [], screenshot: [], pdf: [] }
+  const calls = { launch: [], newContext: [], goto: [], screenshot: [], pdf: [], route: [] }
+  let routeHandler = null
+  // Each launch makes a fresh browser handle; a relaunch is observable via
+  // calls.launch.length, and "disconnecting" flips the connected flag.
+  let connected = true
+  let latestBrowser = null
+  const makeBrowser = () => ({
+    version: () => '117.0.fake',
+    isConnected: () => connected,
+    on: (evt, fn) => {
+      listeners['browser:' + evt] = fn
+    },
+    newContext: async (opts) => {
+      calls.newContext.push(opts)
+      return {
+        newPage: async () => page,
+        close: async () => {},
+        route: async (pattern, handler) => {
+          calls.route.push(pattern)
+          routeHandler = handler
+        },
+      }
+    },
+    close: async () => {},
+  })
+  latestBrowser = makeBrowser()
   const page = {
     on: (evt, fn) => {
       listeners[evt] = fn
     },
     goto: async (gotoUrl, opts) => {
       calls.goto.push({ url: gotoUrl, opts })
+      // The fake honors a registered context route the way Chromium does:
+      // the request is checked before it is "sent", and an abort fails goto.
+      if (routeHandler) {
+        let aborted = false
+        await routeHandler({
+          request: () => ({ url: () => gotoUrl, method: () => 'GET', postDataBuffer: () => null }),
+          fetch: async () => ({ status: () => 200, headers: () => ({}) }),
+          fulfill: async () => {},
+          abort: async () => {
+            aborted = true
+          },
+        })
+        if (aborted) throw new Error('net::ERR_FAILED')
+      }
       if (overrides.goto) return overrides.goto(gotoUrl, opts)
       // A loaded page emits console output and sometimes page errors.
       listeners.console?.({ type: () => 'log', text: () => 'from fixture' })
@@ -39,24 +78,41 @@ function fakeChromium(overrides = {}) {
         return Buffer.from('fakepng-element')
       },
     }),
-    url: () => overrides.finalUrl ?? 'https://example.com/final',
+    url: () => (typeof overrides.finalUrl === 'function' ? overrides.finalUrl() : (overrides.finalUrl ?? 'https://example.com/final')),
   }
-  const browser = {
-    version: () => '117.0.fake',
-    newContext: async (opts) => {
-      calls.newContext.push(opts)
-      return { newPage: async () => page, close: async () => {} }
+  return {
+    chromium: { launch: async (launchOpts) => { calls.launch.push(launchOpts ?? {}); latestBrowser = makeBrowser(); return latestBrowser } },
+    get browser() { return latestBrowser },
+    page,
+    calls,
+    listeners,
+    getRouteHandler: () => routeHandler,
+    disconnect: () => {
+      connected = false
+      listeners['browser:disconnected']?.()
+      connected = true
     },
-    close: async () => {},
   }
-  return { chromium: { launch: async () => browser }, browser, page, calls, listeners }
 }
 
 const shot = (body) => parseScreenshotBody(body).req
 
-async function makeCore(overrides) {
+const allowAllPolicy = { assertUrl: async () => {}, assertIp: async () => {} }
+const blockPrivatePolicy = {
+  assertUrl: async (u) => {
+    if (u.includes('192.168.1.1')) throw new WebsnapError('blocked_address', 400, { url: u })
+  },
+  assertIp: async (ip) => {
+    if (ip === '10.0.0.5') throw new WebsnapError('blocked_address', 400, { ip })
+  },
+}
+// A successful goto needs a response with a public connected address, or the
+// fail-closed serverAddr rule would refuse it.
+const gotoPublicIp = { goto: async () => ({ serverAddr: () => ({ ipAddress: '93.184.216.34', port: 443 }) }) }
+
+async function makeCore(overrides, policy) {
   const fake = fakeChromium(overrides)
-  const core = createCore({ chromium: fake.chromium })
+  const core = createCore({ chromium: fake.chromium, policy })
   await core.start()
   return { core, fake }
 }
@@ -148,56 +204,283 @@ test('health reports the browser version', async () => {
   assert.deepEqual(core.health(), { ok: true, chromium: '117.0.fake' })
 })
 
-test('the assertAllowed hook re-validates the final URL after goto', async () => {
-  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
-  const seen = []
-  const core = createCore({ chromium: fake.chromium, assertAllowed: async (u) => { seen.push(u) } })
-  await core.start()
-  await core.screenshot(shot({ url }))
-  assert.deepEqual(seen, ['http://192.168.1.1/redirected'])
+test('health reports ok:false and no version once the browser dies', async () => {
+  const { core, fake } = await makeCore()
+  fake.disconnect()
+  assert.deepEqual(core.health(), { ok: false, chromium: null })
+  await core.stop()
 })
 
-test('a redirect that lands the main frame on a private host fails the screenshot with the hook error', async () => {
-  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
-  const core = createCore({
-    chromium: fake.chromium,
-    assertAllowed: async () => {
-      throw new WebsnapError('blocked_address', 400, { host: '192.168.1.1' })
+test('a dead browser is relaunched for the next job', async () => {
+  const { core, fake } = await makeCore()
+  const launchesBefore = fake.calls.launch.length
+  fake.disconnect()
+  const result = await core.screenshot(shot({ url }))
+  assert.equal(result.toString(), 'fakepng')
+  assert.equal(fake.calls.launch.length, launchesBefore + 1, 'exactly one relaunch')
+  await core.stop()
+})
+
+test('Chromium launches with the sandbox on', async () => {
+  const { core, fake } = await makeCore()
+  await core.stop()
+  assert.deepEqual(fake.calls.launch, [{ chromiumSandbox: true }])
+})
+
+test('every context registers a request-level policy route', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, allowAllPolicy)
+  await core.screenshot(shot({ url }))
+  assert.deepEqual(fake.calls.route, ['**'], 'one catch-all route per context')
+  assert.equal(fake.calls.newContext.length, 1)
+  await core.stop()
+})
+
+test('a request the policy refuses is aborted, never continued', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  assert.ok(handler, 'a route handler must be registered')
+  const stub = (u) => {
+    const s = {
+      request: () => ({ url: () => u, method: () => 'GET', postDataBuffer: () => null }),
+      fetched: [],
+      fulfilled: null,
+      aborted: false,
+      fetch: async (opts) => {
+        s.fetched.push(opts.url)
+        return { status: () => 200, headers: () => ({}) }
+      },
+      fulfill: async (response) => {
+        s.fulfilled = response
+      },
+      abort: async () => {
+        s.aborted = true
+      },
+    }
+    return s
+  }
+  const blocked = stub('http://192.168.1.1/secret')
+  await handler(blocked)
+  assert.equal(blocked.aborted, true, 'blocked request aborted')
+  assert.equal(blocked.fetched.length, 0, 'blocked request never fetched')
+  assert.equal(blocked.fulfilled, null)
+  const allowed = stub('https://example.com/')
+  await handler(allowed)
+  assert.equal(allowed.fetched.length, 1, 'allowed request fetched once')
+  assert.ok(allowed.fulfilled, 'allowed request fulfilled')
+  assert.equal(allowed.aborted, false)
+  await core.stop()
+})
+
+test('a redirect Location the policy refuses is aborted before the hop is fetched', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = {
+    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'GET', postDataBuffer: () => null }),
+    fetched: [],
+    fulfilled: null,
+    aborted: false,
+    fetch: async (opts) => {
+      s.fetched.push(opts.url)
+      if (opts.url === 'https://example.com/redirect') {
+        return { status: () => 302, headers: () => ({ location: 'http://192.168.1.1/inner' }) }
+      }
+      return { status: () => 200, headers: () => ({}) }
     },
-  })
-  await core.start()
+    fulfill: async (opts) => {
+      s.fulfilled = opts.response
+    },
+    abort: async () => {
+      s.aborted = true
+    },
+  }
+  await handler(s)
+  assert.equal(s.aborted, true, 'the redirect is aborted at the Location check')
+  assert.deepEqual(s.fetched, ['https://example.com/redirect'], 'the blocked hop must never be fetched')
+  assert.equal(s.fulfilled, null, 'nothing is fulfilled to the browser')
+  await core.stop()
+})
+
+test('a redirect to an allowed target is followed inside the proxy and only the final response is fulfilled', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = {
+    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'GET', postDataBuffer: () => null }),
+    fetched: [],
+    fulfilled: null,
+    aborted: false,
+    fetch: async (opts) => {
+      s.fetched.push(opts.method + ' ' + opts.url)
+      if (opts.url === 'https://example.com/redirect') {
+        return { status: () => 302, headers: () => ({ location: 'https://example.com/landing' }) }
+      }
+      return { status: () => 200, headers: () => ({}) }
+    },
+    fulfill: async (opts) => {
+      s.fulfilled = opts.response
+    },
+    abort: async () => {
+      s.aborted = true
+    },
+  }
+  await handler(s)
+  assert.deepEqual(s.fetched, ['GET https://example.com/redirect', 'GET https://example.com/landing'])
+  assert.equal(s.fulfilled.status(), 200, 'only the final response reaches the browser')
+  assert.equal(s.aborted, false)
+  await core.stop()
+})
+
+test('a 303 redirect on a POST becomes GET for the hop (no double-POST)', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = {
+    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'POST', postDataBuffer: () => Buffer.from('x') }),
+    fetched: [],
+    fulfilled: null,
+    aborted: false,
+    fetch: async (opts) => {
+      s.fetched.push(opts.method + ' ' + opts.url)
+      if (opts.url === 'https://example.com/redirect') {
+        return { status: () => 303, headers: () => ({ location: 'https://example.com/landing' }) }
+      }
+      return { status: () => 200, headers: () => ({}) }
+    },
+    fulfill: async (opts) => {
+      s.fulfilled = opts.response
+    },
+    abort: async () => {
+      s.aborted = true
+    },
+  }
+  await handler(s)
+  assert.deepEqual(s.fetched, ['POST https://example.com/redirect', 'GET https://example.com/landing'])
+  await core.stop()
+})
+
+test('a navigation the policy aborts is blocked_address, not navigation_failed', async () => {
+  // Same error whether the blocked port is open or closed: the request is
+  // never sent, so there is nothing to distinguish (no port-scan oracle).
+  const { core } = await makeCore({}, blockPrivatePolicy)
+  await assertRejectsWith(core.screenshot(shot({ url: 'http://192.168.1.1/x' })), { code: 'blocked_address', status: 400 })
+})
+
+test('the policy guards pdf jobs the same way', async () => {
+  const { core } = await makeCore({}, blockPrivatePolicy)
+  const req = parsePdfBody({ url: 'http://192.168.1.1/x' }).req
+  await assertRejectsWith(core.pdf(req), { code: 'blocked_address', status: 400 })
+})
+
+test('popups are closed', async () => {
+  const { core, fake } = await makeCore()
+  await core.screenshot(shot({ url }))
+  let popupClosed = false
+  fake.listeners.popup?.({ close: async () => { popupClosed = true } })
+  assert.equal(popupClosed, true, 'a popup must be closed as soon as it opens')
+  await core.stop()
+})
+
+// The connected-address check is gone by design: with the in-process egress
+// proxy the browser never makes its own connections (and Chromium's
+// response.serverAddr() is empty on this stack anyway), so the per-request
+// and per-hop policy checks in the route handler are the connected-address
+// enforcement.
+
+test('the landing URL is re-checked after goto', async () => {
+  const seen = []
+  const policy = {
+    assertUrl: async (u) => {
+      seen.push(u)
+      if (u.includes('192.168.1.1')) throw new WebsnapError('blocked_address', 400, { url: u })
+    },
+    assertIp: async () => {},
+  }
+  const { core } = await makeCore(
+    { ...gotoPublicIp, finalUrl: 'http://192.168.1.1/redirected' },
+    policy
+  )
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'blocked_address', status: 400 })
+  assert.deepEqual(seen, [url, 'http://192.168.1.1/redirected'], 'the goto URL then the landing URL are both judged')
+})
+
+test('the rendered URL is re-checked after capture, before bytes are returned', async () => {
+  let current = 'https://example.com/final'
+  const { core } = await makeCore(
+    {
+      ...gotoPublicIp,
+      finalUrl: () => current,
+      screenshot: async () => {
+        // The page navigates during capture.
+        current = 'http://192.168.1.1/after'
+        return Buffer.from('fakepng')
+      },
+    },
+    blockPrivatePolicy
+  )
   await assertRejectsWith(core.screenshot(shot({ url })), { code: 'blocked_address', status: 400 })
 })
 
-test('a redirect that lands the main frame on a private host fails the pdf job too', async () => {
-  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
-  const core = createCore({
-    chromium: fake.chromium,
-    assertAllowed: async () => {
-      throw new WebsnapError('blocked_address', 400, { host: '192.168.1.1' })
+test('the post-capture re-check also guards pdf jobs', async () => {
+  let current = 'https://example.com/final'
+  const { core } = await makeCore(
+    {
+      ...gotoPublicIp,
+      finalUrl: () => current,
+      pdf: async () => {
+        current = 'http://192.168.1.1/after'
+        return Buffer.from('%PDF-fake')
+      },
     },
-  })
-  await core.start()
+    blockPrivatePolicy
+  )
   const req = parsePdfBody({ url }).req
   await assertRejectsWith(core.pdf(req), { code: 'blocked_address', status: 400 })
 })
 
-test('without a hook the final URL is not re-checked (unit posture; main.js always wires one)', async () => {
-  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
-  const core = createCore({ chromium: fake.chromium })
-  await core.start()
+test('without a policy, no request-level checks run (main.js always wires one)', async () => {
+  const { core } = await makeCore({ finalUrl: 'http://192.168.1.1/redirected' })
   const result = await core.screenshot(shot({ url }))
   assert.equal(result.toString(), 'fakepng')
+  await core.stop()
+})
+
+test('a raw capture failure is 502 capture_failed, not an unshaped 500', async () => {
+  const { core } = await makeCore(
+    { ...gotoPublicIp, screenshot: () => { throw new Error('Target closed') } },
+    allowAllPolicy
+  )
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'capture_failed', status: 502 })
+})
+
+test('a job cannot outlive timeout_ms — a hung capture is cut off with 504 timeout', async () => {
+  const { core } = await makeCore(
+    { ...gotoPublicIp, screenshot: () => new Promise(() => {}) },
+    allowAllPolicy
+  )
+  await assertRejectsWith(core.screenshot(shot({ url, timeout_ms: 100 })), { code: 'timeout', status: 504 })
+})
+
+test('aborting the client signal cancels the job with 499 cancelled', async () => {
+  const { core } = await makeCore(
+    { ...gotoPublicIp, screenshot: () => new Promise(() => {}) },
+    allowAllPolicy
+  )
+  const controller = new AbortController()
+  const pending = core.screenshot(shot({ url, timeout_ms: 5000 }), { signal: controller.signal })
+  controller.abort()
+  await assertRejectsWith(pending, { code: 'cancelled', status: 499 })
 })
 
 test('stop closes the browser', async () => {
   let closed = false
   const fake = fakeChromium()
+  const core = createCore({ chromium: fake.chromium })
+  await core.start()
   fake.browser.close = async () => {
     closed = true
   }
-  const core = createCore({ chromium: fake.chromium })
-  await core.start()
   await core.stop()
   assert.equal(closed, true)
 })

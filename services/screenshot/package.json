@@ -1,7 +1,14 @@
 {
   "name": "websnap",
-  "private": true,
+  "version": "0.1.0",
+  "description": "HTTP service that screenshots web pages and prints PDFs with Playwright-Chromium, for agents and pipelines that can't run a browser",
+  "license": "MIT",
+  "private": false,
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kellan-agents/websnap.git"
+  },
   "engines": {
     "node": ">=22"
   },
