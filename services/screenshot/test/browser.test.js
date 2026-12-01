@@ -64,6 +64,12 @@ async function getCore() {
 // internal bytes are returned, the test fails.
 // ---------------------------------------------------------------------------
 
+// UDP listener for the WebRTC regression: counts every packet that reaches
+// a loopback port.
+const udpSockets = []
+const udpHits = []
+let stunPort = 0
+
 function lanAddress() {
   for (const ifaces of Object.values(os.networkInterfaces())) {
     for (const i of ifaces ?? []) {
@@ -122,6 +128,27 @@ async function getAttack() {
   document.body.appendChild(form)
   form.submit()
 </script></body>`)
+        } else if (req.url === '/webrtc-attack') {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><pre>attack</pre><script>
+  try {
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:${stunPort}' }] })
+    pc.createDataChannel('x')
+    pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {})
+  } catch (e) { console.log('webrtc-failed ' + e) }
+</script></body>`)
+        } else if (req.url === '/attack-preflight') {
+          // Cross-origin target: the LAN-addressed victim is allowed under
+          // allowPrivate (unlike the loopback victims) and sits on a different
+          // port, hence a different origin.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><pre id="status">pending</pre>
+<script>
+  fetch('${lanVictimTarget('preflight-delete')}', { method: 'DELETE', headers: { 'X-Custom': '1', 'Content-Type': 'application/json' } })
+    .then((r) => { document.getElementById('status').textContent = 'done ' + r.status })
+    .catch((e) => { document.getElementById('status').textContent = 'err ' + e })
+    .finally(() => { document.getElementById('status').classList.add('settled') })
+</script></body>`)
         } else if (req.url === '/redirect-to-open' || req.url === '/redirect-to-closed') {
           const port = req.url === '/redirect-to-open' ? victimPort() : 9 // closed
           res.writeHead(302, { Location: `http://127.0.0.1:${port}/redirect-landing` })
@@ -140,6 +167,30 @@ async function getAttack() {
 }
 
 const victimPort = () => victim.server.address().port
+
+// LAN-addressed victim for the CORS preflight probe: unlike the loopback
+// victims, this one is allowed under allowPrivate, which is the configuration
+// where the R2-3 residual bites. Different port ⇒ different origin from the
+// attack pages, so cross-origin requests from them are genuine CORS requests.
+let lanVictim = null
+const lanVictimLog = []
+async function getLanVictim() {
+  if (lanVictim === null) {
+    lanVictim = await new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        lanVictimLog.push(`${req.method} ${req.url}`)
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' })
+        res.end()
+      })
+      server.listen(0, '0.0.0.0', () =>
+        resolve({ server, port: server.address().port })
+      )
+    })
+  }
+  return lanVictim
+}
+const lanVictimPort = () => lanVictim.server.address().port
+const lanVictimTarget = (path) => `http://${lanAddress()}:${lanVictim ? lanVictimPort() : 1}/${path}`
 
 const realPolicy = {
   assertUrl: (u) => assertAllowedHost(u, { allowPrivate: true }),
@@ -189,9 +240,11 @@ test('review finding 2: a timed navigation after goto cannot capture internal pa
   const logBefore = victimLog.length
   // The selector keeps the job open past the timer; on the old code the
   // screenshot captured the loopback page after the final-URL check ran.
-  // Two secure outcomes: the aborted navigation leaves the page on the
-  // allowed origin (image returned), or the landing check refuses what got
-  // committed (blocked_address, no bytes). Both must leave the victim alone.
+  // Secure outcomes: the aborted navigation leaves the page on the allowed
+  // origin — if the selector exists there the image is returned, and if it
+  // does not (this attack page) the selector times out (invalid_selector).
+  // If the navigation had been allowed to commit, the landing check refuses
+  // what got committed (blocked_address). All mean no internal bytes.
   let refused = false
   try {
     const result = await core.screenshot(
@@ -201,11 +254,13 @@ test('review finding 2: a timed navigation after goto cannot capture internal pa
   } catch (err) {
     refused = true
     // blocked_address = the landing/rendered URL was refused; capture_failed
-    // = a policy abort interrupted the in-flight capture. Both mean no
-    // internal bytes were returned.
+    // = a policy abort interrupted the in-flight capture; invalid_selector =
+    // the proxy aborted the blocked navigation, the page stayed on the
+    // allowed origin, and the selector never existed there.
     assert.ok(
-      err instanceof WebsnapError && ['blocked_address', 'capture_failed'].includes(err.code),
-      'refusal must be blocked_address or capture_failed, got ' + (err?.code ?? err)
+      err instanceof WebsnapError &&
+        ['blocked_address', 'capture_failed', 'invalid_selector'].includes(err.code),
+      'refusal must be blocked_address, capture_failed, or invalid_selector, got ' + (err?.code ?? err)
     )
   }
   assert.equal(victimLog.slice(logBefore).length, 0, 'the navigation to the loopback victim must never be sent')
@@ -253,6 +308,66 @@ test('review finding 5: redirects to loopback give one answer for open and close
   assert.equal(victimLog.slice(logBefore).length, 0, 'the redirect hop must be aborted before it is sent')
 })
 
+test('R2-3 probe: CORS preflight OPTIONS never reaches the route handler (documented residual)', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const { port } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  await getLanVictim()
+  // The security core runs with allowPrivate: true, so the LAN victim is
+  // deliberately allowed by the address policy — this isolates the CORS
+  // mechanism. A page on the attack origin issues a non-simple cross-origin
+  // DELETE (custom header + JSON content-type force a preflight in a normal
+  // browser); the pre.settled marker appears only once the fetch settles.
+  const core = await getSecurityCore()
+  const logBefore = lanVictimLog.length
+  await core.screenshot(
+    shot({ url: `http://${lan}:${port}/attack-preflight`, selector: 'pre.settled', timeout_ms: 10000 })
+  )
+  const entries = lanVictimLog.slice(logBefore)
+  const options = entries.filter((e) => e.startsWith('OPTIONS ')).length
+  const deletes = entries.filter((e) => e.startsWith('DELETE ')).length
+  // Known residual (R2-3, security review 2): while route interception is
+  // active, Playwright answers CORS preflights locally with a permissive
+  // response, so the OPTIONS never reaches the handler or the network, and
+  // the non-simple DELETE then goes out unpreflighted. This characterization
+  // pins that residual: under allowPrivate a hostile page can write to LAN
+  // services that rely on preflight to block cross-site writes. See the
+  // allowPrivate warning in README. If this assertion ever fails — an OPTIONS
+  // reaches the handler — the residual is fixable by forwarding it like any
+  // other request.
+  assert.equal(options, 0, 'the preflight OPTIONS must never reach the LAN victim (if it does, R2-3 is fixable)')
+  assert.equal(deletes, 1, 'the DELETE itself must be observed for the probe to be meaningful')
+})
+
+test('review finding R2-2: WebRTC STUN cannot send UDP to a loopback listener', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const dgram = await import('node:dgram')
+  const { port: lanPort } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  // A UDP listener on loopback — the always-refused class.
+  stunPort = await new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4')
+    sock.on('error', () => {})
+    sock.on('message', (msg) => udpHits.push(msg))
+    sock.bind(0, '127.0.0.1', () => resolve(sock.address().port))
+    udpSockets.push(sock)
+  })
+  const core = await getSecurityCore()
+  // The page (served from an allowed origin) creates a peer connection
+  // whose STUN server is loopback; with WebRTC UDP disabled it must
+  // generate zero packets.
+  await core.screenshot(
+    shot({ url: `http://${lan}:${lanPort}/webrtc-attack`, timeout_ms: 10000, console: true })
+  )
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.equal(udpHits.length, 0, 'the loopback STUN listener must receive 0 packets')
+  await core.stop()
+})
+
 after(async () => {
   // Stop the browser before closing the fixture server: open keep-alive
   // connections from Chromium keep server.close() from settling.
@@ -270,8 +385,14 @@ after(async () => {
   if (victim !== null) {
     await new Promise((resolve) => victim.server.close(resolve))
   }
+  if (lanVictim !== null) {
+    await new Promise((resolve) => lanVictim.server.close(resolve))
+  }
   if (attack !== null) {
     await new Promise((resolve) => attack.server.close(resolve))
+  }
+  for (const sock of udpSockets.splice(0)) {
+    try { sock.close() } catch {}
   }
 })
 

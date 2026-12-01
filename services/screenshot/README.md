@@ -137,7 +137,11 @@ Docker (the Playwright base image ships a matching Chromium):
 
 ```bash
 docker build -t websnap .
-docker run --rm -p 8080:8080 -e WEBSNAP_TOKEN=$(openssl rand -hex 32) websnap
+# The Chromium sandbox needs user namespaces, which Docker's default
+# seccomp profile blocks — without this the container exits at launch.
+curl -sSLO https://raw.githubusercontent.com/microsoft/playwright/v1.65.1/utils/docker/seccomp_profile.json
+docker run --rm -p 8080:8080 --security-opt seccomp=seccomp_profile.json \
+  -e WEBSNAP_TOKEN=$(openssl rand -hex 32) websnap
 ```
 
 Bare metal / VM: `npm ci`, `npx playwright install chromium --with-deps`,
@@ -178,23 +182,28 @@ chains toward internal addresses. The defenses below are aimed at that.
 - The token is required on every route; a missing `WEBSNAP_TOKEN` at launch
   means the process refuses to start, so it never runs open.
 - **In-process egress proxy:** with a policy wired (the default `main.js`
-  does), the browser makes **no network connections of its own**. Every
-  request any page issues — main-frame navigations, every redirect hop,
-  popups, form posts, subresources — is fetched by the service itself, and
-  only after its target URL passes the address policy. Blocked targets are
-  never contacted, open versus closed ports on them are indistinguishable
-  (no internal port-scanning oracle), and the rendered URL is re-checked
-  before any bytes are returned. Redirect chains are followed inside the
-  proxy (capped at 10 hops, RFC 7231 method handling so POSTs never
-  double-fire).
-- **Loopback is never allowed, in any spelling.** `127.0.0.0/8`, `::1`,
-  `0.0.0.0/8`, `localhost` and every `*.localhost` / trailing-dot form (which
-  Chromium itself resolves to loopback, RFC 6761), and every IPv6 spelling
-  that embeds a private or loopback v4 (v4-mapped, deprecated v4-compatible,
-  6to4, NAT64) are refused regardless of configuration. Unresolvable names
-  fail closed. `ALLOW_PRIVATE_ADDRESSES=true` lifts exactly the private LAN
-  and link-local ranges — needed to screenshot internal dev servers — never
-  loopback.
+  does), every HTTP(S) request any page issues — main-frame navigations,
+  every redirect hop, popups, form posts, subresources — is fetched by the
+  service itself, and only after its target URL passes the address policy.
+  Blocked targets are never contacted, open versus closed ports on them are
+  indistinguishable (no internal port-scanning oracle), and the rendered URL
+  is re-checked before any bytes are returned. Redirect chains are followed
+  inside the proxy (capped at 10 hops, RFC 7231 method handling so POSTs
+  never double-fire). One browser-driven channel sits outside this: WebRTC
+  UDP, which never enters the HTTP layer — websnap launches Chromium with
+  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` so WebRTC
+  cannot send UDP at all (a regression test asserts a loopback STUN listener
+  receives zero packets). That is a launch flag, not the proxy; do not build
+  a stronger claim on it.
+- **Loopback is never allowed for HTTP(S) egress, in any spelling.**
+  `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `localhost` and every `*.localhost` /
+  trailing-dot form (which Chromium itself resolves to loopback, RFC 6761),
+  and every IPv6 spelling that embeds a private or loopback v4 (v4-mapped,
+  deprecated v4-compatible, 6to4, NAT64) are refused regardless of
+  configuration. Unresolvable names fail closed. `ALLOW_PRIVATE_ADDRESSES=true`
+  lifts exactly the private LAN and link-local ranges — needed to screenshot
+  internal dev servers — never loopback. **Read the allowPrivate warning
+  under "What this is not" before enabling it.**
 - **The Chromium sandbox is on** (`chromiumSandbox: true`; Playwright's
   default is an unsandboxed browser), popups are closed as they open, a dead
   browser is relaunched automatically, and `timeout_ms` bounds the entire
@@ -205,12 +214,27 @@ chains toward internal addresses. The defenses below are aimed at that.
 - **What this is not:** a hard network isolation guarantee. A DNS answer can
   still change between the proxy's policy check and its own fetch (both go
   through the host resolver, so the window is in-process and tiny, but not
-  zero); there is no auth rate limiting; and `/health` reports the exact
-  Chromium version to token holders. **For a hard guarantee, run websnap on
-  a network where internal addresses aren't routable, or behind a dedicated
-  egress-filtering proxy that resolves, checks, and connects to the checked
-  IP** (Stripe's Smokescreen is the reference design). Do not expose the
-  service to an untrusted network, and terminate TLS in front of it.
+  zero); CORS preflight OPTIONS requests never leave the browser while
+  route interception is active (Playwright answers them locally), so
+  non-simple cross-site requests — DELETEs, PUTs, JSON POSTs — reach servers
+  unpreflighted; responses with no declared `Content-Length` are not
+  size-capped; there is no auth rate limiting; and `/health` reports the
+  exact Chromium version to token holders.
+
+  **If you set `ALLOW_PRIVATE_ADDRESSES=true`, assume any page you render
+  can write to your LAN.** The flag lifts the refusal on private ranges, and
+  the preflight residual above removes the browser's own cross-site-write
+  guard from the picture: a rendered page can issue DELETE/PUT/JSON-POST
+  requests to LAN services that rely on CORS preflight to block cross-site
+  writes. Only enable it on networks where the websnap host is already
+  trusted to talk to every service, and never rely on preflight as your
+  only protection there.
+
+  **For a hard guarantee, run websnap on a network where internal
+  addresses aren't routable, or behind a dedicated egress-filtering proxy
+  that resolves, checks, and connects to the checked IP** (Stripe's
+  Smokescreen is the reference design). Do not expose the service to an
+  untrusted network, and terminate TLS in front of it.
 
 ## License
 

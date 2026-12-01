@@ -2,18 +2,24 @@ import http from 'node:http'
 import { loadConfig } from './config.js'
 import { createCore } from './core.js'
 import { createApp } from './server.js'
-import { assertAllowedHost, assertAllowedIp } from './addresses.js'
+import { assertAllowedHost } from './addresses.js'
+
+// Backstop: a render gone wrong must degrade the request, not the service
+// (R2-1). The route handler guards its own calls; this catches anything else.
+process.on('unhandledRejection', (reason) => {
+  console.error(`unhandled rejection: ${String(reason?.stack ?? reason)}`)
+})
 
 try {
   const config = loadConfig(process.env)
-  // Request-level policy: every URL any page issues is checked before it is
-  // sent (context.route in core), and the IP Chromium actually connected to
-  // for the main frame is validated after goto — the two checks together
-  // stop redirects, rebinding, popups, form posts, and timed navigations
-  // from reaching private addresses.
+  // Request-level policy: every URL any page issues — navigations, redirect
+  // hops, popups, form posts, subresources — is resolved and checked in the
+  // core's route handler BEFORE it is fetched. This is the enforcement
+  // boundary; the residual DNS-rebinding window between the check and the
+  // fetch is in-process and small, and is documented in the README rather
+  // than claimed closed.
   const policy = {
     assertUrl: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }),
-    assertIp: (ip) => assertAllowedIp(ip, { allowPrivate: config.allowPrivateAddresses }),
   }
   const core = createCore({ policy })
   await core.start()

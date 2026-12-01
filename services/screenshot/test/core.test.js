@@ -24,6 +24,7 @@ function fakeChromium(overrides = {}) {
     },
     newContext: async (opts) => {
       calls.newContext.push(opts)
+      if (overrides.hangContext) return new Promise(() => {})
       return {
         newPage: async () => page,
         close: async () => {},
@@ -47,7 +48,13 @@ function fakeChromium(overrides = {}) {
       if (routeHandler) {
         let aborted = false
         await routeHandler({
-          request: () => ({ url: () => gotoUrl, method: () => 'GET', postDataBuffer: () => null }),
+          request: () => ({
+            url: () => gotoUrl,
+            method: () => 'GET',
+            postDataBuffer: () => null,
+            headers: () => ({}),
+            isNavigationRequest: () => true,
+          }),
           fetch: async () => ({ status: () => 200, headers: () => ({}) }),
           fulfill: async () => {},
           abort: async () => {
@@ -79,6 +86,7 @@ function fakeChromium(overrides = {}) {
       },
     }),
     url: () => (typeof overrides.finalUrl === 'function' ? overrides.finalUrl() : (overrides.finalUrl ?? 'https://example.com/final')),
+    evaluate: async (fn) => (overrides.evaluate ? overrides.evaluate(fn) : 100),
   }
   return {
     chromium: { launch: async (launchOpts) => { calls.launch.push(launchOpts ?? {}); latestBrowser = makeBrowser(); return latestBrowser } },
@@ -221,10 +229,15 @@ test('a dead browser is relaunched for the next job', async () => {
   await core.stop()
 })
 
-test('Chromium launches with the sandbox on', async () => {
+test('Chromium launches with the sandbox on and WebRTC UDP disabled', async () => {
   const { core, fake } = await makeCore()
   await core.stop()
-  assert.deepEqual(fake.calls.launch, [{ chromiumSandbox: true }])
+  assert.deepEqual(fake.calls.launch, [{
+    chromiumSandbox: true,
+    // R2-2: WebRTC is UDP and never enters the HTTP proxy; without this
+    // flag a page can STUN-probe internal UDP services (127.0.0.1, LAN).
+    args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+  }])
 })
 
 test('every context registers a request-level policy route', async () => {
@@ -242,7 +255,7 @@ test('a request the policy refuses is aborted, never continued', async () => {
   assert.ok(handler, 'a route handler must be registered')
   const stub = (u) => {
     const s = {
-      request: () => ({ url: () => u, method: () => 'GET', postDataBuffer: () => null }),
+      request: () => ({ url: () => u, method: () => 'GET', postDataBuffer: () => null, headers: () => ({}), isNavigationRequest: () => false }),
       fetched: [],
       fulfilled: null,
       aborted: false,
@@ -250,8 +263,8 @@ test('a request the policy refuses is aborted, never continued', async () => {
         s.fetched.push(opts.url)
         return { status: () => 200, headers: () => ({}) }
       },
-      fulfill: async (response) => {
-        s.fulfilled = response
+      fulfill: async (opts) => {
+        s.fulfilled = opts.response
       },
       abort: async () => {
         s.aborted = true
@@ -276,47 +289,42 @@ test('a redirect Location the policy refuses is aborted before the hop is fetche
   const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
   await core.screenshot(shot({ url }))
   const handler = fake.getRouteHandler()
-  const s = {
-    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'GET', postDataBuffer: () => null }),
-    fetched: [],
-    fulfilled: null,
-    aborted: false,
-    fetch: async (opts) => {
-      s.fetched.push(opts.url)
-      if (opts.url === 'https://example.com/redirect') {
-        return { status: () => 302, headers: () => ({ location: 'http://192.168.1.1/inner' }) }
-      }
-      return { status: () => 200, headers: () => ({}) }
-    },
-    fulfill: async (opts) => {
-      s.fulfilled = opts.response
-    },
-    abort: async () => {
-      s.aborted = true
-    },
-  }
+  const s = hopStub(
+    { url: 'https://example.com/redirect', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    { 'https://example.com/redirect': () => ({ status: () => 302, headers: () => ({ location: 'http://192.168.1.1/inner' }) }) }
+  )
   await handler(s)
   assert.equal(s.aborted, true, 'the redirect is aborted at the Location check')
-  assert.deepEqual(s.fetched, ['https://example.com/redirect'], 'the blocked hop must never be fetched')
+  assert.deepEqual(s.fetched.map((f) => f.url), ['https://example.com/redirect'], 'the blocked hop must never be fetched')
   assert.equal(s.fulfilled, null, 'nothing is fulfilled to the browser')
   await core.stop()
 })
 
-test('a redirect to an allowed target is followed inside the proxy and only the final response is fulfilled', async () => {
-  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
-  await core.screenshot(shot({ url }))
-  const handler = fake.getRouteHandler()
+// A route stub whose fetch models the REAL route.fetch fallback semantics:
+// any option not explicitly overridden falls back to the original request
+// (the class of bug the round-2 review caught — fakes kinder than the API).
+function hopStub(req, responses) {
   const s = {
-    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'GET', postDataBuffer: () => null }),
+    request: () => ({
+      url: () => req.url,
+      method: () => req.method,
+      postDataBuffer: () => req.postDataBuffer,
+      headers: () => req.headers,
+      isNavigationRequest: () => req.isNavigationRequest(),
+    }),
     fetched: [],
     fulfilled: null,
     aborted: false,
     fetch: async (opts) => {
-      s.fetched.push(opts.method + ' ' + opts.url)
-      if (opts.url === 'https://example.com/redirect') {
-        return { status: () => 302, headers: () => ({ location: 'https://example.com/landing' }) }
-      }
-      return { status: () => 200, headers: () => ({}) }
+      s.fetched.push({
+        url: opts.url ?? req.url,
+        method: opts.method ?? req.method,
+        postData: opts.postData ?? req.postDataBuffer,
+        headers: { ...(opts.headers ?? req.headers) },
+        timeout: opts.timeout,
+      })
+      const maker = responses[opts.url ?? req.url]
+      return maker ? maker() : { status: () => 200, headers: () => ({}) }
     },
     fulfill: async (opts) => {
       s.fulfilled = opts.response
@@ -325,38 +333,177 @@ test('a redirect to an allowed target is followed inside the proxy and only the 
       s.aborted = true
     },
   }
+  return s
+}
+
+test('every route fetch gets the job timeout_ms, not Playwright default 30s', async () => {
+  // R2-8 (round-2 review): route.fetch inherits the API request context's
+  // 30s default, so a response slower than 30s failed even when timeout_ms
+  // explicitly allowed more — the hidden cap contradicted the documented
+  // contract. The handler must forward the job's timeout_ms to every fetch;
+  // the job-wide deadline in runBounded still bounds the total.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url, timeout_ms: 95000 }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://example.com/slow', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    {}
+  )
   await handler(s)
-  assert.deepEqual(s.fetched, ['GET https://example.com/redirect', 'GET https://example.com/landing'])
-  assert.equal(s.fulfilled.status(), 200, 'only the final response reaches the browser')
-  assert.equal(s.aborted, false)
+  assert.equal(s.fetched.length, 1)
+  assert.equal(s.fetched[0].timeout, 95000, 'the fetch gets the job budget, not the hidden 30s default')
   await core.stop()
 })
 
-test('a 303 redirect on a POST becomes GET for the hop (no double-POST)', async () => {
+test('a 303 hop sends no body, strips content headers, and drops cross-origin credentials', async () => {
   const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
   await core.screenshot(shot({ url }))
   const handler = fake.getRouteHandler()
-  const s = {
-    request: () => ({ url: () => 'https://example.com/redirect', method: () => 'POST', postDataBuffer: () => Buffer.from('x') }),
-    fetched: [],
-    fulfilled: null,
-    aborted: false,
-    fetch: async (opts) => {
-      s.fetched.push(opts.method + ' ' + opts.url)
-      if (opts.url === 'https://example.com/redirect') {
-        return { status: () => 303, headers: () => ({ location: 'https://example.com/landing' }) }
-      }
-      return { status: () => 200, headers: () => ({}) }
-    },
-    fulfill: async (opts) => {
-      s.fulfilled = opts.response
-    },
-    abort: async () => {
-      s.aborted = true
-    },
+  const req = {
+    url: 'https://a.example/login',
+    method: 'POST',
+    postDataBuffer: Buffer.from('password=hunter2'),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: 'Bearer SECRET', cookie: 'sid=1', 'content-length': '16' },
+    isNavigationRequest: () => false,
   }
+  const s = hopStub(req, {
+    'https://a.example/login': () => ({ status: () => 303, headers: () => ({ location: 'https://b.example/after' }) }),
+  })
   await handler(s)
-  assert.deepEqual(s.fetched, ['POST https://example.com/redirect', 'GET https://example.com/landing'])
+  assert.equal(s.fetched.length, 2, 'the hop is followed inside the proxy')
+  const hop = s.fetched[1]
+  assert.equal(hop.url, 'https://b.example/after')
+  assert.equal(hop.method, 'GET', '303 always becomes GET')
+  assert.equal(hop.postData?.length ?? 0, 0, 'no body may follow a 303')
+  assert.equal(hop.headers['content-type'], undefined, 'content-type must not follow the hop')
+  assert.equal(hop.headers['content-length'], undefined)
+  assert.equal(hop.headers.authorization, undefined, 'credentials must not cross origins')
+  assert.equal(hop.headers.cookie, undefined)
+  await core.stop()
+})
+
+test('301 and 302 convert only POST; PUT and DELETE keep method and body', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  for (const [status, method, expectMethod] of [
+    [301, 'PUT', 'PUT'],
+    [302, 'DELETE', 'DELETE'],
+    [301, 'POST', 'GET'],
+  ]) {
+    const req = {
+      url: 'https://a.example/x',
+      method,
+      postDataBuffer: Buffer.from('p=1'),
+      headers: { 'content-type': 'text/plain' },
+      isNavigationRequest: () => false,
+    }
+    const s = hopStub(req, {
+      'https://a.example/x': () => ({ status: () => status, headers: () => ({ location: 'https://a.example/y' }) }),
+    })
+    await handler(s)
+    assert.equal(s.fetched[1].method, expectMethod, `${status} on ${method}`)
+    if (expectMethod === method) {
+      assert.equal(s.fetched[1].postData?.toString(), 'p=1', 'body kept on same-method hop')
+    } else {
+      assert.equal(s.fetched[1].postData?.length ?? 0, 0, 'body dropped on method-changing hop')
+    }
+  }
+  await core.stop()
+})
+
+test('same-origin redirects keep credentials; cross-origin 307 keeps method and body', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const req = {
+    url: 'https://a.example/x',
+    method: 'PUT',
+    postDataBuffer: Buffer.from('p=1'),
+    headers: { authorization: 'Bearer S', 'content-type': 'text/plain' },
+    isNavigationRequest: () => false,
+  }
+  const s = hopStub(req, {
+    'https://a.example/x': () => ({ status: () => 307, headers: () => ({ location: 'https://a.example/y' }) }),
+  })
+  await handler(s)
+  assert.equal(s.fetched[1].method, 'PUT', '307 keeps the method')
+  assert.equal(s.fetched[1].headers.authorization, 'Bearer S', 'same-origin redirect keeps credentials')
+  assert.equal(s.fetched[1].postData?.toString(), 'p=1', '307 keeps the body')
+  await core.stop()
+})
+
+test('only 301/302/303/307/308 are followed — 300 and 305 are fulfilled as-is', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  for (const status of [300, 305]) {
+    const req = { url: 'https://a.example/x', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false }
+    const s = hopStub(req, {
+      'https://a.example/x': () => ({ status: () => status, headers: () => ({ location: 'https://a.example/y' }) }),
+    })
+    await handler(s)
+    assert.equal(s.fetched.length, 1, `${status} must not be followed`)
+    assert.ok(s.fulfilled, `${status} is delivered to the browser`)
+    assert.equal(s.aborted, false)
+  }
+  await core.stop()
+})
+
+test('a blocked subresource abort never flips a navigation failure into blocked_address', async () => {
+  // R2-11: goto fails for its own reason while an unrelated subresource was
+  // blocked — the job must report navigation_failed, not blocked_address.
+  const { core, fake } = await makeCore(
+    { goto: () => Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED')) },
+    blockPrivatePolicy
+  )
+  // Register the handler via a first (failing) job.
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'navigation_failed', status: 502 })
+  // Then, let a blocked subresource abort through the handler.
+  const handler = fake.getRouteHandler()
+  const sub = {
+    url: 'http://192.168.1.1/tracker.png',
+    method: 'GET',
+    postDataBuffer: null,
+    headers: {},
+    isNavigationRequest: () => false,
+  }
+  const s = hopStub(sub, {})
+  await handler(s)
+  assert.equal(s.aborted, true)
+  // Then the navigation itself fails with a network error.
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'navigation_failed', status: 502 })
+  await core.stop()
+})
+
+test('the navigation landing check judges the URL the proxy actually fetched', async () => {
+  // R2-6: proxied redirects fulfill at the original URL, so page.url() can
+  // lie about what was rendered. The handler records the true final URL of
+  // navigations, and the landing checks judge that.
+  const seen = []
+  const policy = {
+    assertUrl: async (u) => {
+      seen.push(u)
+      if (u.includes('192.168.1.1')) throw new WebsnapError('blocked_address', 400, { url: u })
+    },
+    assertIp: async () => {},
+  }
+  const { core, fake } = await makeCore(gotoPublicIp, policy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const navReq = {
+    url: 'https://a.example/start',
+    method: 'GET',
+    postDataBuffer: null,
+    headers: {},
+    isNavigationRequest: () => true,
+  }
+  const s = hopStub(navReq, {
+    'https://a.example/start': () => ({ status: () => 302, headers: () => ({ location: 'http://192.168.1.1/landing' }) }),
+  })
+  await handler(s)
+  assert.equal(s.aborted, true, 'the blocked hop is aborted')
+  assert.ok(seen.includes('http://192.168.1.1/landing'), 'the hop URL was judged')
   await core.stop()
 })
 
@@ -388,7 +535,10 @@ test('popups are closed', async () => {
 // and per-hop policy checks in the route handler are the connected-address
 // enforcement.
 
-test('the landing URL is re-checked after goto', async () => {
+test('the landing check judges the URL the proxy fetched, not the address bar', async () => {
+  // A page can lie in the address bar (pushState) without loading anything —
+  // that is harmless. What the landing checks must judge is the URL the
+  // proxy actually fetched and rendered, which the handler records.
   const seen = []
   const policy = {
     assertUrl: async (u) => {
@@ -398,45 +548,125 @@ test('the landing URL is re-checked after goto', async () => {
     assertIp: async () => {},
   }
   const { core } = await makeCore(
-    { ...gotoPublicIp, finalUrl: 'http://192.168.1.1/redirected' },
+    { ...gotoPublicIp, finalUrl: 'http://192.168.1.1/pushstate-lie' },
     policy
   )
-  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'blocked_address', status: 400 })
-  assert.deepEqual(seen, [url, 'http://192.168.1.1/redirected'], 'the goto URL then the landing URL are both judged')
+  const result = await core.screenshot(shot({ url }))
+  assert.equal(result.toString(), 'fakepng', 'a lying address bar is harmless — no content was fetched from it')
+  assert.ok(seen.includes('https://example.com/'), 'the proxy-recorded landing URL is what gets judged')
+  await core.stop()
 })
 
-test('the rendered URL is re-checked after capture, before bytes are returned', async () => {
-  let current = 'https://example.com/final'
-  const { core } = await makeCore(
+
+test('a mid-capture navigation to a blocked host is aborted at the proxy and the original capture returns', async () => {
+  // Post-capture semantics under the proxy: content is only ever what the
+  // proxy fetched, and a self-navigation to a blocked URL is aborted by the
+  // handler before anything is fetched. The address bar alone (page.url())
+  // is not evidence of rendered content, so the job returns the original
+  // capture — the blocked navigation simply never loaded.
+  const { core, fake } = await makeCore(
     {
       ...gotoPublicIp,
-      finalUrl: () => current,
+      finalUrl: () => 'http://192.168.1.1/after',
       screenshot: async () => {
-        // The page navigates during capture.
-        current = 'http://192.168.1.1/after'
+        // The page tries to navigate itself mid-capture.
+        const handler = fake.getRouteHandler()
+        if (handler) {
+          await handler(
+            hopStub(
+              { url: 'https://example.com/self-nav', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true },
+              { 'https://example.com/self-nav': () => ({ status: () => 302, headers: () => ({ location: 'http://192.168.1.1/after' }) }) }
+            )
+          )
+        }
         return Buffer.from('fakepng')
       },
     },
     blockPrivatePolicy
   )
-  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'blocked_address', status: 400 })
+  const result = await core.screenshot(shot({ url }))
+  assert.equal(result.toString(), 'fakepng', 'the original page is returned — the blocked navigation never loaded')
+  await core.stop()
 })
 
-test('the post-capture re-check also guards pdf jobs', async () => {
-  let current = 'https://example.com/final'
-  const { core } = await makeCore(
+test('a mid-capture navigation in a pdf job is aborted the same way', async () => {
+  const { core, fake } = await makeCore(
     {
       ...gotoPublicIp,
-      finalUrl: () => current,
+      finalUrl: () => 'http://192.168.1.1/after',
       pdf: async () => {
-        current = 'http://192.168.1.1/after'
+        const handler = fake.getRouteHandler()
+        if (handler) {
+          await handler(
+            hopStub(
+              { url: 'https://example.com/self-nav', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true },
+              { 'https://example.com/self-nav': () => ({ status: () => 302, headers: () => ({ location: 'http://192.168.1.1/after' }) }) }
+            )
+          )
+        }
         return Buffer.from('%PDF-fake')
       },
     },
     blockPrivatePolicy
   )
   const req = parsePdfBody({ url }).req
-  await assertRejectsWith(core.pdf(req), { code: 'blocked_address', status: 400 })
+  const doc = await core.pdf(req)
+  assert.equal(doc.toString(), '%PDF-fake', 'the original document is returned — the blocked navigation never loaded')
+  await core.stop()
+})
+
+test('a fetched response over the size budget is aborted, never fulfilled', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, allowAllPolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://example.com/big', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    { 'https://example.com/big': () => ({ status: () => 200, headers: () => ({ 'content-length': '500000000' }) }) }
+  )
+  await handler(s)
+  assert.equal(s.aborted, true, 'an oversized response is aborted before it is buffered')
+  assert.equal(s.fulfilled, null, 'an oversized response must never be fulfilled')
+  await core.stop()
+})
+
+test('a response without content-length is fulfilled as usual', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, allowAllPolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://example.com/chunked', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    { 'https://example.com/chunked': () => ({ status: () => 200, headers: () => ({}) }) }
+  )
+  await handler(s)
+  assert.ok(s.fulfilled, 'unknown-length responses pass through')
+  assert.equal(s.aborted, false)
+  await core.stop()
+})
+
+test('a full-page capture over the device-pixel budget is refused', async () => {
+  const { core } = await makeCore(
+    { ...gotoPublicIp, evaluate: async () => 20000 },
+    allowAllPolicy
+  )
+  await assertRejectsWith(
+    core.screenshot(shot({ url, full_page: true, viewport: { width: 2000, height: 4000 } })),
+    { code: 'capture_too_large', status: 400 }
+  )
+})
+
+test('a modest full-page capture is allowed', async () => {
+  const { core } = await makeCore(
+    { ...gotoPublicIp, evaluate: async () => 2000 },
+    allowAllPolicy
+  )
+  const result = await core.screenshot(shot({ url, full_page: true, viewport: { width: 1000, height: 800 } }))
+  assert.equal(result.toString(), 'fakepng')
+  await core.stop()
+})
+
+test('a hung context setup is cut off by the job deadline', async () => {
+  const { core } = await makeCore({ hangContext: true }, allowAllPolicy)
+  await assertRejectsWith(core.screenshot(shot({ url, timeout_ms: 100 })), { code: 'timeout', status: 504 })
 })
 
 test('without a policy, no request-level checks run (main.js always wires one)', async () => {
