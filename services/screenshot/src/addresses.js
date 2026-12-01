@@ -3,19 +3,29 @@ import { lookup } from 'node:dns/promises'
 import { WebsnapError } from './errors.js'
 
 function v4Blocked(ip) {
-  const [a, b] = ip.split('.').map(Number)
-  if (a === 0) return true // 0.0.0.0/8
+  const [a, b, c] = ip.split('.').map(Number)
+  if (a === 0) return true // 0.0.0.0/8 — "this host"; Linux connects it to loopback
   if (a === 10) return true // 10.0.0.0/8
   if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 (CGNAT)
   if (a === 127) return true // 127.0.0.0/8
   if (a === 169 && b === 254) return true // 169.254.0.0/16 (link-local)
   if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
   if (a === 192 && b === 168) return true // 192.168.0.0/16
+  if (a === 192 && b === 0 && c === 0) return true // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 2) return true // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224 && a <= 239) return true // 224.0.0.0/4 (multicast)
+  if (a >= 240) return true // 240.0.0.0/4 (reserved + limited broadcast)
   return false
 }
 
 function classifyV4(ip) {
-  if (ip.split('.')[0] === '127') return 'loopback'
+  const a = Number(ip.split('.')[0])
+  // "This host" and loopback are the same class: neither is ever lifted by
+  // allowPrivateAddresses — Linux routes 0.0.0.0 connections to loopback.
+  if (a === 0 || a === 127) return 'loopback'
   if (v4Blocked(ip)) return 'private'
   return 'public'
 }
@@ -56,10 +66,24 @@ function parseV6Groups(ip) {
 
 function classifyV6(groups) {
   if (groups.slice(0, 7).every((x) => x === 0) && groups[7] === 1) return 'loopback'
+  const embeddedV4 = (hi, lo) => `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`
   // ::ffff:0:0/96 — v4-mapped: judge the embedded v4 address.
   if (groups.slice(0, 5).every((x) => x === 0) && groups[5] === 0xffff) {
-    const embedded = `${groups[6] >>> 8}.${groups[6] & 0xff}.${groups[7] >>> 8}.${groups[7] & 0xff}`
-    return classifyV4(embedded)
+    return classifyV4(embeddedV4(groups[6], groups[7]))
+  }
+  // ::/96 — deprecated IPv4-compatible (::a.b.c.d): the low 32 bits are the
+  // v4 destination; judge them. This also covers '::' (unspecified), whose
+  // embedded 0.0.0.0 classifies as loopback.
+  if (groups.slice(0, 6).every((x) => x === 0)) {
+    return classifyV4(embeddedV4(groups[6], groups[7]))
+  }
+  // 2002::/16 — 6to4: v4 embedded in bits 16–47.
+  if (groups[0] === 0x2002) {
+    return classifyV4(embeddedV4(groups[1], groups[2]))
+  }
+  // 64:ff9b::/96 — NAT64: v4 embedded in the low 96 bits.
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((x) => x === 0)) {
+    return classifyV4(embeddedV4(groups[6], groups[7]))
   }
   if ((groups[0] & 0xfe00) === 0xfc00) return 'private' // fc00::/7 unique-local
   if ((groups[0] & 0xffc0) === 0xfe80) return 'private' // fe80::/10 link-local
@@ -97,9 +121,10 @@ function assertAddress(address, hostname, allowPrivate) {
 }
 
 // The target host is resolved once, here; navigation resolves it again and
-// follows redirects, so rebinding and redirects are beyond this check — the
-// bearer token is the remaining barrier (documented accepted risk on a
-// trusted LAN).
+// follows redirects. The second half of that gap is closed in core: the
+// URL the navigation lands on is re-validated after goto (assertAllowed
+// hook). Subresource fetches and post-load JS navigations remain covered
+// only by the bearer token (documented residual risk on a trusted LAN).
 export async function assertAllowedHost(url, { allowPrivate }) {
   const { hostname: rawHost } = new URL(url)
   // URL.hostname keeps brackets on IPv6 literals ([::1]), which isIP rejects.

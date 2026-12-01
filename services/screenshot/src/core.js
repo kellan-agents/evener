@@ -24,7 +24,7 @@ export function probeChromium() {
   return probePromise
 }
 
-export function createCore({ chromium } = {}) {
+export function createCore({ chromium, assertAllowed } = {}) {
   const engine = chromium ?? playwrightChromium
   const queue = createQueue({ capacity: 8 })
   let browser = null
@@ -74,6 +74,15 @@ export function createCore({ chromium } = {}) {
     }
   }
 
+  // Second barrier against redirects and rebinding: goto followed the
+  // navigation wherever it led, so the host the page actually landed on is
+  // re-validated here. assertAllowed throws blocked_address on refusal.
+  async function assertFinalUrl(page) {
+    if (assertAllowed !== undefined) {
+      await assertAllowed(page.url())
+    }
+  }
+
   async function screenshotJob(req) {
     const plan = buildShotPlan(req)
     const startedAt = Date.now()
@@ -88,6 +97,7 @@ export function createCore({ chromium } = {}) {
         page.on('pageerror', (e) => pageErrors.push(String(e)))
       }
       await gotoOr502(page, req, plan.gotoOptions)
+      await assertFinalUrl(page)
 
       let image
       if (plan.selector !== null) {
@@ -129,6 +139,7 @@ export function createCore({ chromium } = {}) {
     const { context, page } = await newPage(plan.contextOptions)
     try {
       await gotoOr502(page, req, plan.gotoOptions)
+      await assertFinalUrl(page)
       return await page.pdf(plan.pdfOptions)
     } finally {
       await context.close()
