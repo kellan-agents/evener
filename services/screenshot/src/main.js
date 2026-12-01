@@ -2,15 +2,20 @@ import http from 'node:http'
 import { loadConfig } from './config.js'
 import { createCore } from './core.js'
 import { createApp } from './server.js'
-import { assertAllowedHost } from './addresses.js'
+import { assertAllowedHost, assertAllowedIp } from './addresses.js'
 
 try {
   const config = loadConfig(process.env)
-  const core = createCore({
-    // Post-goto barrier: re-validate the host the navigation actually
-    // landed on (redirects and rebinding), not just the requested URL.
-    assertAllowed: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }),
-  })
+  // Request-level policy: every URL any page issues is checked before it is
+  // sent (context.route in core), and the IP Chromium actually connected to
+  // for the main frame is validated after goto — the two checks together
+  // stop redirects, rebinding, popups, form posts, and timed navigations
+  // from reaching private addresses.
+  const policy = {
+    assertUrl: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }),
+    assertIp: (ip) => assertAllowedIp(ip, { allowPrivate: config.allowPrivateAddresses }),
+  }
+  const core = createCore({ policy })
   await core.start()
   const server = http.createServer(createApp({ config, core }))
   server.listen(config.port)

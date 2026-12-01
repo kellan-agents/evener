@@ -111,8 +111,26 @@ export function isLoopbackIp(ip) {
   return classifyIp(ip) === 'loopback'
 }
 
+// Judge a connected address directly (no name, no lookup): used for the IP
+// Chromium actually connected to, response.serverAddr(). Async so callers
+// always get a promise (the policy interface is awaitable).
+export async function assertAllowedIp(ip, { allowPrivate }) {
+  assertAddress(ip, ip, allowPrivate)
+}
+
 function blockedError(hostname) {
   return new WebsnapError('blocked_address', 400, { host: hostname })
+}
+
+// Chromium resolves every *.localhost name — and every trailing-dot form of
+// localhost — to loopback itself (RFC 6761), regardless of the system
+// resolver. Hosts whose resolver special-cases .localhost mask this, but
+// plain containers (the open-source deployment context) do not: the name
+// must be refused before any lookup, by rule.
+export function isLocalhostName(hostname) {
+  const h = hostname.toLowerCase()
+  const bare = h.endsWith('.') ? h.slice(0, -1) : h
+  return bare === 'localhost' || bare.endsWith('.localhost')
 }
 
 function assertAddress(address, hostname, allowPrivate) {
@@ -121,14 +139,16 @@ function assertAddress(address, hostname, allowPrivate) {
 }
 
 // The target host is resolved once, here; navigation resolves it again and
-// follows redirects. The second half of that gap is closed in core: the
-// URL the navigation lands on is re-validated after goto (assertAllowed
-// hook). Subresource fetches and post-load JS navigations remain covered
-// only by the bearer token (documented residual risk on a trusted LAN).
+// follows redirects. The second half of that gap is closed in core: every
+// request the page issues is checked in a context.route handler before it
+// is sent, and the main frame's connected address (response.serverAddr()) is
+// validated after goto. In-page post-load activity is therefore stopped at
+// the request level, not just at the URL level.
 export async function assertAllowedHost(url, { allowPrivate }) {
   const { hostname: rawHost } = new URL(url)
   // URL.hostname keeps brackets on IPv6 literals ([::1]), which isIP rejects.
   const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+  if (isLocalhostName(hostname)) throw blockedError(hostname)
   if (isIP(hostname) !== 0) {
     assertAddress(hostname, hostname, allowPrivate)
     return
@@ -137,8 +157,9 @@ export async function assertAllowedHost(url, { allowPrivate }) {
   try {
     answers = await lookup(hostname, { all: true })
   } catch {
-    // Unresolvable: let navigation surface the failure as a 502.
-    return
+    // Fail closed: a name that doesn't resolve for this process must never
+    // reach Chromium, whose resolver may answer it anyway.
+    throw blockedError(hostname)
   }
   for (const { address } of answers) {
     assertAddress(address, hostname, allowPrivate)

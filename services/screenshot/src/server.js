@@ -42,7 +42,13 @@ export function createApp({ config, core }) {
     if (!parsed.ok) throw new WebsnapError(parsed.code, 400, { field: parsed.field })
     const request = parsed.req
     await assertAllowedHost(request.url, { allowPrivate: config.allowPrivateAddresses })
-    const result = await core.screenshot(request)
+    // If the client vanishes mid-job, cancel the render so the slot frees
+    // instead of grinding through work nobody will collect.
+    const controller = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort()
+    })
+    const result = await core.screenshot(request, { signal: controller.signal })
     if (request.console) {
       return sendJson(res, 200, result)
     }
@@ -56,7 +62,11 @@ export function createApp({ config, core }) {
     if (!parsed.ok) throw new WebsnapError(parsed.code, 400, { field: parsed.field })
     const request = parsed.req
     await assertAllowedHost(request.url, { allowPrivate: config.allowPrivateAddresses })
-    const result = await core.pdf(request)
+    const controller = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort()
+    })
+    const result = await core.pdf(request, { signal: controller.signal })
     res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': result.length })
     res.end(result)
   }

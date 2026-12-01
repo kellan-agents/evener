@@ -1,6 +1,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import net from 'node:net'
 import { createApp } from '../src/server.js'
 import { WebsnapError } from '../src/errors.js'
 
@@ -18,9 +19,9 @@ async function startServer({ configOverrides = {}, coreOverrides = {} } = {}) {
   const seen = []
   const core = {
     health: () => (coreOverrides.health ? coreOverrides.health() : { ok: true, chromium: '117.0.fake' }),
-    screenshot: async (req) => {
+    screenshot: async (req, opts) => {
       seen.push(['screenshot', req])
-      if (coreOverrides.screenshot) return coreOverrides.screenshot(req)
+      if (coreOverrides.screenshot) return coreOverrides.screenshot(req, opts)
       if (req.console) {
         // The core's contract: console mode returns the JSON payload.
         return {
@@ -33,9 +34,9 @@ async function startServer({ configOverrides = {}, coreOverrides = {} } = {}) {
       }
       return Buffer.from('fakepng')
     },
-    pdf: async (req) => {
+    pdf: async (req, opts) => {
       seen.push(['pdf', req])
-      if (coreOverrides.pdf) return coreOverrides.pdf(req)
+      if (coreOverrides.pdf) return coreOverrides.pdf(req, opts)
       return Buffer.from('%PDF-fake')
     },
   }
@@ -262,6 +263,50 @@ test('an unknown route is 404 not_found', async () => {
   const { status, json } = await call(s.base, { path: '/nope' })
   assert.equal(status, 404)
   assert.equal(json.error, 'not_found')
+  await s.stop()
+})
+
+test('each job is handed a live abort signal', async () => {
+  const seen = []
+  const s = await startServer({
+    coreOverrides: {
+      screenshot: async (req, opts) => {
+        seen.push(opts)
+        return Buffer.from('fakepng')
+      },
+    },
+  })
+  const { status } = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } })
+  assert.equal(status, 200)
+  assert.ok(seen[0].signal instanceof AbortSignal, 'the core receives an AbortSignal')
+  assert.equal(seen[0].signal.aborted, false)
+  await s.stop()
+})
+
+test('a client that disconnects mid-job gets its job cancelled', async () => {
+  let aborted = false
+  const s = await startServer({
+    coreOverrides: {
+      screenshot: (req, { signal }) =>
+        new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted = true
+            reject(new WebsnapError('cancelled', 499, null))
+          })
+        }),
+    },
+  })
+  const port = Number(new URL(s.base).port)
+  const body = JSON.stringify({ url: 'https://example.com/' })
+  const sock = net.connect(port, '127.0.0.1')
+  sock.write(
+    `POST /screenshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\ncontent-type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+  )
+  // Let the request reach the (never-resolving) core job, then hang up.
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  sock.destroy()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(aborted, true, 'the job must be cancelled when the client vanishes')
   await s.stop()
 })
 

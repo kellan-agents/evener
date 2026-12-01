@@ -2,6 +2,12 @@ import { WebsnapError } from './errors.js'
 
 const fail = (field, code = 'invalid_request') => ({ ok: false, field, code })
 
+// Device-pixel budgets: a screenshot rasterizes width×height×DPR² device
+// pixels, and a full-page capture multiplies height by the page length —
+// these caps keep one request from turning into a multi-gigabyte render.
+const MAX_DEVICE_PIXELS = 33_554_432 // 2^25 ≈ 33.5M
+const MAX_FULL_PAGE_DEVICE_PIXELS = 8_388_608 // 2^23 ≈ 8.4M
+
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -53,6 +59,7 @@ function parseCommon(body, field) {
     if (typeof mobile !== 'boolean') return { error: fail('viewport') }
     const touch = vp.touch === undefined ? false : vp.touch
     if (typeof touch !== 'boolean') return { error: fail('viewport') }
+    if (vp.width * vp.height * dpr * dpr > MAX_DEVICE_PIXELS) return { error: fail('viewport') }
     viewport = { width: vp.width, height: vp.height, device_scale_factor: dpr, mobile, touch }
   }
 
@@ -78,6 +85,9 @@ export function parseScreenshotBody(raw) {
 
   const full_page = raw.full_page === undefined ? false : raw.full_page
   if (typeof full_page !== 'boolean') return fail('full_page')
+  if (full_page && viewport !== null && viewport.width * viewport.height * viewport.device_scale_factor ** 2 > MAX_FULL_PAGE_DEVICE_PIXELS) {
+    return fail('full_page')
+  }
 
   let selector = null
   if (raw.selector !== undefined) {
