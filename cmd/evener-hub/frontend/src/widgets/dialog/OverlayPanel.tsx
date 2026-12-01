@@ -1,26 +1,59 @@
 import {
+  createContext,
   type HTMLAttributes,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
   type RefObject,
   useCallback,
+  useContext,
   useId,
+  useLayoutEffect,
   useRef,
 } from "react";
+import { createPortal } from "react-dom";
 import { LayerFocusScope } from "../focusscope";
+import { registerPortalHost, useFocusRehome } from "../focusscope/rehome";
 import { IconButton } from "../iconbutton";
 import { requireClass } from "../internal/requireClass";
+import { usePortalDocument } from "../internal/usePortalDocument";
 import { usePresence, useShownWhileClosing } from "../internal/usePresence";
+import visuallyHiddenStyles from "../visuallyhidden/visuallyhidden.module.css";
 import { CloseIcon } from "./CloseIcon";
 import styles from "./dialog.module.css";
+
+/** Internal dev-gallery seam: lets contained demo frames keep open-by-default
+ * Dialog and Sheet previews inside their layout-contained ThemeFlip boxes.
+ * Production overlays always portal to their owning document body so pane
+ * stacking contexts (isolation, transforms, sidebars) cannot trap them. */
+export const OverlayPortalContext = createContext(true);
+
+/** Internal overlay seam: opted into by ConfirmDialog so disabling its focused
+ * action buttons while a write is pending keeps keyboard focus inside a
+ * standalone portaled modal that has no enclosing useFocusRehome ancestor. */
+export const OverlayFocusRehomeContext = createContext(false);
+
+export interface SheetDismissControl {
+  placement?: "trailing" | "leading";
+  icon?: ReactNode;
+  label?: string;
+}
 
 export interface OverlayPanelProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  /** Decorative leading content anchored at the start of the header row,
+   * ahead of any leading dismiss control and title. */
+  headerLeading?: ReactNode;
   /** Internal seam: Sheet actions and Close share a row with the title. */
   headerActions?: ReactNode;
+  /** Omits the visible header and Close button while keeping the dialog's
+   * `<h2>` title visually hidden and wired to `aria-labelledby`. */
+  hideHeader?: boolean;
+  /** Customizes the header dismiss button. Defaults to a trailing `CloseIcon`
+   * named `"Close"`. */
+  dismissControl?: SheetDismissControl;
   children: ReactNode;
   footer?: ReactNode;
   /** Caller-composed class for the panel element: a shared base class plus
@@ -44,7 +77,7 @@ export interface OverlayPanelProps {
   headerClassName?: string;
   /** Internal seam, not part of the widget surface: the panel element, for a
    * gesture that reads or drives its transform directly. */
-  panelRef?: RefObject<HTMLDivElement | null>;
+  panelRef?: RefObject<HTMLDivElement | null> | ((node: HTMLDivElement | null) => void);
   /** Internal seam: the body element, for a gesture that reads or releases
    * its scroll. */
   bodyRef?: RefObject<HTMLDivElement | null>;
@@ -66,11 +99,17 @@ const SCRIM_CLASS: Record<OverlayPanelProps["motion"], string> = {
 const CLASS = {
   header: requireClass(styles.header, "dialog.module.css", "header"),
   headerWithActions: requireClass(styles.headerWithActions, "dialog.module.css", "headerWithActions"),
+  headerTrailingDismiss: requireClass(styles.headerTrailingDismiss, "dialog.module.css", "headerTrailingDismiss"),
+  headerLeadingDismiss: requireClass(styles.headerLeadingDismiss, "dialog.module.css", "headerLeadingDismiss"),
+  headerWithLeading: requireClass(styles.headerWithLeading, "dialog.module.css", "headerWithLeading"),
+  headerLeading: requireClass(styles.headerLeading, "dialog.module.css", "headerLeading"),
+  leadingDismiss: requireClass(styles.leadingDismiss, "dialog.module.css", "leadingDismiss"),
   headerActions: requireClass(styles.headerActions, "dialog.module.css", "headerActions"),
   title: requireClass(styles.title, "dialog.module.css", "title"),
   body: requireClass(styles.body, "dialog.module.css", "body"),
   footer: requireClass(styles.footer, "dialog.module.css", "footer"),
   closeSeat: requireClass(styles.closeSeat, "dialog.module.css", "closeSeat"),
+  visuallyHidden: requireClass(visuallyHiddenStyles.visuallyHidden, "visuallyhidden.module.css", "visuallyHidden"),
 };
 
 /**
@@ -86,7 +125,10 @@ export function OverlayPanel({
   open,
   onClose,
   title,
+  headerLeading,
   headerActions,
+  hideHeader = false,
+  dismissControl,
   children,
   footer,
   panelClassName,
@@ -100,7 +142,11 @@ export function OverlayPanel({
   headerProps,
 }: OverlayPanelProps) {
   const titleId = useId();
+  const portal = useContext(OverlayPortalContext);
+  const rehomeFocus = useContext(OverlayFocusRehomeContext);
+  const hostRef = useRef<HTMLSpanElement>(null);
   const internalScrimRef = useRef<HTMLDivElement>(null);
+  const internalPanelRef = useRef<HTMLDivElement>(null);
   // The scrim node has two readers: usePresence watches it for the exit, and
   // a caller's gesture code may write its opacity. Assigning both refs from
   // the DOM node keeps either one from going without.
@@ -111,13 +157,38 @@ export function OverlayPanel({
     },
     [scrimRef],
   );
+  const setPanelNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      internalPanelRef.current = node;
+      if (typeof panelRef === "function") panelRef(node);
+      else if (panelRef !== undefined) panelRef.current = node;
+    },
+    [panelRef],
+  );
   const { mounted, phase } = usePresence(open, internalScrimRef, {
     exit: motion === "slide" ? "--motion-duration-spatial-exit" : "--motion-duration-exit",
   });
+  const portalDocument = usePortalDocument(hostRef, portal && mounted);
+  useLayoutEffect(() => {
+    const scrim = internalScrimRef.current;
+    if (!portal || !mounted || portalDocument === null || scrim === null) return;
+    registerPortalHost(scrim, hostRef.current);
+    return () => registerPortalHost(scrim, null);
+  }, [portal, mounted, portalDocument]);
+  useFocusRehome(internalPanelRef, rehomeFocus && open && mounted ? (portal ? portalDocument : undefined) : null);
   // While the layer leaves it renders what it showed when it closed: a caller
   // that clears its own state on close must not see its dialog empty out
   // mid-exit.
-  const shown = useShownWhileClosing(open, { title, headerActions, children, footer, handle });
+  const shown = useShownWhileClosing(open, {
+    title,
+    headerLeading,
+    headerActions,
+    hideHeader,
+    dismissControl,
+    children,
+    footer,
+    handle,
+  });
   // Radix-style pointer-down-outside semantics: the gesture that decides
   // whether this counts as "outside the panel" is where the PRESS
   // started, not where it ends. scrimPressStartedOnScrimRef records that
@@ -140,11 +211,34 @@ export function OverlayPanel({
 
   if (!mounted) return null;
   const closing = phase === "closing";
+  const hasHeaderLeading = Boolean(shown.headerLeading);
   const hasHeaderActions = Boolean(shown.headerActions);
-  const headerClass = [CLASS.header, headerClassName, hasHeaderActions && CLASS.headerWithActions]
+  const leadingDismiss = shown.dismissControl?.placement === "leading";
+  const customDismiss = shown.dismissControl !== undefined;
+  const headerLayoutClass = leadingDismiss
+    ? CLASS.headerLeadingDismiss
+    : customDismiss
+      ? CLASS.headerTrailingDismiss
+      : hasHeaderActions
+        ? CLASS.headerWithActions
+        : undefined;
+  const headerClass = [CLASS.header, headerClassName, headerLayoutClass, hasHeaderLeading && CLASS.headerWithLeading]
     .filter(Boolean)
     .join(" ");
-  const closeButton = <IconButton label="Close" icon={<CloseIcon />} variant="quiet" size="xs" onClick={onClose} />;
+  const heading = (
+    <h2 id={titleId} className={shown.hideHeader ? CLASS.visuallyHidden : CLASS.title}>
+      {shown.title}
+    </h2>
+  );
+  const closeButton = (
+    <IconButton
+      label={shown.dismissControl?.label ?? "Close"}
+      icon={shown.dismissControl?.icon ?? <CloseIcon />}
+      variant="quiet"
+      size={customDismiss ? "md" : "xs"}
+      onClick={onClose}
+    />
+  );
 
   function handleScrimMouseDown(event: MouseEvent<HTMLDivElement>) {
     scrimPressStartedOnScrimRef.current = event.target === event.currentTarget;
@@ -172,7 +266,7 @@ export function OverlayPanel({
     }
   }
 
-  return (
+  const layer = (
     // The scrim's click-to-dismiss is a mouse/touch-only convenience, not a
     // keyboard target: WAI-ARIA's Dialog (Modal) pattern specifies Escape
     // (handleKeyDown below, on the panel) as the keyboard dismissal path,
@@ -190,6 +284,7 @@ export function OverlayPanel({
       ref={setScrimNode}
       className={SCRIM_CLASS[motion]}
       data-motion={phase}
+      data-overlay-portal-root={portal ? "" : undefined}
       inert={closing}
       onMouseDown={handleScrimMouseDown}
       onClick={handleScrimClick}
@@ -198,32 +293,47 @@ export function OverlayPanel({
         {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole lint/a11y/noStaticElementInteractions: the dialog role and aria-modal are dropped together only while the layer leaves, inert, see above */}
         <div
           role={closing ? undefined : "dialog"}
+          tabIndex={-1}
           aria-modal={closing ? undefined : "true"}
           aria-labelledby={titleId}
           className={panelClassName}
-          ref={panelRef}
+          ref={setPanelNode}
           data-motion={phase}
           onKeyDown={handleKeyDown}
         >
           {shown.handle}
-          <header className={headerClass} {...headerProps}>
-            <h2 id={titleId} className={CLASS.title}>
-              {shown.title}
-            </h2>
-            {hasHeaderActions && (
-              <div className={CLASS.headerActions}>
-                {shown.headerActions}
-                {closeButton}
-              </div>
-            )}
-          </header>
+          {shown.hideHeader ? (
+            heading
+          ) : (
+            <header className={headerClass} {...headerProps}>
+              {hasHeaderLeading && <span className={CLASS.headerLeading}>{shown.headerLeading}</span>}
+              {leadingDismiss && <span className={CLASS.leadingDismiss}>{closeButton}</span>}
+              {heading}
+              {(hasHeaderActions || (!leadingDismiss && customDismiss)) && (
+                <div className={CLASS.headerActions}>
+                  {shown.headerActions}
+                  {!leadingDismiss && closeButton}
+                </div>
+              )}
+            </header>
+          )}
           <div ref={bodyRef} className={bodyClassName ? `${CLASS.body} ${bodyClassName}` : CLASS.body}>
             {shown.children}
           </div>
           {shown.footer !== undefined && <div className={CLASS.footer}>{shown.footer}</div>}
-          {!hasHeaderActions && <span className={CLASS.closeSeat}>{closeButton}</span>}
+          {!shown.hideHeader && !leadingDismiss && !hasHeaderActions && !customDismiss && (
+            <span className={CLASS.closeSeat}>{closeButton}</span>
+          )}
         </div>
       </LayerFocusScope>
     </div>
+  );
+
+  if (!portal) return layer;
+  return (
+    <>
+      <span ref={hostRef} hidden />
+      {portalDocument !== null && createPortal(layer, portalDocument.body)}
+    </>
   );
 }

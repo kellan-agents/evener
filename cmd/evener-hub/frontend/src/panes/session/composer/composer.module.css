@@ -7,7 +7,7 @@
   flex-direction: column;
   justify-content: flex-end;
   gap: var(--space-2);
-  /* The query container for the shared Send/Stop word collapse
+  /* The query container for the shared verb-word collapse
    * (styles/sendbutton.module.css): a docked pane must compact like the phone,
    * and this box's width comes from PaneScaffold, never its content. */
   container-type: inline-size;
@@ -116,6 +116,55 @@
   background: var(--surface-1);
 }
 
+/* The file tile's contents fill the same box the thumbnail would, so a staged
+ * file looks like a staged attachment rather than a separate control group. */
+.fileTileBody {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-half);
+  width: 100%;
+  height: 100%;
+  padding: var(--space-1);
+  overflow: hidden;
+  border-radius: inherit;
+  background: var(--surface-1);
+  color: var(--ink-mid);
+  text-align: center;
+}
+
+.fileExt {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-caption);
+  font-weight: var(--font-weight-semibold);
+  line-height: var(--line-height-ui);
+  color: var(--ink-hi);
+}
+
+.fileName {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-ui);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fileSize {
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-ui);
+  color: var(--ink-low);
+}
+
+.filePending {
+  width: var(--space-1);
+  height: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--ink-low);
+}
+
 .dimensionsOverlay {
   position: absolute;
   bottom: 0;
@@ -196,17 +245,17 @@
   }
 }
 
-/* Button owns no caller className API, so select the one button that holds
- * the Send word; only Send takes this floor, whose coarse arm covers the Duo
- * past the phone breakpoint. */
+/* Button owns no caller className API, so select the buttons that hold a verb
+ * word or Stop's word stack; only those take this floor, whose coarse arm
+ * covers the Duo past the phone breakpoint. */
 @media (max-width: 899px), (any-pointer: coarse) {
-  .composer :global(button):has(> .submitLabel),
+  .composer :global(button):has(> .wordLabel),
   .composer :global(button):has(> .stopLabelStack) {
     min-width: var(--tap-min);
   }
 }
 
-.submitLabel {
+.wordLabel {
   composes: sendWord from "../../../styles/sendbutton.module.css";
 }
 
@@ -238,23 +287,22 @@
   }
 }
 
-/* On a wide one-line folded card, Attach already clears the left side of the
- * editor via .editorSlot[data-folded="true"], so .leading drops its duplicate
- * Attach inset and hugs the status chrome's actual content width (capped at
- * the compact status rung plus menu) instead of reserving a fixed 356px box.
- * SessionChrome and StatusRow pair with this to drop inline-size containment
- * on .body while folded, returning all unused horizontal space to the field. */
-@container (min-width: 620px) {
-  .leading[data-folded="true"]:not([data-compact="true"]) {
-    flex: 0 1 auto;
-    flex-wrap: nowrap;
-    padding-inline-start: 0;
-    max-width: 356px;
-  }
+/* On the one-line folded card at every width, Attach already clears the left
+ * side of the editor via .editorSlot[data-folded="true"], so .leading drops
+ * its duplicate Attach inset and hugs the status chrome's actual content
+ * width (capped at the compact status rung plus menu) instead of reserving a
+ * fixed 356px box. SessionChrome and StatusRow pair with this to drop
+ * inline-size containment on .body while folded, returning all unused
+ * horizontal space to the field. */
+.leading[data-folded="true"]:not([data-compact="true"]) {
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  padding-inline-start: 0;
+  max-width: 356px;
+}
 
-  .leading[data-folded="true"]:not([data-compact="true"]) > .chromeSlot {
-    flex: 0 1 auto;
-  }
+.leading[data-folded="true"]:not([data-compact="true"]) > .chromeSlot {
+  flex: 0 1 auto;
 }
 
 /* The phone's compact resting row keeps only the menu in this slot. Attach is

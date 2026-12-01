@@ -23,6 +23,7 @@ export interface PendingTurnEntry {
   method: PendingMethod;
   text: string;
   imageCount: number;
+  fileCount: number;
   // Canonical skill selections submitted alongside (or instead of) the text,
   // from the same input the entry is otherwise built from. A skill-only
   // queued submission has no text at all, so these names are its whole
@@ -59,6 +60,15 @@ export function normalizeText(s: string): string {
 export function imagePlaceholder(count: number): string {
   if (count === 1) return "[image]";
   if (count > 1) return `[${count} images]`;
+  return "";
+}
+
+// The synthetic label a file-only entry displays. Mirrors the daemon's own
+// queue preview (agent/session_queue.go's queuedEntryPreviewLine): images win
+// when a row carries both kinds, files speak only when there are no images.
+export function filePlaceholder(count: number): string {
+  if (count === 1) return "[file]";
+  if (count > 1) return `[${count} files]`;
   return "";
 }
 
@@ -104,11 +114,12 @@ export function skillMarkers(names: readonly string[]): string {
 export function pendingEntryPreview(entry: {
   text: string;
   imageCount: number;
+  fileCount?: number;
   skillNames: readonly string[];
   commandNames?: readonly string[];
 }): string {
   return [
-    entry.text.trim() || imagePlaceholder(entry.imageCount),
+    entry.text.trim() || imagePlaceholder(entry.imageCount) || filePlaceholder(entry.fileCount ?? 0),
     skillMarkers(entry.skillNames),
     commandMarkers(entry.commandNames ?? []),
   ]
@@ -128,6 +139,7 @@ export function queueEntryAt(
     skillNames?: readonly (readonly string[])[];
     commandNames?: readonly (readonly string[])[];
     imageCounts?: readonly number[];
+    fileCounts?: readonly number[];
   },
   index: number,
 ): {
@@ -137,6 +149,7 @@ export function queueEntryAt(
   text: string;
   preview: string | undefined;
   imageCount: number;
+  fileCount: number;
   skillNames: string[];
   commandNames: string[];
 } {
@@ -158,6 +171,7 @@ export function queueEntryAt(
     text: fullText ?? preview ?? "",
     preview,
     imageCount,
+    fileCount: queue.fileCounts?.[index] ?? 0,
     skillNames: canonicalSkillNames(queue.skillNames?.[index] ?? []),
     commandNames: canonicalSkillNames(queue.commandNames?.[index] ?? []),
   };
@@ -260,10 +274,11 @@ export function textualInput(input: readonly InputItem[] | undefined): TextualIn
   };
 }
 
-function inputPreview(input: InputItem[] | undefined): TextualInput & { imageCount: number } {
+function inputPreview(input: InputItem[] | undefined): TextualInput & { imageCount: number; fileCount: number } {
   const content = textualInput(input);
   const imageCount = input?.filter((item) => item.type === "image").length ?? 0;
-  return { ...content, imageCount };
+  const fileCount = input?.filter((item) => item.type === "file").length ?? 0;
+  return { ...content, imageCount, fileCount };
 }
 
 type PendingRecord = MutationOutboxRecord | MutationOptimisticRecord;
@@ -286,6 +301,7 @@ export function outboxInput(record: MutationRecord): InputItem[] | undefined {
 export function outboxRecordPreview(record: PendingRecord): {
   text: string;
   imageCount: number;
+  fileCount: number;
   skillNames: string[];
   commandNames: string[];
 } {
@@ -511,6 +527,7 @@ export function reconcilePendingEntries(
       method: "queue",
       text: carried.text,
       imageCount: carried.imageCount,
+      fileCount: carried.fileCount ?? 0,
       skillNames: [...carried.skillNames],
       commandNames: [...carried.commandNames],
       createdAt: submittedHere.get(carried.clientMutationId),

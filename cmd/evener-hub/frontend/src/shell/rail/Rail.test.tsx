@@ -47,12 +47,14 @@ import { hoverForTooltip } from "../../widgets/tooltip/tooltipTestUtils";
 import { activitySidebarStore, resetActivitySidebarStoreForTests } from "../activitybar/activitySidebarStore";
 import { ClientProvider } from "../clientContext";
 import { MobilePanel } from "../mobile/MobilePanel";
+import { NavigationChromeProvider } from "../navigationChrome";
 import { registerPaneForTests } from "../paneRegistry";
-import { MOBILE_QUERY, resetMobileViewportForTests, TABLET_QUERY } from "../useIsMobile";
+import { FINE_HOVER_POINTER_QUERY, MOBILE_QUERY, resetMobileViewportForTests, TABLET_QUERY } from "../useIsMobile";
 import { resetWorkspaceStoreForTests, workspaceStore } from "../workspace";
 import { archiveSessionIdentity, Rail } from "./Rail";
 import railStyles from "./Rail.module.css";
 import { EXPANSION_STORAGE_KEY, loadExpansion } from "./railExpansion";
+import { RailCreateActionProvider } from "./railHeaderAction";
 import * as railNodeExports from "./railNodes";
 import { projectNodes } from "./railNodes";
 import { RailRenderObserver } from "./railRenderObserver";
@@ -938,6 +940,13 @@ describe("resource-backed Rail", () => {
       if (!published) throw new Error("Missing native create button");
       expect(published.frame).toEqual({ x: 10, y: 320, width: 44, height: 44 });
       expect(button.hasAttribute("aria-hidden")).toBe(false);
+      covered = true;
+      command("createButtonShown", published.id);
+      expect(messages.at(-1)?.frame).toBeNull();
+      expect(button.hasAttribute("aria-hidden")).toBe(false);
+      covered = false;
+      fireEvent.scroll(window);
+      expect(messages.at(-1)?.frame).toEqual(published.frame);
       command("createButtonShown", published.id);
       expect(button.getAttribute("aria-hidden")).toBe("true");
       viewport.scale = 2;
@@ -996,30 +1005,64 @@ describe("resource-backed Rail", () => {
     expect(rule).toContain("padding-bottom: calc(var(--space-2) + var(--dock-clearance))");
   });
 
-  test.each(["rail", "parent"] as const)(
-    "the New-session action floats as the body's last row in %s scroll mode, not in the header",
-    (scrollOwner) => {
-      installState([sectionResource("live", [summary({ title: "Live resource" })])]);
-      const { container } = render(<Rail scrollOwner={scrollOwner} />);
+  test("renders New session as a sticky floating action inside .body in both rail-scroll and parent-scroll modes, dismissing mobile chrome on click", () => {
+    installState([sectionResource("live", [summary({ title: "Live resource" })])]);
+    const { container, unmount } = render(<Rail scrollOwner="rail" />);
 
-      const button = screen.getByRole("button", { name: "New session" });
-      expect(button.getAttribute("data-testid")).toBe("rail-new-session");
-      const body = container.querySelector(`.${railStyles.body}`);
-      expect(body?.contains(button)).toBe(true);
-      expect(body?.lastElementChild?.className.split(/\s+/)).toContain(railStyles.newSessionRow);
-      expect(container.querySelector(`.${railStyles.header}`)?.contains(button)).toBe(false);
-      expect(button.classList.contains(buttonStyles.primary ?? "")).toBe(true);
-      expect(button.classList.contains(buttonStyles.secondary ?? "")).toBe(false);
-      expect(button.querySelector("svg")).toBeTruthy();
-      expect(button.textContent).toBe("");
+    const button = screen.getByRole("button", { name: "New session" });
+    expect(button.getAttribute("data-testid")).toBe("rail-new-session");
+    const body = container.querySelector(`.${railStyles.body}`);
+    const row = container.querySelector(`.${railStyles.newSessionRow}`);
+    expect(body).not.toBeNull();
+    expect(row).not.toBeNull();
+    expect(body?.contains(button)).toBe(true);
+    expect(row?.contains(button)).toBe(true);
+    expect(body?.lastElementChild).toBe(row);
+    expect(container.querySelector(`.${railStyles.header}`)?.contains(button)).toBe(false);
+    expect(button.classList.contains(buttonStyles.primary ?? "")).toBe(true);
+    expect(button.classList.contains(buttonStyles.secondary ?? "")).toBe(false);
+    expect(button.querySelector("svg")).toBeTruthy();
+    expect(button.textContent).toBe("");
 
+    try {
       fireEvent.click(button);
       expect(`${window.location.pathname}${window.location.search}`).toBe("/new");
+    } finally {
       window.history.replaceState({}, "", "/");
-    },
-  );
+    }
+    unmount();
 
-  test("the floating New-session row stays sticky, pass-through, dock-aware, and glued to the bottom on short lists", () => {
+    // Mobile drawer (scrollOwner="parent") floats the same sticky FAB inside
+    // .body so it overlays the session list without an external Sheet footer,
+    // and dismisses the drawer before navigating to /new.
+    const onDismiss = vi.fn();
+    const drawerRender = render(
+      <NavigationChromeProvider value={onDismiss}>
+        <Rail scrollOwner="parent" />
+      </NavigationChromeProvider>,
+    );
+    const drawerButton = screen.getByTestId("rail-new-session");
+    const drawerBody = drawerRender.container.querySelector(`.${railStyles.body}`);
+    expect(drawerBody?.contains(drawerButton)).toBe(true);
+    try {
+      fireEvent.click(drawerButton);
+      expect(onDismiss).toHaveBeenCalledOnce();
+      expect(`${window.location.pathname}${window.location.search}`).toBe("/new");
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+    drawerRender.unmount();
+
+    // Edge-gutter hosts suppress the in-list FAB via RailCreateActionProvider.
+    render(
+      <RailCreateActionProvider value={true}>
+        <Rail scrollOwner="parent" />
+      </RailCreateActionProvider>,
+    );
+    expect(screen.queryByTestId("rail-new-session")).toBeNull();
+  });
+
+  test("the floating .newSessionRow stays sticky, bottom-anchored, pointer-transparent, and aligned with docked composer actions", () => {
     const railDir = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(join(railDir, "Rail.module.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, " ");
     const body = css.match(/\.body\s*\{([^}]*)\}/)?.[1];
@@ -1031,20 +1074,32 @@ describe("resource-backed Rail", () => {
     const hostRail = css.match(/\.parentScrollRail\s*\{([^}]*)\}/)?.[1];
     expect(hostRail).toBeDefined();
     expect(hostRail).toMatch(/min-height:\s*100%/);
+    const compactRail = css.match(/\.parentScrollRailCompact\s*\{([^}]*)\}/)?.[1];
+    expect(compactRail).toBeDefined();
+    expect(compactRail).toMatch(/min-height:\s*0/);
 
     const row = css.match(/\.newSessionRow\s*\{([^}]*)\}/)?.[1];
     expect(row).toBeDefined();
     expect(row).toMatch(/position:\s*sticky/);
     expect(row).toMatch(/bottom:\s*calc\(var\(--space-2\)\s*\+\s*var\(--dock-clearance\)\)/);
-    expect(row).toMatch(/flex:\s*none/);
     expect(row).toMatch(/margin-top:\s*auto/);
-    expect(row).toMatch(/display:\s*flex/);
     expect(row).toMatch(/justify-content:\s*flex-end/);
-    expect(row).toMatch(/z-index:\s*var\(--z-raised\)/);
     expect(row).toMatch(/pointer-events:\s*none/);
-    const optIn = css.match(/\.newSessionRow\s*>\s*\*\s*\{([^}]*)\}/)?.[1];
-    expect(optIn).toBeDefined();
-    expect(optIn).toMatch(/pointer-events:\s*auto/);
+    expect(css).toMatch(/\.newSessionRow\s*>\s*\*\s*\{[^}]*pointer-events:\s*auto/);
+
+    const boardBody = css.match(/:global\(\[data-board="visible"\]\)\s*\.body\s*\{([^}]*)\}/)?.[1];
+    expect(boardBody).toMatch(
+      /padding-bottom:\s*calc\(var\(--dock-clearance\)\s*\+\s*var\(--composer-action-inset\)\)/,
+    );
+    const boardRow = css.match(/:global\(\[data-board="visible"\]\)\s*\.newSessionRow\s*\{([^}]*)\}/)?.[1];
+    expect(boardRow).toMatch(/bottom:\s*0/);
+
+    const dockedBody = css.match(/:global\(body\[data-docked-composer-action\]\)\s*\.body\s*\{([^}]*)\}/)?.[1];
+    expect(dockedBody).toMatch(
+      /padding-bottom:\s*calc\(var\(--docked-composer-action-center\)\s*-\s*var\(--tap-min\)\s*\/\s*2\)/,
+    );
+    const dockedRow = css.match(/:global\(body\[data-docked-composer-action\]\)\s*\.newSessionRow\s*\{([^}]*)\}/)?.[1];
+    expect(dockedRow).toMatch(/bottom:\s*0/);
 
     const panelCss = readFileSync(join(railDir, "../mobile/MobilePanel.module.css"), "utf8").replace(
       /\/\*[\s\S]*?\*\//g,
@@ -1053,6 +1108,7 @@ describe("resource-backed Rail", () => {
     const flushBody = panelCss.match(/\.flushBody\s*\{([^}]*)\}/)?.[1];
     expect(flushBody).toMatch(/flex:\s*1 1 auto/);
     expect(flushBody).toMatch(/min-height:\s*0/);
+    expect(panelCss).not.toMatch(/\.drawerFooter\s*\{/);
   });
   test("shows the settled empty state in v2 mode", () => {
     const empty = emptyManifest();
@@ -2317,21 +2373,46 @@ describe("resource-backed Rail", () => {
       const paneId = workspaceStore.getState().openPane("session", { ref: "local:active" });
       expect(workspaceStore.getState().focusedPaneId).toBe(paneId);
       const onClose = vi.fn();
-      render(<MobilePanel rail={<Rail />} open onClose={onClose} />);
+      render(<MobilePanel rail={<Rail scrollOwner="parent" />} open onClose={onClose} />);
 
       const drawer = screen.getByRole("dialog");
       const title = document.getElementById(drawer.getAttribute("aria-labelledby") ?? "");
       const header = title?.closest("header");
-      expect(header?.contains(within(drawer).getByTestId("rail-settings"))).toBe(true);
+      const hide = within(drawer).getByRole("button", { name: "Hide Sessions" });
+      const settings = within(drawer).getByTestId("rail-settings");
+      expect(title).not.toBeNull();
+      expect(header?.contains(hide)).toBe(true);
+      expect(header?.contains(settings)).toBe(true);
+      expect(hide.compareDocumentPosition(title!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(title!.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
       expect(within(drawer).queryByTestId("rail-search")).toBeNull();
-      expect(header?.contains(within(drawer).getByRole("button", { name: "Close" }))).toBe(true);
+      expect(within(drawer).queryByRole("button", { name: "Close" })).toBeNull();
       expect(within(drawer).getByRole("searchbox")).toBeTruthy();
       expect(within(drawer).queryByTestId("rail-brand")).toBeNull();
+      const drawerMark = within(drawer).getByTestId("drawer-mark");
+      expect(drawerMark.getAttribute("aria-hidden")).toBe("true");
+      expect(header?.contains(drawerMark)).toBe(true);
+      expect(drawerMark.compareDocumentPosition(hide) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+      expect(within(drawer).getByRole("searchbox").parentElement?.contains(drawerMark)).toBe(false);
+      expect(within(drawer).getByTestId("rail").className.split(/\s+/)).toContain(railStyles.parentScrollRail);
+      expect(within(drawer).getByTestId("rail").className.split(/\s+/)).not.toContain(
+        railStyles.parentScrollRailCompact,
+      );
 
       fireEvent.click(within(sectionRoot("Live")).getByText("Active"));
 
       expect(workspaceStore.getState().focusedPaneId).toBe(paneId);
       expect(onClose).toHaveBeenCalled();
+
+      // In compactHeader mode (system toolbar / edge gutter), Rail drops the
+      // 100% floor so the sticky brand bar introduces no phantom overflow.
+      cleanup();
+      render(<MobilePanel rail={<Rail scrollOwner="parent" />} open onClose={vi.fn()} compactHeader />);
+      const compactDrawer = screen.getByRole("dialog");
+      expect(within(compactDrawer).getByTestId("rail").className.split(/\s+/)).toContain(railStyles.parentScrollRail);
+      expect(within(compactDrawer).getByTestId("rail").className.split(/\s+/)).toContain(
+        railStyles.parentScrollRailCompact,
+      );
     } finally {
       restoreViewport();
       resetMobileViewportForTests();
@@ -4228,6 +4309,29 @@ describe("archived rows come from evener/archived/list", () => {
       }
     });
 
+    test("retains rail-search and compact rows on narrowed fine-pointer desktop windows below 900px", () => {
+      const restoreNarrowDesktop = installMobileViewport([MOBILE_QUERY, TABLET_QUERY, FINE_HOVER_POINTER_QUERY]);
+      resetMobileViewportForTests();
+      try {
+        installState([
+          sectionResource("live", [
+            summary({ ref: "local:s1", session_id: "s1", title: "Alpha", updated_at: new Date().toISOString() }),
+          ]),
+        ]);
+        render(<Rail />);
+        expect(screen.getByTestId("rail-search")).toBeTruthy();
+        expect(screen.getByTestId("rail-settings")).toBeTruthy();
+        expect(within(screen.getByTestId("rail-header")).getByRole("searchbox")).toBeTruthy();
+        const row = document.querySelector<HTMLElement>('[data-session-ref="local:s1"]');
+        expect(row).not.toBeNull();
+        expect(within(row!).getByTestId("rail-row-time")).toBeTruthy();
+        const title = within(row!).getByTestId("rail-row-title");
+        expect(within(title).queryByTestId("rail-row-time")).toBeNull();
+      } finally {
+        restoreNarrowDesktop();
+      }
+    });
+
     test("filters sessions in place by title, subtitle/status, project, and remote host, hiding empty sections and auto-expanding matches", () => {
       const restoreViewport = installMobileViewport([MOBILE_QUERY, TABLET_QUERY]);
       resetMobileViewportForTests();
@@ -4552,6 +4656,26 @@ describe("archived rows come from evener/archived/list", () => {
         expect(document.querySelector('[data-session-ref="local:a"]')).not.toBeNull();
       } finally {
         window.matchMedia = original;
+      }
+    });
+
+    test("RailCreateActionProvider suppresses the in-list New session row and native createButton messages", () => {
+      const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("EvenerNative/1 EvenerWorkspaceControls/1");
+      const postMessage = vi.fn<(message: string) => void>();
+      vi.stubGlobal("ReactNativeWebView", { postMessage });
+      try {
+        installState([sectionResource("live", [summary()])]);
+        render(
+          <RailCreateActionProvider value={true}>
+            <Rail />
+          </RailCreateActionProvider>,
+        );
+        expect(screen.queryByTestId("rail-new-session")).toBeNull();
+        const createMessages = postMessage.mock.calls.filter(([json]) => JSON.parse(json).type === "createButton");
+        expect(createMessages).toEqual([]);
+      } finally {
+        ua.mockRestore();
+        vi.unstubAllGlobals();
       }
     });
   });

@@ -82,8 +82,8 @@ Settings groups controls by task:
 
 - **Preferences:** Appearance, Conversation display, Input & shortcuts, Notifications.
 - **Agent setup:** Providers & credentials, Agents, AGENTS.md, Session defaults.
-- **Extensions:** Plugins, Skill directories, MCP servers.
-- **System:** Hosts, Devices, Hub, Storage, About.
+- **Extensions:** Plugins, Skill directories (the host's full discovery order plus the editable extra list), MCP servers.
+- **System:** Hub, Hosts, Clients, Storage, About.
 
 Search matches destination names and control keywords, such as font, Enter,
 tokens, marketplace and plugin directory. Results open the owning page.
@@ -91,7 +91,11 @@ Session defaults and the New session form include a **Commit provenance**
 control for recording the Evener version, model, host and session ID in commit
 messages the model writes.
 Phone density opens Appearance; desktop or mobile layout opens Conversation
-display; desktop notifications or quiet opens Notifications. Pairing still opens Devices.
+display; desktop notifications or quiet opens Notifications. Pairing still opens Clients.
+Clients shows this hub's key-bearing link, copies it for another browser, offers the
+browser's install action (or the platform's Add to Home Screen steps), and pairs the
+native app by QR or sound. `/settings/mobile` is retired: no redirect, so an explicit
+old link resolves to Appearance like any other unknown section.
 Appearance is the default. Explicit unknown or retired `general`, `display`
 `plugins` and `inrepo` section URLs open Appearance, without aliases or a remembered
 section overriding that request. A host-qualified URL retains its host scope.
@@ -136,6 +140,10 @@ overrides retain their existing hub synchronization. Appearance and notification
 preferences retain their existing browser storage. Conversation display keeps
 its Desktop/Mobile hub defaults and browser overrides. Organization does not
 change persistence or introduce new synchronization.
+
+Inside the iPhone app, Settings → Notifications also controls this phone’s
+failure alerts, questions and approvals, holding alerts while reading or typing,
+and haptics. The phone supplies the saved values and applies changes across hubs.
 
 Notifications shows Loud for only when sound or desktop notifications are enabled.
 Hiding that control preserves its selection. Browser tab indicator is independent

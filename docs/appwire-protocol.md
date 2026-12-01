@@ -212,6 +212,7 @@ no router (reserved).
 | `thread/unsubscribe` | both | [ThreadUnsubscribeParams](#threadunsubscribeparams) | [EmptyResponse](#emptyresponse) | Drops this connection's live-update subscription to a thread without reading it. |
 | `thread/turns/list` | both | [ThreadTurnsListParams](#threadturnslistparams) | [ThreadTurnsListResponse](#threadturnslistresponse) | Pages atomic projected items backward (older) for lazy transcript loading; requests carry an opaque item cursor, a before position (which rebases the cursor, or with no cursor pages before it in the current transcript, for threads advertising pageBefore), or both. |
 | `evener/thread/history/turns/list` | both | [ThreadTurnsListParams](#threadturnslistparams) | [ThreadHistoryTurnsListResponse](#threadhistoryturnslistresponse) | Pages history with serving facts and the whole served view's execution frontier, not the page's newest item. |
+| `evener/thread/history/items/fetch` | unimplemented | [ThreadHistoryItemsFetchParams](#threadhistoryitemsfetchparams) | [ThreadHistoryItemsFetchResponse](#threadhistoryitemsfetchresponse) | Fetches full projected items at explicit transcript positions from one history incarnation, fenced by incarnation, for outline body hydration. |
 | `thread/turns/items/list` | unimplemented | [ThreadTurnItemsListParams](#threadturnitemslistparams) | [ThreadTurnItemsListResponse](#threadturnitemslistresponse) | Codex-parity: paginated items for one turn. Experimental even in Codex (returns method-not-supported) and served by no evener router. |
 | `thread/start` | hub | [ThreadStartParams](#threadstartparams) | [ThreadStartResponse](#threadstartresponse) | Starts a new thread and attaches a live-update relay. |
 | `thread/resume` | hub | [ThreadResumeParams](#threadresumeparams) | [ThreadResumeResponse](#threadresumeresponse) | Resumes an existing session and attaches its relay. |
@@ -235,6 +236,7 @@ no router (reserved).
 | `notes/human/set` | both | [NotesHumanSetParams](#noteshumansetparams) | [NotesHumanSetResponse](#noteshumansetresponse) | Atomically accepts the human whiteboard and a notification; returns the canonical note and mutation receipt. |
 | `urls/remove` | both | [UrlsRemoveParams](#urlsremoveparams) | [UrlsRemoveResponse](#urlsremoveresponse) | Removes one session URL list entry by id. |
 | `evener/tasks/list` | both | [TaskListParams](#tasklistparams) | [TaskListResponse](#tasklistresponse) | Lists the session's tasks. |
+| `evener/mutation/status` | both | [MutationStatusParams](#mutationstatusparams) | [MutationStatusResponse](#mutationstatusresponse) | Reports the receipts of the named client mutations the target already knows, so a reconnecting client settles them without resending their payloads. |
 | `evener/jobs/list` | both | [JobsListParams](#jobslistparams) | [JobsListResponse](#jobslistresponse) | Returns the current-session activity tree. Hub-served for exited sessions via the persisted jobs.jsonl fallback; older daemons may still return a flat array in JobsListResponse.Data. |
 | `evener/jobs/output` | both | [JobsOutputParams](#jobsoutputparams) | [JobsOutputResponse](#jobsoutputresponse) | Reads a byte tail of one job's output. Hub-served for exited sessions via the persisted jobs.jsonl fallback. |
 | `evener/jobs/get` | both | [JobsGetParams](#jobsgetparams) | [JobsGetResponse](#jobsgetresponse) | Reads one job's metadata (the activity-tree job shape, including the untruncated command). Hub-served for exited sessions via the persisted jobs.jsonl fallback. |
@@ -243,6 +245,7 @@ no router (reserved).
 | `evener/daemon/status` | daemon | [DaemonStatusParams](#daemonstatusparams) | [DaemonStatusResponse](#daemonstatusresponse) | Reports the daemon retirement lifecycle snapshot, including why the last automatic retirement attempt did not retire the process; a detached control read that never resets eligibility. |
 | `evener/daemon/idle-timeout/set` | daemon | [DaemonIdleTimeoutSetParams](#daemonidletimeoutsetparams) | [DaemonIdleTimeoutSetResponse](#daemonidletimeoutsetresponse) | Retargets the automatic idle-retirement deadline (0 disables it) against exact ownership identity and answers with the current lifecycle; the Hub sets this from session archive decisions. |
 | `evener/thread/transcripts/list` | hub | [ThreadTranscriptListParams](#threadtranscriptlistparams) | [ThreadTranscriptListResponse](#threadtranscriptlistresponse) | Lists transcript targets (subagents/related threads) for a ref. |
+| `evener/thread/metadata/read` | hub | [ThreadMetadataReadParams](#threadmetadatareadparams) | [ThreadReadResponse](#threadreadresponse) | Reads one thread's metadata snapshot without turns, diagnostics, or establishing a live subscription. |
 | `evener/thread/activity/read` | both | [SessionActivityReadParams](#sessionactivityreadparams) | [SessionActivitySummary](#sessionactivitysummary) | Reads cheap activity counts and context for an explicit session ref and ownership scope; unknown counts are explicit. |
 | `evener/thread/delegates/list` | both | [SessionActivityListParams](#sessionactivitylistparams) | [SessionDelegatesResponse](#sessiondelegatesresponse) | Pages compact stable delegates logically owned by a session or its subtree; bounded by 200 rows and 256 KiB. |
 | `evener/thread/jobs/list` | both | [SessionActivityListParams](#sessionactivitylistparams) | [SessionJobsResponse](#sessionjobsresponse) | Pages shell jobs logically owned by a session or its subtree; job output is read separately. |
@@ -331,6 +334,7 @@ no router (reserved).
 | `evener/settings/keybindings/patch` | hub | [KeybindingsPatchParams](#keybindingspatchparams) | [KeybindingsOverrides](#keybindingsoverrides) | Replaces the user keybinding overrides using an expected revision and returns the canonical value. |
 | `evener/settings/agentsDoc/get` | hub | [EmptyParams](#emptyparams) | [AgentsDocResponse](#agentsdocresponse) | Reads the personal AGENTS.md under the user config root: its path, whether it exists, and its content. |
 | `evener/settings/agentsDoc/set` | hub | [AgentsDocSetParams](#agentsdocsetparams) | [AgentsDocResponse](#agentsdocresponse) | Replaces the personal AGENTS.md whole (no precondition); broadcasts evener/settings/agentsDoc/changed. |
+| `evener/settings/skillDirs/get` | hub | [EmptyParams](#emptyparams) | [SkillDirsResponse](#skilldirsresponse) | Reads the built-in home and user-config skill directories this host scans, for the Settings skill-directory reference. |
 | `evener/sandbox/escalation/resolve` | both | [SandboxEscalationResolveParams](#sandboxescalationresolveparams) | [EmptyResponse](#emptyresponse) | Delivers a human's approve/deny decision for a pending sandbox-exemption escalation (M7); the daemon unblocks the waiting tool-exec goroutine, the hub relays. |
 | `evener/delegate/stop` | both | [DelegateStopParams](#delegatestopparams) | [DelegateStopResponse](#delegatestopresponse) | Ends one subagent's current run at the user's request (S6): that subagent alone, while the subagents it started keep running; the root's daemon serves it, the hub relays. Answers stopping or notRunning. |
 | `evener/jobs/stop` | both | [SessionStopRequest](#sessionstoprequest) | [SessionStopResponse](#sessionstopresponse) | Runs the human job_stop owner for a typed job_ target (includeChildren stops only immediate shell children) or owned_delegate dlg_ target (recursive owned subtree). The separate delegate mode ends only one run. |
@@ -534,6 +538,18 @@ Underlying Go kind: `string` (no struct fields).
 | `catalog` | string | yes |  |
 | `revision` | string | yes |  |
 | `unchanged` | bool | yes |  |
+
+
+### `AttachedFile`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `name` | string |  |  |
+| `mediaType` | string | yes |  |
+| `size` | int64 |  |  |
+| `sha` | string | yes |  |
+| `path` | string | yes |  |
+| `marker` | int | yes |  |
 
 
 ### `AttentionChanged`
@@ -1454,6 +1470,9 @@ Underlying Go kind: `string` (no struct fields).
 | `transcriptDisplaySettings` | bool | yes |  |
 | `keybindingsSettings` | bool | yes |  |
 | `threadStartIdempotency` | bool | yes |  |
+| `fileInput` | bool | yes |  |
+| `mutationStatusV1` | bool | yes |  |
+| `historyOutlineV1` | bool | yes |  |
 
 
 ### `FencingEpoch`
@@ -1557,6 +1576,7 @@ Underlying Go kind: `string` (no struct fields).
 | `kind` | string | yes |  |
 | `emptyTaskUnsupportedReason` | string | yes |  |
 | `emptyTaskUnsupportedNextAction` | string | yes |  |
+| `fileInput` | bool | yes |  |
 
 
 ### `HarnessListParams`
@@ -1658,6 +1678,15 @@ Underlying Go kind: `struct` (no struct fields).
 | `id` | string |  |  |
 | `clientOperationId` | string |  |  |
 | `state` | [appwire.OperationState](#operationstate) |  |  |
+
+
+### `HostDiagnostic`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `code` | string |  |  |
+| `summary` | string |  |  |
+| `detail` | string | yes |  |
 
 
 ### `HostEntry`
@@ -1766,6 +1795,7 @@ Underlying Go kind: `string` (no struct fields).
 | `incarnationId` | string | yes |  |
 | `id` | string | yes |  |
 | `limit` | int | yes |  |
+| `latest` | bool | yes |  |
 
 
 ### `HostOperationsResponse`
@@ -1793,6 +1823,9 @@ Underlying Go kind: `string` (no struct fields).
 | `runningVersion` | string |  |  |
 | `runningHealthy` | bool |  |  |
 | `runningProcessStartTime` | string | yes |  |
+| `strategy` | string | yes |  |
+| `targetRevision` | string | yes |  |
+| `channel` | string | yes |  |
 
 
 ### `HostPlanNoToken`
@@ -1905,8 +1938,10 @@ Underlying Go kind: `string` (no struct fields).
 | `os` | string | yes |  |
 | `arch` | string | yes |  |
 | `lastAttachError` | string | yes |  |
+| `lastAttachDiagnostic` | \*[appwire.HostDiagnostic](#hostdiagnostic) | yes |  |
 | `midAttach` | bool |  |  |
 | `removed` | bool |  |  |
+| `fileInput` | \*bool | yes |  |
 | `retainedRows` | \*int | yes |  |
 | `rowsTruncated` | bool | yes |  |
 | `openRemnantId` | string | yes |  |
@@ -1927,6 +1962,9 @@ Underlying Go kind: `string` (no struct fields).
 | `buildRevision` | string |  |  |
 | `healthy` | bool |  |  |
 | `processStartTime` | string | yes |  |
+| `launchPath` | string | yes |  |
+| `resolvedLaunchPath` | string | yes |  |
+| `restartSupported` | bool | yes |  |
 
 
 ### `HostStatusParams`
@@ -2965,6 +3003,22 @@ Underlying Go kind: `string` (no struct fields).
 | `consumedClientMutationIds` | []string | yes |  |
 
 
+### `MutationStatusParams`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `ref` | string | yes |  |
+| `threadId` | string | yes |  |
+| `clientMutationIds` | []string |  |  |
+
+
+### `MutationStatusResponse`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `receipts` | [][appwire.MutationReceipt](#mutationreceipt) |  |  |
+
+
 ### `NavigationCapability`
 
 | Field | Go type | Omitempty | Embedded |
@@ -3130,11 +3184,66 @@ Underlying Go kind: `string` (no struct fields).
 |-------|---------|-----------|----------|
 | `ok` | bool |  |  |
 | `message` | string |  |  |
+| `diagnostic` | \*[appwire.HostDiagnostic](#hostdiagnostic) | yes |  |
 
 
 ### `OperationState`
 
 Underlying Go kind: `string` (no struct fields).
+
+
+### `OutlineAskUserMeta`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `questions` | [][appwire.OutlineAskUserQuestion](#outlineaskuserquestion) | yes |  |
+
+
+### `OutlineAskUserQuestion`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `header` | string | yes |  |
+| `question` | string | yes |  |
+| `optionLabels` | []string | yes |  |
+
+
+### `OutlineDelegateMeta`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `delegateId` | string | yes |  |
+| `transcriptRef` | string | yes |  |
+| `status` | string | yes |  |
+| `reason` | string | yes |  |
+| `error` | string | yes |  |
+| `exhaustionBudget` | string | yes |  |
+| `exhaustionLimit` | int | yes |  |
+| `promptPreview` | string | yes |  |
+| `action` | string | yes |  |
+| `runningInBackground` | bool | yes |  |
+
+
+### `OutlineNotificationHeader`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `type` | string | yes |  |
+| `title` | string | yes |  |
+| `tone` | string | yes |  |
+
+
+### `OutlineWatchRecord`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `id` | string | yes |  |
+| `state` | string | yes |  |
+| `source` | string | yes |  |
+| `condition` | string | yes |  |
+| `deliveries` | int | yes |  |
+| `note` | string | yes |  |
+| `endReason` | string | yes |  |
 
 
 ### `OutputImage`
@@ -3575,6 +3684,7 @@ Underlying Go kind: `string` (no struct fields).
 | `commandNames` | [][]string | yes |  |
 | `mentions` | [][][appwire.InputMention](#inputmention) | yes |  |
 | `imageCounts` | []int | yes |  |
+| `fileCounts` | []int | yes |  |
 
 
 ### `RemovedRow`
@@ -4554,6 +4664,14 @@ Underlying Go kind: `string` (no struct fields).
 | `stateDir` | string | yes |  |
 
 
+### `SkillDirsResponse`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `homeSkillsDir` | string | yes |  |
+| `userSkillsDir` | string | yes |  |
+
+
 ### `SnapshotIdentity`
 
 | Field | Go type | Omitempty | Embedded |
@@ -4729,6 +4847,7 @@ Underlying Go kind: `string` (no struct fields).
 | `rename` | bool |  |  |
 | `skillInput` | bool | yes |  |
 | `commandInput` | bool | yes |  |
+| `fileInput` | bool | yes |  |
 | `stopSubagent` | bool | yes |  |
 | `pageBefore` | bool | yes |  |
 | `voiceArm` | bool | yes |  |
@@ -4821,6 +4940,29 @@ Underlying Go kind: `string` (no struct fields).
 | `originalInput` | string | yes |  |
 
 
+### `ThreadHistoryItemsFetchParams`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `threadId` | string | yes |  |
+| `ref` | string | yes |  |
+| `incarnation` | string |  |  |
+| `positions` | [][appwire.ThreadItemPosition](#threaditemposition) |  |  |
+
+
+### `ThreadHistoryItemsFetchResponse`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `HistoryServingFacts` | [appwire.HistoryServingFacts](#historyservingfacts) |  | yes |
+| `items` | [][appwire.ThreadItem](#threaditem) |  |  |
+| `remainingPositions` | [][appwire.ThreadItemPosition](#threaditemposition) | yes |  |
+| `missingPositions` | [][appwire.ThreadItemPosition](#threaditemposition) | yes |  |
+| `snapshot` | \*[appwire.SnapshotIdentity](#snapshotidentity) | yes |  |
+| `bootGeneration` | string | yes |  |
+| `epoch` | uint64 | yes |  |
+
+
 ### `ThreadHistoryReadResponse`
 
 | Field | Go type | Omitempty | Embedded |
@@ -4863,6 +5005,10 @@ Underlying Go kind: `string` (no struct fields).
 | `error` | string | yes |  |
 | `truncated` | bool | yes |  |
 | `truncatedBytes` | int | yes |  |
+| `bodyOmitted` | bool | yes |  |
+| `bodyBytes` | int | yes |  |
+| `ephemeralFlush` | bool | yes |  |
+| `outlineMeta` | \*[appwire.ThreadItemOutlineMeta](#threaditemoutlinemeta) | yes |  |
 | `inFlight` | bool | yes |  |
 | `fetchCursor` | string | yes |  |
 | `outputImages` | [][appwire.OutputImage](#outputimage) |  |  |
@@ -4881,11 +5027,37 @@ Underlying Go kind: `string` (no struct fields).
 | `version` | uint64 | yes |  |
 | `roundId` | string | yes |  |
 | `completedAtEntry` | uint64 | yes |  |
+| `files` | [][appwire.AttachedFile](#attachedfile) | yes |  |
 
 
 ### `ThreadItemEventKind`
 
 Underlying Go kind: `string` (no struct fields).
+
+
+### `ThreadItemOutlineMeta`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `summaryTarget` | string | yes |  |
+| `summaryDetail` | string | yes |  |
+| `taskMutation` | \*bool | yes |  |
+| `taskSummary` | string | yes |  |
+| `delegate` | \*[appwire.OutlineDelegateMeta](#outlinedelegatemeta) | yes |  |
+| `firstSubstantiveLine` | string | yes |  |
+| `jobSummary` | string | yes |  |
+| `watchSummary` | string | yes |  |
+| `watchHasBody` | \*bool | yes |  |
+| `watchRecords` | [][appwire.OutlineWatchRecord](#outlinewatchrecord) | yes |  |
+| `askUser` | \*[appwire.OutlineAskUserMeta](#outlineaskusermeta) | yes |  |
+| `binaryPayloadKind` | string | yes |  |
+| `outputImagePaths` | []string | yes |  |
+| `thoughtCharCount` | int | yes |  |
+| `thoughtPreview` | string | yes |  |
+| `routineNotification` | \*bool | yes |  |
+| `notificationHeaders` | [][appwire.OutlineNotificationHeader](#outlinenotificationheader) | yes |  |
+| `hasQuietYieldCommentary` | bool | yes |  |
+| `echoesTurnError` | bool | yes |  |
 
 
 ### `ThreadItemPosition`
@@ -4917,6 +5089,13 @@ Underlying Go kind: `string` (no struct fields).
 | `data` | [][appwire.Thread](#thread) |  |  |
 | `nextCursor` | string | yes |  |
 | `backwardsCursor` | string | yes |  |
+
+
+### `ThreadMetadataReadParams`
+
+| Field | Go type | Omitempty | Embedded |
+|-------|---------|-----------|----------|
+| `ref` | string |  |  |
 
 
 ### `ThreadModelChangedParams`
@@ -5041,6 +5220,8 @@ Underlying Go kind: `string` (no struct fields).
 | `snapshot` | \*[appwire.SnapshotIdentity](#snapshotidentity) | yes |  |
 | `overlay` | [][appwire.OverlayItem](#overlayitem) | yes |  |
 | `authoritative` | bool | yes |  |
+| `deltaOnly` | bool | yes |  |
+| `replacedHeldHistory` | bool | yes |  |
 | `changes` | \*[appwire.HistoryChanges](#historychanges) | yes |  |
 
 

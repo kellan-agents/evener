@@ -1,18 +1,99 @@
 .singleScrollPanel {
   overflow: hidden;
-  /* The drawer is portaled outside the shell's keyboard padding. */
+  /* The drawer is portaled outside the shell's keyboard padding and sits at
+   * top: 0, so it owns top safe-area clearance in both inline and compact modes. */
+  padding-top: env(safe-area-inset-top, 0px);
   max-height: calc(100dvh - var(--keyboard-inset, 0px));
+}
+
+.singleScrollPanel.system {
+  --overlay-header-actions-display: none;
+}
+
+.compactHeader:focus {
+  outline: none;
+}
+
+/* Untransformed dialog shell when a fixed edge gutter shares the modal
+ * FocusScope: compound specificity beats Sheet's .slideLeft (0,1,0) and
+ * .slideLeft[data-motion="closing"] (0,2,0) regardless of CSS chunk order,
+ * keeping fixed gutter controls viewport-anchored during enter/exit while
+ * .drawerSurface carries the slideLeft motion and reading surface. */
+.singleScrollPanel.gutterHost,
+.singleScrollPanel.gutterHost[data-motion="closing"] {
+  animation: none;
+  background: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  padding-top: 0;
+  --glass-layer-fill: transparent;
+  --glass-layer-filter: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.drawerSurface {
+  composes: docked from "../../styles/surface.module.css";
+  /* biome-ignore lint/suspicious/noDuplicateProperties: css-modules composes takes one declaration per composed class */
+  composes: slideLeft from "../../styles/motion.module.css";
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  border-right: 1px solid var(--edge);
+  box-shadow: var(--shadow-overlay);
+}
+
+.compactBrandBar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-raised);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-inset);
+  border-bottom: 1px solid var(--edge);
+}
+
+.drawerSurface > .compactBrandBar {
+  padding-top: calc(var(--space-2) + env(safe-area-inset-top, 0px));
+}
+
+.compactBrandTitle {
+  margin: 0;
+  composes: truncate from "../../styles/text.module.css";
+  /* biome-ignore lint/suspicious/noDuplicateProperties: css-modules composes takes one declaration per composed class, each with its own `from` */
+  composes: paneTitle from "../../styles/text.module.css";
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+:global(body[data-iphone-glass]) .drawerSurface {
+  background: var(--glass-panel);
+  background-image: var(--glass-sheen);
+  box-shadow: var(--glass-shadow);
+}
+
+:global(body[data-iphone-glass]) .compactBrandBar {
+  background: var(--glass-fill);
+  border-color: var(--glass-edge);
 }
 
 /* The rail fills the drawer flush: the sheet body's own inset made the rail
  * read as a panel nested inside a panel (Rail.module.css's own mobile rule
  * already drops the rail's width and border for the same reason). */
 .flushBody {
+  display: flex;
+  flex-direction: column;
   padding: 0;
   /* Stretch the drawer body to the full sheet height (keeping min-height: 0 so
-   * long lists still scroll here) so the rail's min-height: 100% fills the
-   * drawer and glues the floating New-session action to the bottom edge on
-   * short lists. */
+   * long lists still scroll here) so the rail fills the drawer without adding
+   * phantom overflow beneath a sticky compact brand bar. */
   flex: 1 1 auto;
   min-height: 0;
 }

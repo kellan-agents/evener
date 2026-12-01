@@ -40,8 +40,8 @@
   border-right: 1px solid var(--edge);
   min-height: 0;
   padding-top: env(safe-area-inset-top);
-  background: var(--surface-canvas);
-  position: relative;
+  composes: docked from "../../styles/surface.module.css";
+  box-shadow: var(--shadow-rail);
   display: flex;
   flex-direction: column;
 }
@@ -84,6 +84,24 @@
   visibility: hidden;
 }
 
+.topBar:has(> .topBarMark) {
+  padding-left: var(--space-4);
+}
+
+/* The drawer trigger must keep one mounted node across pane swaps (the drawer
+ * restores focus to its opener when it closes, including mid-navigation), so
+ * it lives in the trailing cluster even where it should lead. Row-reversing
+ * the whole bar puts that cluster at the visual leading edge when Back is
+ * absent; the empty leading cluster's matching min-width keeps the centered
+ * title centered. */
+.topBar[data-drawer-leads] {
+  flex-direction: row-reverse;
+}
+
+.topBarMark {
+  transition: opacity var(--motion-duration-spatial) var(--motion-easing-standard);
+}
+
 .stackTitle {
   margin: 0;
   composes: truncate from "../../styles/text.module.css";
@@ -101,19 +119,29 @@
   text-align: left;
 }
 
+/* One tap target wide even when empty, so the centered title centers on
+ * the bar and not on whatever space is left. flex: none keeps a long session
+ * title from shrinking the trailing action cluster and pushing Overview past
+ * the pane's right clip edge. */
+.leading,
+.trailing {
+  flex: none;
+  min-width: var(--tap-min);
+}
+
 .leading {
-  /* Always rendered, even empty (welcome - see StackHost.tsx's showBack) -
-   * a single empty flex item still anchors at the row's start under
-   * justify-content: space-between, keeping the drawer trigger pinned to
-   * the trailing edge regardless of whether the back button is present. */
+  /* Always rendered, even empty - a single empty flex item still anchors
+   * at the row's start under justify-content: space-between, keeping the
+   * trailing cluster from absorbing the free edge. */
   display: flex;
   align-items: center;
-  /* One tap target wide even when empty, matching the trailing drawer trigger,
-   * so the title centers on the bar and not on whatever space is left. */
-  min-width: var(--tap-min);
   transition:
     background-color var(--motion-duration-spatial) var(--motion-easing-standard),
     box-shadow var(--motion-duration-spatial) var(--motion-easing-standard);
+}
+
+.topBar[data-drawer-leads] .leading {
+  min-width: calc(var(--tap-min) + var(--speaker-avatar-size) + var(--space-2) * 2);
 }
 
 .trailing {
@@ -125,10 +153,20 @@
     box-shadow var(--motion-duration-spatial) var(--motion-easing-standard);
 }
 
+.topBar[data-drawer-leads] .trailing {
+  order: 2;
+}
+
 /* The floating state (docs/web-ui/design-system.md §12): the bar keeps its
  * box and its padding - only paint changes - so the controls stay exactly
  * where they were, now as translucent blur capsules over the scrolling
  * transcript instead of a solid bar above it. Empty clusters draw no capsule. */
+.paneColumn[data-reading-overlay="title-and-notes"] > .topBar:not(.topBarCollapsed) {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: var(--z-sticky-bar);
+}
+
 .topBarCollapsed {
   position: absolute;
   top: 0;
@@ -140,61 +178,36 @@
   pointer-events: none;
 }
 
-.topBarCollapsed .stackTitle {
+.topBarCollapsed .stackTitle,
+.topBarCollapsed .topBarMark {
   opacity: 0;
 }
 
-/* The system edge bar owns the controls. Only the reader title occupies the row. */
+/* Under row-reverse (drawerLeads), higher flex order lays out farther left:
+ * topBarMark at order 3 -> trailing (Sessions) at order 2 -> Title -> leading.
+ * Placed after .topBarCollapsed .topBarMark so specificity ascends cleanly. */
+.topBar[data-drawer-leads] .topBarMark {
+  order: 3;
+}
+
+/* The system edge bar owns the controls. Only the mark and reader title occupy the row. */
 .topBar[data-system-edge-actions],
 .topBar[data-home-edge] {
-  padding: var(--space-2) var(--space-4);
+  padding: calc(var(--space-2) + env(safe-area-inset-top)) var(--space-4) var(--space-2);
 }
 
-.topBar[data-system-edge-actions] :is(.leading, .trailing) {
-  display: none;
-}
-
-/* The Home Screen grants the document this edge below the system clock.
- * Anchor at the bottom so a rotation cannot put an action under the camera. */
-.homeToolbar {
-  position: fixed;
-  bottom: calc(var(--dock-clearance) + var(--keyboard-inset, 0px) + var(--space-3));
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-2);
-  z-index: var(--z-sticky-bar);
-}
-
-.homeToolbar[hidden] {
-  display: none;
-}
-
-.homeToolbar[data-home-toolbar="left"] {
-  left: 0;
-  width: var(--home-safe-left);
-}
-
-.homeToolbar[data-home-toolbar="right"] {
-  right: 0;
-  width: var(--home-safe-right);
-}
-
-.homeToolbar :is(.leading, .trailing):not(:empty) {
-  flex-direction: column;
-  border-radius: var(--radius-pill);
-  background: var(--glass-fill, var(--surface-1));
-  box-shadow: var(--glass-shadow);
-}
-
-.homeToolbar .leading:empty {
-  display: none;
+/* In tablet split with an edge gutter, match the docked Board header height
+ * (border-box: 44px tap row + 8px top/bottom padding + safe area + 1px rule)
+ * so toggling the Board keeps topBarMark on the exact same vertical line. */
+.split[data-board] > .paneColumn > .topBar[data-system-edge-actions],
+.split[data-board] > .paneColumn > .topBar[data-home-edge] {
+  min-height: calc(var(--tap-min) + var(--space-2) * 2 + env(safe-area-inset-top) + 1px);
 }
 
 .topBarCollapsed .leading:not(:empty),
 .topBarCollapsed .trailing:not(:empty) {
   pointer-events: auto;
-  border-radius: var(--radius-pane);
+  border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--surface-1) 88%, transparent);
   -webkit-backdrop-filter: blur(16px);
   backdrop-filter: blur(16px);
@@ -225,6 +238,12 @@
   position: relative;
   isolation: isolate;
   overflow-x: clip;
+}
+
+/* A downward reversal can reveal Notes while the title is still floating.
+ * Leave its centered summary clear of the two trailing action buttons. */
+.topBarCollapsed:not([data-home-edge], [data-system-edge-actions]) ~ .stackBody {
+  --notes-controls-inset: calc(2 * var(--tap-min) + var(--space-2));
 }
 
 /* The shown pane. It fills the body exactly as a pane sitting directly in

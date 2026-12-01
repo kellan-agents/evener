@@ -360,7 +360,7 @@ func skillInvocationAllowed(route string, controls skill.InvocationControls, aut
 	switch route {
 	case "user_slash", "user_selection":
 		return controls.UserInvocable
-	case "model_tool", "compaction_reload":
+	case "model_tool", "compaction_reload", "auto_disclosure":
 		return authorized || !controls.DisableModelInvocation
 	case "role_preload":
 		return true
@@ -417,6 +417,11 @@ func (s *Session) prepareSkillActivations(ctx context.Context, invocations []ski
 			}
 			descriptor = resolved
 		}
+		// A genuine activation that resolves the name reports the catalog choice
+		// before any source read or control check can refuse it: the collision is
+		// about which copy the catalog selected, not about whether this route may
+		// use it.
+		s.warnFirstSkillCollision(invocation, descriptor)
 		// A skill this session cannot follow is refused before its source is
 		// read, on every route, whatever the source controls say.
 		if !s.skillAvailableToSession(descriptor.CatalogName) {
@@ -451,6 +456,52 @@ func (s *Session) prepareSkillActivations(ctx context.Context, invocations []ski
 		batch.Items = append(batch.Items, preparedSkillActivation{Invocation: invocation, Loaded: loaded, Rendered: rendered})
 	}
 	return batch, nil
+}
+
+// warnFirstSkillCollision reports one warning for a catalog name the first time
+// a genuine model or user activation resolves it. The warning names the source
+// the catalog selected and every source it shadowed. Background routes (role
+// preload, compaction reload, auto disclosure) and continuations pinned to a
+// recorded source go through the same preparation without re-reporting a
+// catalog choice the user did not just make.
+func (s *Session) warnFirstSkillCollision(invocation skillInvocation, descriptor skill.Descriptor) {
+	if invocation.Source != nil {
+		return
+	}
+	switch invocation.Route {
+	case "model_tool", "user_slash", "user_selection":
+	default:
+		return
+	}
+	name := descriptor.CatalogName
+	collisions := s.skillCollisions[name]
+	if len(collisions) == 0 {
+		return
+	}
+	winner := descriptor.Meta.SkillFile
+	var shadowed []string
+	seen := make(map[string]bool, len(collisions))
+	for _, diagnostic := range collisions {
+		if diagnostic.OtherSource == "" || diagnostic.OtherSource == winner || seen[diagnostic.OtherSource] {
+			continue
+		}
+		seen[diagnostic.OtherSource] = true
+		shadowed = append(shadowed, diagnostic.OtherSource)
+	}
+	if len(shadowed) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.skillCollisionWarned[name] {
+		s.mu.Unlock()
+		return
+	}
+	if s.skillCollisionWarned == nil {
+		s.skillCollisionWarned = make(map[string]bool)
+	}
+	s.skillCollisionWarned[name] = true
+	s.mu.Unlock()
+	s.emitDiagnosticWarning(skillCollisionWarning(name, winner, shadowed))
 }
 
 // mintSkillOperationID assigns the session's next lifecycle operation identity
@@ -516,7 +567,7 @@ func ordinaryActivationRecord(item preparedSkillActivation, prior *schema.Ordina
 	}
 }
 
-// admitSkillActivationBatch admits a prepared user-route batch: each
+// admitSkillActivationBatch admits a prepared activation batch: each
 // activation's complete rendered instructions are recorded as a separately
 // identifiable typed context turn, and the pending delivery obligations are
 // persisted before any dispatch or restart can lose them. An activation whose
@@ -811,8 +862,9 @@ func (s *Session) skillToolActivate(ctx context.Context, skillName, toolCallID s
 		// The hit is provisional: compaction or projection can still remove the
 		// body before dispatch. The obligation stands until final admission.
 		outcome.Status = "already_present"
+		out := systemNotificationf("Skill %q is already active with identical content (source %s); its complete instructions remain in this conversation.", identity.Name, identity.Source)
 		return tool.StateResult{
-			Output: systemNotificationf("Skill %q is already active with identical content (source %s); its complete instructions remain in this conversation.", identity.Name, identity.Source),
+			Output: out,
 			State:  skillToolState{Outcome: outcome, Obligation: obligation},
 		}, nil
 	}

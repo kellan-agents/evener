@@ -263,8 +263,6 @@ export type Routes = {
 	NewSession: {
 		hubId: string;
 		hubName: string;
-		/** A share's text to seed the prompt with (spec: share intent). */
-		share?: { id: string; text: string };
 	};
 	/** Where a share goes (spec: share intent): a modal sheet listing New
 	 * session, the hub's live sessions and search results. */
@@ -313,7 +311,7 @@ export type Routes = {
 		path: string;
 		/** Set for a document the session filed in a retained root
 		 * (artifacts, scratch). */
-		root?: "artifacts" | "scratch";
+		root?: "artifacts" | "scratch" | "attached";
 		blockIndex: number;
 		blockHash: string;
 		/** The words the comment is on: a selection, or its block's words. */
@@ -344,7 +342,7 @@ type ReviewSheetParams = {
 	messageSessionRef?: string;
 	path: string;
 	sessionTitle: string;
-	root?: "artifacts" | "scratch";
+	root?: "artifacts" | "scratch" | "attached";
 	readTarget?: string;
 };
 
@@ -3333,7 +3331,9 @@ function ConversationScreenView({
 				: { text: "Couldn't take this message out of the queue.", kind: "queue:cancel-failed" };
 		if (action === "edit") {
 			const text = live.queue?.texts?.[target.index];
-			if (!text?.trim() || !document.getSnapshot().loaded) return null;
+			const carriesAttachments =
+				(live.queue?.imageCounts?.[target.index] ?? 0) > 0 || (live.queue?.fileCounts?.[target.index] ?? 0) > 0;
+			if (!text?.trim() || carriesAttachments || !document.getSnapshot().loaded) return null;
 			// The text goes into the composer before the message leaves the
 			// queue, so a failed cancel never loses it (web QueueStrip).
 			const merged = mergeDraftText(document.getSnapshot().record.draft, text);

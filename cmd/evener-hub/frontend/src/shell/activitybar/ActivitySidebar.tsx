@@ -7,7 +7,18 @@
 // glyphs, and their counts come from the one ACTIVITY_TABS table - the same
 // table the status bar's chips read, so the two surfaces cannot drift.
 
-import { type CSSProperties, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, m, spatialExitTransition, spatialTransition } from "../../motion";
 import { ActivityBodyClock } from "../../panes/session/chrome/activityTime";
 import { popAgentCascade } from "../../panes/zoom/actions";
@@ -16,18 +27,23 @@ import { deriveCascadePath, parseZoomParams } from "../../panes/zoom/intent";
 import { navigationStore, useNavigationStore } from "../../stores/navigation/store";
 import {
   clampOverviewWidth,
+  clampSidebarWidth,
   OVERVIEW_WIDTH_DEFAULT,
-  OVERVIEW_WIDTH_MIN,
   overviewWidthMax,
+  overviewWidthMin,
+  overviewYieldsRail,
   usePrefsStore,
 } from "../../stores/prefs";
 import { useSessionActivity, useSubagentCounts } from "../../stores/sessionActivity";
 import { useThreadsStore } from "../../stores/threads";
 import { EntityViewsProvider, sessionEntityViews } from "../../transcriptDisplay/entityViews";
-import { CloseIcon, FocusScope, IconButton, type TabOption, Tabs } from "../../widgets";
+import { FocusScope, IconButton, type TabOption, Tabs } from "../../widgets";
 import { DisclosurePersistenceContext } from "../../widgets/disclosure/disclosureStore";
 import { requireClass } from "../../widgets/internal/requireClass";
+import { chromeStore } from "../chromeStore";
 import { EdgeResizeHandle } from "../EdgeResizeHandle";
+import { useMobileOverlayPortalHost } from "../mobileOverlayPortal";
+import { OverviewIcon } from "../rail/railIcons";
 import { ScopeCrumbs } from "../statusbar/ScopeCrumbs";
 import { type ActivityTab, deriveScope } from "../statusbar/statusScope";
 import { isMobileViewport } from "../useIsMobile";
@@ -37,6 +53,8 @@ import styles from "./activitybar.module.css";
 import {
   activitySidebarReturnFocusTarget,
   activitySidebarStore,
+  restoreActivitySidebarReturnFocus,
+  scheduleActivitySidebarReturnFocus,
   useActivitySidebarScopeRef,
   useActivitySidebarStore,
 } from "./activitySidebarStore";
@@ -52,8 +70,13 @@ const CLASS = {
   scope: requireClass(styles.scope, "activitybar.module.css", "scope"),
   pending: requireClass(styles.pending, "activitybar.module.css", "pending"),
   head: requireClass(styles.head, "activitybar.module.css", "head"),
+  scopeBar: requireClass(styles.scopeBar, "activitybar.module.css", "scopeBar"),
+  chipBar: requireClass(styles.chipBar, "activitybar.module.css", "chipBar"),
+  sidebarExiting: requireClass(styles.sidebarExiting, "activitybar.module.css", "sidebarExiting"),
   body: requireClass(styles.body, "activitybar.module.css", "body"),
   focusBody: requireClass(styles.focusBody, "activitybar.module.css", "focusBody"),
+  mobilePortal: requireClass(styles.mobilePortal, "activitybar.module.css", "mobilePortal"),
+  mobileSurface: requireClass(styles.mobileSurface, "activitybar.module.css", "mobileSurface"),
 };
 
 // AnimatePresence renders the exiting aside from the element captured while
@@ -87,30 +110,163 @@ function OverviewTabs({
   );
 }
 
-export function ActivitySidebar({ mobile = false }: { mobile?: boolean }) {
+function ActivityEdgeGutter({ edgeGutter }: { edgeGutter: ReactNode }) {
+  // Hide the modal gutter on the first exit frame so StackHost's workspace
+  // gutter takes over seamlessly while the reading surface slides out.
+  const open = useActivitySidebarStore((state) => state.open);
+  return open ? edgeGutter : null;
+}
+
+function ActivitySidebarFrame({
+  mobile,
+  sidebarRef,
+  width,
+  transition,
+  exitTransition,
+  edgeGutter,
+  children,
+}: {
+  mobile: boolean;
+  sidebarRef: RefObject<HTMLElement | null>;
+  width: number;
+  transition: ReturnType<typeof spatialTransition>;
+  exitTransition: ReturnType<typeof spatialExitTransition>;
+  edgeGutter?: ReactNode;
+  children: ReactNode;
+}) {
+  // AnimatePresence replays the captured element while exiting; subscribing
+  // here lifts the leaving pane out of the row on its first exit frame, so the
+  // Show control and the workspace settle immediately (RailHost's
+  // DesktopRailFrame does the same for the rail).
+  const open = useActivitySidebarStore((state) => state.open);
+  const portalHost = useMobileOverlayPortalHost();
+  if (mobile && edgeGutter !== undefined) {
+    return createPortal(
+      <FocusScope className={CLASS.mobilePortal} trap={open} autoFocus={false}>
+        {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: the dialog role and aria-modal drop together only while the layer leaves, inert */}
+        <aside
+          ref={sidebarRef}
+          inert={!open || undefined}
+          data-testid="activity-sidebar"
+          aria-label="Overview"
+          role={open ? "dialog" : undefined}
+          aria-modal={open ? true : undefined}
+        >
+          <div className={CLASS.mobileSurface}>
+            <m.div
+              className={CLASS.sidebarMobile}
+              initial={{ x: "100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "100%", transition: exitTransition }}
+              transition={transition}
+            >
+              <div className={CLASS.focusBody}>{children}</div>
+            </m.div>
+          </div>
+          <ActivityEdgeGutter edgeGutter={edgeGutter} />
+        </aside>
+      </FocusScope>,
+      portalHost ?? document.body,
+    );
+  }
+  const exiting = !mobile && !open;
+  const baseClass = mobile ? CLASS.sidebarMobile : CLASS.sidebar;
+  return (
+    <m.aside
+      ref={sidebarRef}
+      className={exiting ? `${baseClass} ${CLASS.sidebarExiting}` : baseClass}
+      style={mobile ? undefined : ({ [OVERVIEW_WIDTH_PROPERTY]: `${width}px` } as CSSProperties)}
+      inert={exiting || undefined}
+      // The Slide recipe: in from the right edge it lives on and back out
+      // to it, by the sidebar's own width.
+      initial={{ x: "100%" }}
+      animate={{ x: 0 }}
+      exit={{ x: "100%", transition: exitTransition }}
+      transition={transition}
+      data-testid="activity-sidebar"
+      aria-label="Overview"
+      // The phone shell overlays the one stacked pane with focus trapped:
+      // a modal dialog there, the non-modal Overview region on desktop.
+      role={mobile ? "dialog" : undefined}
+      aria-modal={mobile ? true : undefined}
+    >
+      <FocusScope className={CLASS.focusBody} trap={mobile} autoFocus={false}>
+        {children}
+      </FocusScope>
+    </m.aside>
+  );
+}
+
+export function ActivitySidebar({
+  mobile = false,
+  hasRail = true,
+  edgeGutter,
+  anchorRef,
+  hideHeaderClose = false,
+}: {
+  mobile?: boolean;
+  hasRail?: boolean;
+  edgeGutter?: ReactNode;
+  anchorRef?: RefObject<HTMLSpanElement | null>;
+  hideHeaderClose?: boolean;
+}) {
   const open = useActivitySidebarStore((state) => state.open);
   const tab = useActivitySidebarStore((state) => state.tab);
   const overviewWidth = usePrefsStore((state) => state.overviewWidth);
   const setOverviewWidth = usePrefsStore((state) => state.setOverviewWidth);
-  const [viewportWidth, setViewportWidth] = useState<number | undefined>(() =>
-    typeof window === "undefined" ? undefined : window.innerWidth,
+  const sidebarHidden = usePrefsStore((state) => state.sidebarHidden);
+  const sidebarWidth = usePrefsStore((state) => state.sidebarWidth);
+  const subscribeResize = useCallback(
+    (onStoreChange: () => void) => {
+      if (mobile || !open || typeof window === "undefined") return () => {};
+      window.addEventListener("resize", onStoreChange);
+      return () => window.removeEventListener("resize", onStoreChange);
+    },
+    [mobile, open],
+  );
+  const viewportWidth = useSyncExternalStore(
+    subscribeResize,
+    () => (typeof window === "undefined" ? undefined : window.innerWidth),
+    () => undefined,
   );
   const idPrefix = useId();
   const tabPanelId = `${idPrefix}-panel`;
   const tabDomId = (id: ActivityTab) => `${idPrefix}-tab-${id}`;
   const sidebar = useRef<HTMLElement>(null);
-  const returnFrame = useRef<number | null>(null);
+  const showButton = useRef<HTMLButtonElement>(null);
+  const hideButton = useRef<HTMLButtonElement>(null);
+  const focusOnOpen = useRef(false);
+  const openedFromChip = useRef(false);
+  const returnToChip = useRef(false);
+  // The edge Show chip unmounts as it opens the pane. Hand focus to the
+  // in-pane Hide control so a keyboard or assistive-tech activation does not
+  // drop to the document body. Other openers stay mounted and keep their own
+  // focus behavior.
   useEffect(() => {
-    if (mobile || !open) return;
-    const measure = () => setViewportWidth(window.innerWidth);
-    measure();
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [mobile, open]);
-  const maxWidth = overviewWidthMax(viewportWidth);
-  const displayWidth = clampOverviewWidth(overviewWidth, viewportWidth);
+    if (!open) return;
+    returnToChip.current = false;
+    if (!focusOnOpen.current) {
+      openedFromChip.current = false;
+      return;
+    }
+    focusOnOpen.current = false;
+    openedFromChip.current = true;
+    hideButton.current?.focus();
+  }, [open]);
+  // Closing an Overview that the edge chip opened restores focus to the chip
+  // after React mounts its replacement. The close handler cannot do that
+  // synchronously: the chip is unmounted for the whole open state.
+  useEffect(() => {
+    if (open || !returnToChip.current) return;
+    returnToChip.current = false;
+    const chip = showButton.current;
+    if (chip) chip.focus();
+    else activitySidebarReturnFocusTarget(activitySidebarStore.getState().tab)?.focus();
+  }, [open]);
+  const returnFrame = useRef<number | null>(null);
   useEffect(
     () => () => {
+      chromeStore.getState().setRailYieldedForOverview(false);
       if (returnFrame.current !== null) cancelAnimationFrame(returnFrame.current);
       // The dock is desktop-only: a teardown that lands in the phone host ends
       // the inspection rather than reopening it as the phone's blocking Overview.
@@ -120,18 +276,23 @@ export function ActivitySidebar({ mobile = false }: { mobile?: boolean }) {
   );
   const close = useCallback(() => {
     const focusInside = sidebar.current?.contains(document.activeElement);
+    const returnToEdgeChip = focusInside && openedFromChip.current;
     activitySidebarStore.getState().close();
     if (!focusInside) return;
-    if (returnFrame.current !== null) cancelAnimationFrame(returnFrame.current);
+    if (returnToEdgeChip) {
+      returnToChip.current = true;
+      return;
+    }
     // The phone shell must reveal its underlying pane before selecting a
     // visible return control. A newer opening keeps ownership of focus.
-    const restore = () => {
-      returnFrame.current = null;
-      if (!activitySidebarStore.getState().open)
-        activitySidebarReturnFocusTarget(activitySidebarStore.getState().tab)?.focus();
-    };
-    if (mobile) returnFrame.current = requestAnimationFrame(restore);
-    else restore();
+    if (mobile) scheduleActivitySidebarReturnFocus(returnFrame);
+    else {
+      if (returnFrame.current !== null) {
+        cancelAnimationFrame(returnFrame.current);
+        returnFrame.current = null;
+      }
+      restoreActivitySidebarReturnFocus();
+    }
   }, [mobile]);
   // Narrow subscriptions: re-render on the resources map (nav data) or the
   // scope's ref, not on every store touch.
@@ -189,6 +350,24 @@ export function ActivitySidebar({ mobile = false }: { mobile?: boolean }) {
     // to the retained origin pane instead.
     return { ...derived, path: leaf ? path.filter((crumb) => crumb.ref !== originRef) : path };
   }, [open, resources, ref, snapshot, subagents, linksCount, focusedPane]);
+  const desktopVisible = !mobile && open && scope !== null;
+  const minWidth = desktopVisible ? overviewWidthMin() : OVERVIEW_WIDTH_DEFAULT;
+  const desiredRailWidth = desktopVisible && hasRail && !sidebarHidden ? clampSidebarWidth(sidebarWidth) : 0;
+  const shouldYieldRail = overviewYieldsRail(viewportWidth, desiredRailWidth, minWidth);
+  const activeRailWidth = shouldYieldRail ? 0 : desiredRailWidth;
+  const maxWidth = desktopVisible ? overviewWidthMax(viewportWidth, minWidth, activeRailWidth) : OVERVIEW_WIDTH_DEFAULT;
+  const displayWidth = desktopVisible
+    ? clampOverviewWidth(overviewWidth, viewportWidth, minWidth, activeRailWidth)
+    : OVERVIEW_WIDTH_DEFAULT;
+  useEffect(() => {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    const focusInYieldingRail =
+      shouldYieldRail && active instanceof HTMLElement && active.closest("[data-sidebar-rail]") !== null;
+    chromeStore.getState().setRailYieldedForOverview(shouldYieldRail);
+    if (focusInYieldingRail) {
+      hideButton.current?.focus();
+    }
+  }, [shouldYieldRail]);
   const Body = scope === null ? null : activityTabSpec(tab).Body;
   const tabOptions =
     scope === null
@@ -221,53 +400,67 @@ export function ActivitySidebar({ mobile = false }: { mobile?: boolean }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, close]);
-  return (
-    <AnimatePresence initial={false}>
-      {open && scope !== null ? (
-        <m.aside
-          ref={sidebar}
-          className={mobile ? CLASS.sidebarMobile : CLASS.sidebar}
-          style={mobile ? undefined : ({ [OVERVIEW_WIDTH_PROPERTY]: `${displayWidth}px` } as CSSProperties)}
-          // The Slide recipe: in from the right edge it lives on and back out
-          // to it, by the sidebar's own width.
-          initial={{ x: "100%" }}
-          animate={{ x: 0 }}
-          exit={{ x: "100%", transition: exitTransition }}
-          transition={transition}
-          data-testid="activity-sidebar"
-          aria-label="Overview"
-          // The phone shell overlays the one stacked pane with focus trapped:
-          // a modal dialog there, the non-modal Overview region on desktop.
-          role={mobile ? "dialog" : undefined}
-          aria-modal={mobile ? true : undefined}
-        >
-          <FocusScope className={CLASS.focusBody} trap={mobile} autoFocus={false}>
-            <div className={CLASS.head}>
-              <div className={CLASS.scope}>
-                <ScopeCrumbs
-                  path={scope.path}
-                  hierarchy
-                  onNavigate={
-                    focusedPane?.type === "sessionZoom"
-                      ? (ancestor) => {
-                          // The origin conversation never renders inside a
-                          // separated inspector's cascade, and selecting it
-                          // there is refused: its crumb routes to the
-                          // retained origin pane instead of doing nothing.
-                          const origin = cascadeOriginRef(focusedPane) === ancestor ? cascadeOrigin(focusedPane) : null;
-                          if (origin) {
-                            workspaceStore.getState().focusPane(origin.id);
-                            return;
-                          }
-                          popAgentCascade(focusedPane.id, ancestor);
-                        }
-                      : undefined
+  const hideControl =
+    open && scope !== null && !hideHeaderClose ? (
+      <IconButton
+        ref={hideButton}
+        label="Hide Overview"
+        icon={<OverviewIcon />}
+        variant="quiet"
+        size={mobile ? "sm" : "md"}
+        onClick={close}
+      />
+    ) : null;
+  const scopeContent =
+    open && scope !== null ? (
+      <div className={CLASS.scope}>
+        <ScopeCrumbs
+          path={scope.path}
+          hierarchy
+          onNavigate={
+            focusedPane?.type === "sessionZoom"
+              ? (ancestor) => {
+                  // The origin conversation never renders inside a
+                  // separated inspector's cascade, and selecting it
+                  // there is refused: its crumb routes to the
+                  // retained origin pane instead of doing nothing.
+                  const origin = cascadeOriginRef(focusedPane) === ancestor ? cascadeOrigin(focusedPane) : null;
+                  if (origin) {
+                    workspaceStore.getState().focusPane(origin.id);
+                    return;
                   }
-                />
-                {!scope.ancestryKnown ? <span className={CLASS.pending}>Finding session context…</span> : null}
+                  popAgentCascade(focusedPane.id, ancestor);
+                }
+              : undefined
+          }
+        />
+        {!scope.ancestryKnown ? <span className={CLASS.pending}>Finding session context…</span> : null}
+      </div>
+    ) : null;
+  return (
+    <>
+      <AnimatePresence initial={false}>
+        {open && scope !== null ? (
+          <ActivitySidebarFrame
+            mobile={mobile}
+            sidebarRef={sidebar}
+            width={displayWidth}
+            transition={transition}
+            exitTransition={exitTransition}
+            edgeGutter={edgeGutter}
+          >
+            {anchorRef ? <span ref={anchorRef} hidden /> : null}
+            {!mobile ? (
+              <>
+                <div className={CLASS.head}>{hideControl}</div>
+                <div className={CLASS.scopeBar}>{scopeContent}</div>
+              </>
+            ) : (
+              <div className={CLASS.head}>
+                {scopeContent}
+                {hideControl}
               </div>
-              <IconButton label="Close Overview" icon={<CloseIcon />} variant="quiet" size="sm" onClick={close} />
-            </div>
+            )}
             <OverviewTabs
               key={scope.leaf.ref}
               value={tab}
@@ -293,23 +486,39 @@ export function ActivitySidebar({ mobile = false }: { mobile?: boolean }) {
                 )}
               </ActivityBodyClock>
             </DisclosurePersistenceContext.Provider>
-          </FocusScope>
-          {!mobile ? (
-            <EdgeResizeHandle
-              edge="left"
-              width={displayWidth}
-              minWidth={OVERVIEW_WIDTH_MIN}
-              maxWidth={maxWidth}
-              defaultWidth={OVERVIEW_WIDTH_DEFAULT}
-              cssProperty={OVERVIEW_WIDTH_PROPERTY}
-              label="Resize Overview"
-              testId="overview-resize-handle"
-              onCommit={setOverviewWidth}
-              targetRef={sidebar}
-            />
-          ) : null}
-        </m.aside>
+            {!mobile ? (
+              <EdgeResizeHandle
+                edge="left"
+                width={displayWidth}
+                minWidth={minWidth}
+                maxWidth={maxWidth}
+                defaultWidth={OVERVIEW_WIDTH_DEFAULT}
+                cssProperty={OVERVIEW_WIDTH_PROPERTY}
+                label="Resize Overview"
+                testId="overview-resize-handle"
+                onCommit={setOverviewWidth}
+                targetRef={sidebar}
+              />
+            ) : null}
+          </ActivitySidebarFrame>
+        ) : null}
+      </AnimatePresence>
+      {!mobile && !open && ref !== null ? (
+        <div className={CLASS.chipBar} data-overview-chip="">
+          <IconButton
+            ref={showButton}
+            data-overview-toggle=""
+            label="Show Overview"
+            icon={<OverviewIcon />}
+            variant="quiet"
+            size="md"
+            onClick={() => {
+              focusOnOpen.current = true;
+              activitySidebarStore.getState().toggle();
+            }}
+          />
+        </div>
       ) : null}
-    </AnimatePresence>
+    </>
   );
 }

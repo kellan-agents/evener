@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { readModuleCss, topRuleBlock } from "../../../../styles/cssBlock";
 import { TranscriptRenderProvider } from "../../../../transcriptDisplay/renderContext";
 import { resetDisclosureStoreForTests } from "../../../../widgets/disclosure/disclosureStore";
-import { TurnBlock } from "../TurnBlock";
+import { TurnBlock } from "../TurnBlockTestUtils";
 import { SYSTEM_PROMPT_ITEM_ID } from "../transcriptVisibility";
 import { itemRendererFor } from "../types";
 import { SystemNoticeItem } from "./SystemNoticeItem";
@@ -673,7 +673,7 @@ test("a quiet_yield notice with demoted commentary renders collapsed by default 
 
   const summary = disclosure.querySelector(":scope > summary");
   if (!summary) throw new Error("missing summary");
-  const summarySpan = summary.querySelector("span");
+  const summarySpan = summary.querySelector(`.${styles.quietYieldSummary}`);
   expect(summarySpan?.className).toBe(styles.quietYieldSummary);
   fireEvent.click(summary);
 

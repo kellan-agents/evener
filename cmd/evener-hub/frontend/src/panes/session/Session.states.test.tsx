@@ -31,6 +31,7 @@ import { connectReadyFakeClient } from "../../testing/connectionTestUtils";
 import { ALL_CAPABILITIES } from "../../threadTestUtils";
 import {
   readResponse,
+  renderedTurnIds,
   seedPendingSend,
   setNavigationTitle,
   stubSessionSlots,
@@ -478,7 +479,7 @@ test("falls back to the navigation location title as the header when no thread n
   await waitFor(() => expect(screen.getByText("Fix the flaky CI job")).toBeTruthy());
 });
 
-test("session inspection actions occupy the desktop pane header", async () => {
+test("the desktop pane header offers Find in session without Overview", async () => {
   const fake = connectReadyFakeClient();
   fake.on("thread/read", () => readResponse("ref_header_actions"));
 
@@ -490,7 +491,7 @@ test("session inspection actions occupy the desktop pane header", async () => {
 
   const actions = await screen.findByTestId("pane-actions");
   await waitFor(() => expect(within(actions).getByRole("button", { name: "Find in session" })).toBeTruthy());
-  expect(within(actions).getByRole("button", { name: "Overview" })).toBeTruthy();
+  expect(within(actions).queryByRole("button", { name: "Overview" })).toBeNull();
 });
 
 // An empty transcript is two different situations wearing one face, and the
@@ -853,7 +854,7 @@ test("a later turn never gets the first-turn skeleton", async () => {
   await act(async () => seedPendingSend(mutationStorage));
 
   expect(screen.queryByTestId("cold-start-skeleton")).toBeNull();
-  expect(screen.getByTestId("turn-block")).toBeTruthy();
+  expect(screen.getAllByTestId("transcript-row").length).toBeGreaterThan(0);
 });
 
 test("cold-start skeleton is scoped to the session ref and disappears on session change", async () => {
@@ -914,7 +915,7 @@ test("renders turns via VirtualList/TurnBlock once hydrated", async () => {
     </ClientProvider>,
   );
 
-  await waitFor(() => expect(screen.getByTestId("turn-block")).toBeTruthy());
+  await waitFor(() => expect(screen.getAllByTestId("transcript-row").length).toBeGreaterThan(0));
   expect(screen.getByTestId("transcript-virtual-list")).toBeTruthy();
   expect(screen.getByText("hi")).toBeTruthy();
 });
@@ -934,10 +935,10 @@ test("places the seen divider inside the first turn that arrived after the store
 
   await waitFor(() => expect(screen.getAllByTestId("seen-divider")).toHaveLength(1));
   const divider = screen.getByTestId("seen-divider");
-  const owner = divider.closest('[data-testid="turn-block"]');
+  const owner = divider.closest('[data-testid="transcript-row"]');
   expect(owner?.getAttribute("data-turn-id")).toBe("turn_2");
-  const first = document.querySelector('[data-testid="turn-block"][data-turn-id="turn_1"]');
-  if (!first) throw new Error("first turn block not rendered");
+  const first = document.querySelector('[data-testid="transcript-row"][data-turn-id="turn_1"]');
+  if (!first) throw new Error("first turn row not rendered");
   expect(first.contains(divider)).toBe(false);
   expect(Boolean(first.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 });
@@ -957,7 +958,7 @@ test("a first-ever visit shows no divider, and unmounting stores the last turn a
     </ClientProvider>,
   );
 
-  await waitFor(() => expect(screen.getAllByTestId("turn-block").length).toBe(2));
+  await waitFor(() => expect(renderedTurnIds()).toEqual(["turn_1", "turn_2"]));
   expect(screen.queryByTestId("seen-divider")).toBeNull();
   unmount();
   expect(localStorage.getItem("evener.transcript.seen.v1.ref_a")).toBe("turn_2");

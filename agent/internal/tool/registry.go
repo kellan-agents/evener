@@ -36,7 +36,7 @@ import (
 // row grammar wants it most (plain file reads), but a missing rationale must
 // not fail at dispatch, where the retry breaker would park repeated
 // legacy-shaped calls.
-const toolIntentDescription = "Verb-first gerund stating your hypothesis and desired outcome (e.g. \"Reading config to find the active profile\")."
+const toolIntentDescription = "Verb-first gerund stating goal and expected outcome."
 
 // MaxToolArgumentBytes caps the size of a tool call's raw argument payload
 // before it is parsed, so a runaway generation can't push a multi-hundred-KB
@@ -1299,7 +1299,7 @@ func defaultToolLimit(toolName string) schema.ToolOutputLimit {
 	case "read_file", "memory_read":
 		return schema.ToolOutputLimit{MaxChars: 50_000, Strategy: schema.TruncHead}
 	case "shell":
-		return schema.ToolOutputLimit{MaxChars: 30_000, MaxLines: 512, Strategy: schema.TruncHeadTail}
+		return schema.ToolOutputLimit{MaxChars: 6_000, MaxLines: 120, Strategy: schema.TruncHeadTail}
 	case "grep", "memory_search":
 		return schema.ToolOutputLimit{MaxChars: 20_000, MaxLines: 200, Strategy: schema.TruncHeadCount}
 	case "glob":

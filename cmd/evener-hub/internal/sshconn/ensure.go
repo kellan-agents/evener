@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostops"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostreg"
 	"primeradiant.com/evener/internal/hubendpoint"
+	"primeradiant.com/evener/internal/selfupdate"
 )
 
 // Ensure returns a connected, initialized channel for host, preflighting and
@@ -172,7 +174,7 @@ func (m *Manager) Ensure(ctx context.Context, name string) (*Channel, error) {
 			m.stopSupervisor(name)
 			m.stateEvent(name, StateDisconnected)
 		} else {
-			m.stateAfterFailedAttach(name, host.Generation)
+			m.stateAfterFailedAttach(name, host.Generation, err)
 		}
 		lock.Unlock()
 		return nil, err
@@ -187,7 +189,7 @@ func (m *Manager) Ensure(ctx context.Context, name string) (*Channel, error) {
 		// will reconnect. With no predecessor, an active startup loop still owns
 		// recovery; otherwise the state is honestly disconnected.
 		if stale == nil {
-			m.stateAfterFailedAttach(name, host.Generation)
+			m.stateAfterFailedAttach(name, host.Generation, errChannelDropped(name))
 		}
 		lock.Unlock()
 		_ = ch.Close()
@@ -388,7 +390,7 @@ func (m *Manager) AttachUnderGate(ctx context.Context, host hostreg.Host, holder
 			if isTerminal(err) {
 				m.stateEvent(name, StateDisconnected)
 			} else {
-				m.stateAfterFailedAttach(name, host.Generation)
+				m.stateAfterFailedAttach(name, host.Generation, err)
 			}
 		}
 		return nil, nil, err
@@ -401,7 +403,7 @@ func (m *Manager) AttachUnderGate(ctx context.Context, host hostreg.Host, holder
 		// disconnected.
 		_ = ch.Close()
 		if stale == nil {
-			m.stateAfterFailedAttach(name, host.Generation)
+			m.stateAfterFailedAttach(name, host.Generation, errChannelDropped(name))
 		}
 		return nil, nil, errChannelDropped(name)
 	}
@@ -594,6 +596,11 @@ func (a *ensureAttempt) collectFacts() error {
 // the host now proves.
 func (a *ensureAttempt) settlePending() error {
 	m, host, facts := a.m, a.host, a.facts
+	if m.pendingRestart(host.Name).inPlaceDispatched {
+		// The operation that dispatched an in-place restart owns settling or
+		// retaining its deployment intent after AppWire verification.
+		return nil
+	}
 	var err error
 	if pending := m.pendingRestart(host.Name); pending.deployment {
 		if a.preflight.launchErr != nil && !facts.ExecutableMissing {
@@ -665,7 +672,18 @@ func (a *ensureAttempt) attachLive() (*Channel, error) {
 	// Pending effects must settle before a usable old process can satisfy
 	// Connect. Otherwise the live handshake is the connection authority: disk
 	// build labels and optional startup flags do not justify replacing it.
-	if m.pendingRestart(host.Name).active() || facts.ExecutableMissing || a.report.State == "stopped" {
+	pending := m.pendingRestart(host.Name)
+	// An in-place restart already replaced the process over the live channel;
+	// reattaching is the read-only verification step. While inPlaceDispatched is
+	// set, never fall through to the mutating Ensure ladder: a momentarily
+	// stopped endpoint between exec lock release and successor startup stays
+	// retryable within the reattach window, and if that window expires verify
+	// converts the intent to startup recovery.
+	if pending.inPlaceDispatched {
+		if facts.ExecutableMissing || a.report.State == "stopped" {
+			return nil, fmt.Errorf("%w: host %q is restarting in place and has not published its replacement endpoint yet", ErrSSHStart, host.Name)
+		}
+	} else if pending.active() || facts.ExecutableMissing || a.report.State == "stopped" {
 		return nil, nil
 	}
 	m.stateEvent(host.Name, StateAttaching)
@@ -693,7 +711,7 @@ func (a *ensureAttempt) attachLive() (*Channel, error) {
 		return nil, fmt.Errorf("%w: host %q's running hub speaks an older protocol, but its installed executable speaks %q, newer than this controller's %q; update the controller or restart the host into its newer build instead of downgrading it",
 			ErrHostProtocolNewer, host.Name, facts.Protocol, appwire.ProtocolVersion)
 	}
-	if !m.canDeploy() {
+	if pending.inPlaceDispatched || !m.canDeploy() {
 		return nil, refuse(attachErr)
 	}
 	a.liveIncompatible = true
@@ -1004,6 +1022,10 @@ func (m *Manager) reReadLaunchContract(ctx context.Context, host hostreg.Host, f
 // leave the supervisor pushing and restarting forever without converging. A
 // deploy with no restart leg planned is over, so its pending intent is cleared.
 func (m *Manager) completeDeployLeg(ctx context.Context, host *hostreg.Host, facts Preflight, target, expectedVersion string, restart bool) (Preflight, error) {
+	return m.completeDeployLegWithSpec(ctx, host, facts, target, expectedVersion, restart, nil, "")
+}
+
+func (m *Manager) completeDeployLegWithSpec(ctx context.Context, host *hostreg.Host, facts Preflight, target, expectedVersion string, restart bool, spec *DeployTargetSpec, acceptedTip string) (Preflight, error) {
 	m.acknowledgeDeployment(host.Name)
 	if target != "" {
 		// The installer fallback with an empty evener_path installed to its own
@@ -1013,16 +1035,57 @@ func (m *Manager) completeDeployLeg(ctx context.Context, host *hostreg.Host, fac
 		m.setResolvedTarget(host.Name, target)
 	}
 	after, err := m.reReadLaunchContract(ctx, *host, facts)
+	if after.LaunchCheckKnown && appwire.NewerProtocolVersion(after.Protocol) {
+		return facts, fmt.Errorf("%w: host %q's installed executable speaks %q, newer than this controller's %q; update the controller instead of downgrading the host",
+			ErrHostProtocolNewer, host.Name, after.Protocol, appwire.ProtocolVersion)
+	}
 	if err != nil {
 		return facts, err
 	}
-	if err := m.deployedBuildNotStamped(host.Name, after, expectedVersion); err != nil {
+	// A confirmed channel plan accepts the build the channel actually served:
+	// the plan named a commit or channel, and the installed commit is verified
+	// against it rather than against this controller's own build.
+	expected := expectedVersion
+	tipAccepted := false
+	if hostBuildDiffers(after, expected) {
+		tipAccepted = m.channelTipMatches(ctx, spec, after.Version, acceptedTip)
+		if !tipAccepted {
+			return facts, m.deployedBuildNotStamped(host.Name, after, expected)
+		}
+		expected = after.Version
+	}
+	if err := m.deployedBuildNotStamped(host.Name, after, expected); err != nil {
 		return facts, err
+	}
+	// Only a build the plan did not already name supersedes the pin: an exact
+	// match keeps the snapshot commit the intent was minted with.
+	if tipAccepted {
+		m.stampPendingRestartVersion(host.Name, after.Version)
 	}
 	if !restart {
 		m.clearPendingRestart(host.Name)
 	}
 	return after, nil
+}
+
+// channelTipMatches reports whether an installed build is a commit a confirmed
+// channel plan accepted: a commit already accepted by the installer step (or
+// captured immediately before install.sh ran), the planned commit itself, or
+// the channel's current tip resolved by the plan's checker.
+func (m *Manager) channelTipMatches(ctx context.Context, spec *DeployTargetSpec, installed, knownTip string) bool {
+	if spec == nil || !spec.AllowChannelTip || installed == "" {
+		return false
+	}
+	for _, candidate := range []string{knownTip, spec.ExpectedVersion} {
+		if candidate != "" && selfupdate.CommitIsCurrent(candidate, installed) {
+			return true
+		}
+	}
+	if spec.CheckChannelTip == nil {
+		return false
+	}
+	tip, err := spec.CheckChannelTip(ctx, spec.Channel)
+	return err == nil && selfupdate.CommitIsCurrent(tip, installed)
 }
 
 // deployedBuildNotStamped is the terminal refusal a deploy that left the host on a
@@ -1116,7 +1179,11 @@ func (m *Manager) attach(ctx context.Context, host hostreg.Host, facts Preflight
 
 	stream := &stdioReadWriter{in: stdio.Stdin(), out: stdio.Stdout()}
 	monitor := newLinkMonitor(stream)
-	transport := appwire.NewStreamTransport(monitor)
+	// Every caller of this host shares one transport, so a caller's
+	// cancellation must not close it: a browser tab closing mid-upload would
+	// otherwise tear down the host-wide bridge. The internal write deadline and
+	// the manager's lifetime end it instead, as transport loss.
+	transport := appwire.NewSharedStreamTransport(m.baseCtx, monitor, 60*time.Second)
 	ch := &Channel{
 		host:      host,
 		facts:     facts,

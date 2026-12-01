@@ -122,6 +122,15 @@ export interface ArchivedListResponse {
   unchanged?: boolean;
 }
 
+export interface AttachedFile {
+  name: string;
+  mediaType?: string;
+  size: number;
+  sha?: string;
+  path?: string;
+  marker?: number;
+}
+
 export interface AttentionChanged {
   ref?: string;
   /**
@@ -1356,6 +1365,21 @@ export interface FeatureSet {
   transcriptDisplaySettings?: boolean;
   keybindingsSettings?: boolean;
   threadStartIdempotency?: boolean;
+  /**
+   * FileInput marks a server that accepts {type:"file"} input items on
+   * input-bearing mutations and start paths.
+   */
+  fileInput?: boolean;
+  /**
+   * MutationStatusV1 marks a server that serves evener/mutation/status for
+   * ID-only reconnect settlement.
+   */
+  mutationStatusV1?: boolean;
+  /**
+   * HistoryOutlineV1 marks a server that serves itemsView "outline" reads,
+   * outline item pages, and evener/thread/history/items/fetch.
+   */
+  historyOutlineV1?: boolean;
 }
 
 export interface FencingEpoch {
@@ -1457,6 +1481,11 @@ export interface HarnessDescriptor {
   kind?: string;
   emptyTaskUnsupportedReason?: string;
   emptyTaskUnsupportedNextAction?: string;
+  /**
+   * FileInput is true for harnesses whose start path accepts file
+   * attachments. Older servers omit it, which a client reads as false.
+   */
+  fileInput?: boolean;
 }
 
 export interface HarnessListParams {
@@ -1534,6 +1563,12 @@ export interface HostDeployResponse {
   state: OperationState;
 }
 
+export interface HostDiagnostic {
+  code: string;
+  summary: string;
+  detail?: string;
+}
+
 export interface HostEntry {
   name?: string;
   address: string;
@@ -1603,6 +1638,11 @@ export interface HostOperationsParams {
   incarnationId?: string;
   id?: string;
   limit?: number;
+  /**
+   * Latest asks for the single newest matching record instead of the oldest
+   * page: the read scans in reverse id order and stops at the first match.
+   */
+  latest?: boolean;
 }
 
 export interface HostOperationsResponse {
@@ -1624,6 +1664,22 @@ export interface HostPlan {
   runningVersion: string;
   runningHealthy: boolean;
   runningProcessStartTime?: string;
+  /**
+   * Strategy is the chosen deploy path, one of the HostDeployStrategy
+   * values. Absent on plans minted before the field existed.
+   */
+  strategy?: string;
+  /**
+   * TargetRevision is the revision the deploy installs: the controller's own
+   * revision for push deploys, or the channel build observed at plan time
+   * for published-channel installer deploys.
+   */
+  targetRevision?: string;
+  /**
+   * Channel is the published channel (release or snapshot) a channel-based
+   * strategy follows.
+   */
+  channel?: string;
 }
 
 export interface HostPlanNoToken {
@@ -1711,8 +1767,20 @@ export interface HostRow {
   os?: string;
   arch?: string;
   lastAttachError?: string;
+  /**
+   * LastAttachDiagnostic is the structured classification of the row's last
+   * attach failure; LastAttachErr carries its Summary. Absent when the row
+   * has no attach failure or was written before the field existed.
+   */
+  lastAttachDiagnostic?: HostDiagnostic;
   midAttach: boolean;
   removed: boolean;
+  /**
+   * FileInput reports whether an attached remote host advertises file input
+   * support. It is nil unless the host's SSH channel is attached and its
+   * feature set is known.
+   */
+  fileInput?: boolean;
   /**
    * RetainedRows and RowsTruncated are the tombstone row's retained-projection
    * fields (registry spec 08 §11, §15): RetainedRows is present on tombstone
@@ -1748,6 +1816,9 @@ export interface HostRunningResponse {
   buildRevision: string;
   healthy: boolean;
   processStartTime?: string;
+  launchPath?: string;
+  resolvedLaunchPath?: string;
+  restartSupported?: boolean;
 }
 
 export interface HostStatusParams {
@@ -2738,6 +2809,16 @@ export interface MutationReceipt {
   consumedClientMutationIds?: string[];
 }
 
+export interface MutationStatusParams {
+  ref?: string;
+  threadId?: string;
+  clientMutationIds: string[];
+}
+
+export interface MutationStatusResponse {
+  receipts: MutationReceipt[];
+}
+
 export interface NavigationCapability {
   version: number;
   generationId: string;
@@ -3196,6 +3277,46 @@ export interface OperationRecord {
 export interface OperationResult {
   ok: boolean;
   message: string;
+  diagnostic?: HostDiagnostic;
+}
+
+export interface OutlineAskUserMeta {
+  questions?: OutlineAskUserQuestion[];
+}
+
+export interface OutlineAskUserQuestion {
+  header?: string;
+  question?: string;
+  optionLabels?: string[];
+}
+
+export interface OutlineDelegateMeta {
+  delegateId?: string;
+  transcriptRef?: string;
+  status?: string;
+  reason?: string;
+  error?: string;
+  exhaustionBudget?: string;
+  exhaustionLimit?: number;
+  promptPreview?: string;
+  action?: string;
+  runningInBackground?: boolean;
+}
+
+export interface OutlineNotificationHeader {
+  type?: string;
+  title?: string;
+  tone?: string;
+}
+
+export interface OutlineWatchRecord {
+  id?: string;
+  state?: string;
+  source?: string;
+  condition?: string;
+  deliveries?: number;
+  note?: string;
+  endReason?: string;
 }
 
 export interface OutputImage {
@@ -3575,6 +3696,12 @@ export interface QueueState {
    * "unknown", falling back to the preview's placeholder grammar.
    */
   imageCounts?: number[];
+  /**
+   * FileCounts is FIFO-aligned with Preview and carries each entry's file
+   * count. It is omitted whenever every queued entry has no files, so an
+   * older client's strict queue validation never sees the new key.
+   */
+  fileCounts?: number[];
 }
 
 export interface RemovedRow {
@@ -4679,6 +4806,11 @@ export interface SettingsStorageOverview {
   stateDir?: string;
 }
 
+export interface SkillDirsResponse {
+  homeSkillsDir?: string;
+  userSkillsDir?: string;
+}
+
 export interface SnapshotIdentity {
   incarnation: string;
   length: number;
@@ -4905,6 +5037,12 @@ export interface ThreadCapabilities {
    */
   commandInput?: boolean;
   /**
+   * FileInput advertises support for {type:"file"} input items on the
+   * input-bearing turn mutations. ValidateFileInputSupport keeps file items
+   * rejected wherever this capability is false.
+   */
+  fileInput?: boolean;
+  /**
    * StopSubagent advertises evener/delegate/stop on a root session (S6):
    * true while its daemon wires the stop and the session is open. Absent
    * from an older daemon, from a session with no daemon running (it runs no
@@ -5027,6 +5165,34 @@ export interface ThreadForkResponse {
   originalInput?: string;
 }
 
+export interface ThreadHistoryItemsFetchParams {
+  threadId?: string;
+  ref?: string;
+  /**
+   * Incarnation is the history line every requested position belongs to.
+   */
+  incarnation: string;
+  positions: ThreadItemPosition[];
+}
+
+export interface ThreadHistoryItemsFetchResponse {
+  servedFrom?: string;
+  fallbackReason?: string;
+  asOf?: string;
+  instanceId?: string;
+  servingFactsUnavailableReason?: string;
+  items: ThreadItem[];
+  remainingPositions?: ThreadItemPosition[];
+  missingPositions?: ThreadItemPosition[];
+  snapshot?: SnapshotIdentity;
+  /**
+   * BootGeneration and Epoch identify the serving daemon's history line the
+   * same way a read response does. See CompareBootGeneration.
+   */
+  bootGeneration?: string;
+  epoch?: number;
+}
+
 export interface ThreadHistoryReadResponse {
   thread: Thread;
   pendingAskPage?: PendingAskPage;
@@ -5081,6 +5247,16 @@ export interface ThreadHistoryReadResponse {
    * live-daemon serves; its serving facts own the new range merge policy.
    */
   authoritative?: boolean;
+  /**
+   * DeltaOnly marks a read answered with Changes against the held snapshot
+   * instead of a fresh Thread.Turns window.
+   */
+  deltaOnly?: boolean;
+  /**
+   * ReplacedHeldHistory marks a read that replaced the held history with a
+   * fresh window; a client discards its held turns.
+   */
+  replacedHeldHistory?: boolean;
   /**
    * Changes carries items and turns outside the client's held window whose
    * version grew since HeldSnapshot, in place of a full re-read.
@@ -5146,6 +5322,23 @@ export interface ThreadItem {
   error?: string;
   truncated?: boolean;
   truncatedBytes?: number;
+  /**
+   * BodyOmitted marks an outline row whose heavy body fields were stripped;
+   * BodyBytes is the original body length, so a client can size the row and
+   * knows a body fetch is required.
+   */
+  bodyOmitted?: boolean;
+  bodyBytes?: number;
+  /**
+   * EphemeralFlush marks a synthetic trailing unpaired communicate item that
+   * is never persisted to disk.
+   */
+  ephemeralFlush?: boolean;
+  /**
+   * OutlineMeta replaces stripped bodies with pre-extracted display
+   * metadata on outline rows.
+   */
+  outlineMeta?: ThreadItemOutlineMeta;
   inFlight?: boolean;
   fetchCursor?: string;
   /**
@@ -5241,6 +5434,49 @@ export interface ThreadItem {
    * for the item's key once it holds a non-zero value.
    */
   completedAtEntry?: number;
+  /**
+   * Files are the non-inline attachments carried by a user message. They
+   * never carry raw bytes; Path names the materialized upload on the host
+   * that serves the thread.
+   */
+  files?: AttachedFile[];
+}
+
+export interface ThreadItemOutlineMeta {
+  summaryTarget?: string;
+  summaryDetail?: string;
+  /**
+   * TaskMutation carries the task_list mutation bit for the collapsed row's
+   * suppression gate.
+   */
+  taskMutation?: boolean;
+  taskSummary?: string;
+  delegate?: OutlineDelegateMeta;
+  /**
+   * FirstSubstantiveLine is the UTF-8-safe 256-byte first line of an
+   * oversized agent message, matching the full-body quote cap.
+   */
+  firstSubstantiveLine?: string;
+  jobSummary?: string;
+  watchSummary?: string;
+  watchHasBody?: boolean;
+  watchRecords?: OutlineWatchRecord[];
+  askUser?: OutlineAskUserMeta;
+  /**
+   * BinaryPayloadKind is "image" or "document" on a read_file row.
+   */
+  binaryPayloadKind?: string;
+  outputImagePaths?: string[];
+  thoughtCharCount?: number;
+  thoughtPreview?: string;
+  /**
+   * RoutineNotification carries the steering routine-notification bit for
+   * the collapsed row's quiet classification.
+   */
+  routineNotification?: boolean;
+  notificationHeaders?: OutlineNotificationHeader[];
+  hasQuietYieldCommentary?: boolean;
+  echoesTurnError?: boolean;
 }
 
 export interface ThreadItemPosition {
@@ -5269,6 +5505,10 @@ export interface ThreadListResponse {
   data: Thread[];
   nextCursor?: string;
   backwardsCursor?: string;
+}
+
+export interface ThreadMetadataReadParams {
+  ref: string;
 }
 
 export interface ThreadModelChangedParams {
@@ -5459,6 +5699,16 @@ export interface ThreadReadResponse {
    * live-daemon serves; its serving facts own the new range merge policy.
    */
   authoritative?: boolean;
+  /**
+   * DeltaOnly marks a read answered with Changes against the held snapshot
+   * instead of a fresh Thread.Turns window.
+   */
+  deltaOnly?: boolean;
+  /**
+   * ReplacedHeldHistory marks a read that replaced the held history with a
+   * fresh window; a client discards its held turns.
+   */
+  replacedHeldHistory?: boolean;
   /**
    * Changes carries items and turns outside the client's held window whose
    * version grew since HeldSnapshot, in place of a full re-read.
@@ -6147,6 +6397,7 @@ export const METHOD_NAMES = [
   "thread/unsubscribe",
   "thread/turns/list",
   "evener/thread/history/turns/list",
+  "evener/thread/history/items/fetch",
   "thread/turns/items/list",
   "thread/start",
   "thread/resume",
@@ -6170,6 +6421,7 @@ export const METHOD_NAMES = [
   "notes/human/set",
   "urls/remove",
   "evener/tasks/list",
+  "evener/mutation/status",
   "evener/jobs/list",
   "evener/jobs/output",
   "evener/jobs/get",
@@ -6178,6 +6430,7 @@ export const METHOD_NAMES = [
   "evener/daemon/status",
   "evener/daemon/idle-timeout/set",
   "evener/thread/transcripts/list",
+  "evener/thread/metadata/read",
   "evener/thread/activity/read",
   "evener/thread/delegates/list",
   "evener/thread/jobs/list",
@@ -6266,6 +6519,7 @@ export const METHOD_NAMES = [
   "evener/settings/keybindings/patch",
   "evener/settings/agentsDoc/get",
   "evener/settings/agentsDoc/set",
+  "evener/settings/skillDirs/get",
   "evener/sandbox/escalation/resolve",
   "evener/delegate/stop",
   "evener/jobs/stop",
@@ -6339,6 +6593,7 @@ export const HOST_REQUEST_METHODS = [
   "evener/projects/recent",
   "evener/settings/agentsDoc/get",
   "evener/settings/agentsDoc/set",
+  "evener/settings/skillDirs/get",
   "evener/spawn/slashCatalog",
   "model/list",
 ] as const;
@@ -6790,11 +7045,12 @@ export const WIRE_FIELD_KEYS = {
   ThreadItemPosition: ["entry", "item", "sub"],
   TurnError: ["message", "additionalDetails", "codexErrorInfo", "source", "title", "hint", "cause"],
   DiagnosticCause: ["kind", "provider", "model", "status"],
-  ThreadItem: ["conversationProvenance", "actor", "observation", "authorship", "type", "id", "transcriptKey", "position", "turnId", "transcriptEntryIndex", "text", "delta", "images", "toolName", "callId", "argumentsJson", "description", "output", "error", "truncated", "truncatedBytes", "inFlight", "fetchCursor", "outputImages", "status", "prevalOnly", "startedAt", "completedAt", "durationMs", "exitCode", "raw", "eventKind", "source", "steeringKind", "clientMutationId", "conversationInputIds", "version", "roundId", "completedAtEntry"],
+  ThreadItem: ["conversationProvenance", "actor", "observation", "authorship", "type", "id", "transcriptKey", "position", "turnId", "transcriptEntryIndex", "text", "delta", "images", "toolName", "callId", "argumentsJson", "description", "output", "error", "truncated", "truncatedBytes", "bodyOmitted", "bodyBytes", "ephemeralFlush", "outlineMeta", "inFlight", "fetchCursor", "outputImages", "status", "prevalOnly", "startedAt", "completedAt", "durationMs", "exitCode", "raw", "eventKind", "source", "steeringKind", "clientMutationId", "conversationInputIds", "version", "roundId", "completedAtEntry", "files"],
   InputItem: ["type", "text", "mentions", "url", "mediaType", "data", "name", "path", "metadata", "voicePresentation"],
   InputMention: ["kind", "name", "offset"],
   OutputImage: ["source", "name", "mediaType", "size", "url", "sha", "path"],
-  QueueState: ["depth", "revision", "preview", "ids", "clientMutationIds", "texts", "skillNames", "commandNames", "mentions", "imageCounts"],
+  AttachedFile: ["name", "mediaType", "size", "sha", "path", "marker"],
+  QueueState: ["depth", "revision", "preview", "ids", "clientMutationIds", "texts", "skillNames", "commandNames", "mentions", "imageCounts", "fileCounts"],
   EvenerUsage: ["inputTokens", "outputTokens", "cacheReadTokens", "totalTokens"],
   EvenerDelegateInfo: ["runGeneration", "delegateId", "ownerSessionId", "logicalOwnerSessionId", "rootSessionId", "childSessionId", "childRef", "transcriptRef", "parentDelegateId", "type", "lifecycle", "phase", "status", "outcome", "reason", "error", "terminal", "resumable", "needsAttention", "notResumableReason", "projectionRevision", "reportPreview", "reportPreviewTruncated", "task", "description", "agentType", "requestedModel", "resolvedProfileId", "resolvedModel", "model", "reasoningEffort", "originTurnId", "originToolCallId", "originItemId", "runStartedAt", "runEndedAt", "latestActivityAt", "drainHeldByJobs", "runningJobCount", "oldestRunningJobStartedAt", "drainHeldBySubagents", "runningSubagentCount", "holdSequence", "latestIntent", "runningForMs", "quietForMs", "durationMs", "packetKind", "message", "structuredResult", "structuredResultValid", "structuredResultReason", "warnings", "diagnostics", "exhaustionBudget", "exhaustionLimit", "exhaustionResumable", "delegationAllowance", "parentWatchGranted", "usage", "worktree"],
   JobActivityWorktree: ["path", "branch", "headSha", "ahead", "dirty"],
@@ -6809,7 +7065,7 @@ export const WIRE_FIELD_KEYS = {
   GoalState: ["objective", "status", "iterations"],
   EvenerTurnSlots: ["inUse", "cap", "jobs", "driveTurns"],
   ThreadTurnsListResponse: ["data", "nextCursor", "window", "bootGeneration", "epoch", "snapshot", "authoritative"],
-  ThreadHistoryReadResponse: ["thread", "pendingAskPage", "window", "fetch", "targetSessionToolsSupported", "latestExecutionTurnId", "answerContinuation", "olderCursor", "requestGeneration", "bootGeneration", "epoch", "snapshot", "overlay", "authoritative", "changes", "servedFrom", "fallbackReason", "asOf", "instanceId", "servingFactsUnavailableReason"],
+  ThreadHistoryReadResponse: ["thread", "pendingAskPage", "window", "fetch", "targetSessionToolsSupported", "latestExecutionTurnId", "answerContinuation", "olderCursor", "requestGeneration", "bootGeneration", "epoch", "snapshot", "overlay", "authoritative", "deltaOnly", "replacedHeldHistory", "changes", "servedFrom", "fallbackReason", "asOf", "instanceId", "servingFactsUnavailableReason"],
   ThreadHistoryTurnsListResponse: ["data", "nextCursor", "window", "bootGeneration", "epoch", "snapshot", "authoritative", "servedFrom", "fallbackReason", "asOf", "instanceId", "servingFactsUnavailableReason", "latestExecutionTurnId"],
   SnapshotIdentity: ["incarnation", "length"],
   Turn: ["id", "items", "itemsView", "elision", "status", "error", "version", "hasEarlierItems", "hasLaterItems", "startedAt", "completedAt", "durationMs", "usage", "cost"],
@@ -6832,6 +7088,7 @@ export interface MethodTypes {
   "thread/unsubscribe": { params: ThreadUnsubscribeParams; result: EmptyResponse };
   "thread/turns/list": { params: ThreadTurnsListParams; result: ThreadTurnsListResponse };
   "evener/thread/history/turns/list": { params: ThreadTurnsListParams; result: ThreadHistoryTurnsListResponse };
+  "evener/thread/history/items/fetch": { params: ThreadHistoryItemsFetchParams; result: ThreadHistoryItemsFetchResponse };
   "thread/turns/items/list": { params: ThreadTurnItemsListParams; result: ThreadTurnItemsListResponse };
   "thread/start": { params: ThreadStartParams; result: ThreadStartResponse };
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
@@ -6855,6 +7112,7 @@ export interface MethodTypes {
   "notes/human/set": { params: NotesHumanSetParams; result: NotesHumanSetResponse };
   "urls/remove": { params: UrlsRemoveParams; result: UrlsRemoveResponse };
   "evener/tasks/list": { params: TaskListParams; result: TaskListResponse };
+  "evener/mutation/status": { params: MutationStatusParams; result: MutationStatusResponse };
   "evener/jobs/list": { params: JobsListParams; result: JobsListResponse };
   "evener/jobs/output": { params: JobsOutputParams; result: JobsOutputResponse };
   "evener/jobs/get": { params: JobsGetParams; result: JobsGetResponse };
@@ -6863,6 +7121,7 @@ export interface MethodTypes {
   "evener/daemon/status": { params: DaemonStatusParams; result: DaemonStatusResponse };
   "evener/daemon/idle-timeout/set": { params: DaemonIdleTimeoutSetParams; result: DaemonIdleTimeoutSetResponse };
   "evener/thread/transcripts/list": { params: ThreadTranscriptListParams; result: ThreadTranscriptListResponse };
+  "evener/thread/metadata/read": { params: ThreadMetadataReadParams; result: ThreadReadResponse };
   "evener/thread/activity/read": { params: SessionActivityReadParams; result: SessionActivitySummary };
   "evener/thread/delegates/list": { params: SessionActivityListParams; result: SessionDelegatesResponse };
   "evener/thread/jobs/list": { params: SessionActivityListParams; result: SessionJobsResponse };
@@ -6951,6 +7210,7 @@ export interface MethodTypes {
   "evener/settings/keybindings/patch": { params: KeybindingsPatchParams; result: KeybindingsOverrides };
   "evener/settings/agentsDoc/get": { params: EmptyParams; result: AgentsDocResponse };
   "evener/settings/agentsDoc/set": { params: AgentsDocSetParams; result: AgentsDocResponse };
+  "evener/settings/skillDirs/get": { params: EmptyParams; result: SkillDirsResponse };
   "evener/sandbox/escalation/resolve": { params: SandboxEscalationResolveParams; result: EmptyResponse };
   "evener/delegate/stop": { params: DelegateStopParams; result: DelegateStopResponse };
   "evener/jobs/stop": { params: SessionStopRequest; result: SessionStopResponse };

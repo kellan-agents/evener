@@ -6,9 +6,9 @@
   width: var(--overview-width, 320px);
   min-width: 0;
   flex: none;
-  position: relative;
   border-left: 1px solid var(--edge);
-  background: var(--surface-canvas);
+  composes: docked from "../../styles/surface.module.css";
+  box-shadow: var(--shadow-overview);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -23,6 +23,51 @@
   height: 100%;
   flex: 1 1 auto;
   border-left: none;
+  box-shadow: none;
+}
+
+/* Closed desktop Overview: the Show chip docks at the top-right edge, mirroring
+ * the rail's Show chip so both sidebars collapse to the same gesture. */
+.chipBar {
+  composes: chip from "../../styles/dockedEdge.module.css";
+  right: 0;
+}
+
+/* Lift the leaving pane out of the content row on its first exit frame. The
+ * compound selector keeps the frame absolute even though .sidebar's own
+ * position: relative (the resize handle's anchor) has equal specificity. */
+.sidebarExiting {
+  composes: frameExiting from "../../styles/dockedEdge.module.css";
+  right: 0;
+}
+
+.sidebar.sidebarExiting {
+  position: absolute;
+}
+
+/* Full-viewport portaled modal host for mobile Overview with an edge gutter:
+ * mounted directly on document.body (outside .content's overflow-x: clip and
+ * .activityOverlay's stacking context) so WebKit paints the fixed gutter rail
+ * outside the inset reading area while keeping both inside one FocusScope. */
+.mobilePortal {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  pointer-events: none;
+}
+
+/* Inset reading-surface clip box for the sliding mobile Overview beside a
+ * fixed edge gutter. Clips the slide-in transform to the safe reading band so
+ * the surface never slides over or clips the sibling gutter rail. */
+.mobileSurface {
+  position: fixed;
+  top: 0;
+  bottom: var(--keyboard-inset, 0px);
+  left: var(--home-safe-left, 0px);
+  right: var(--home-safe-right, 0px);
+  display: flex;
+  overflow-x: clip;
+  pointer-events: auto;
 }
 
 /* The FocusScope root: it fills the aside and stacks the head, tabs and
@@ -42,6 +87,26 @@
   padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--edge);
   flex: none;
+}
+
+/* Desktop Overview keeps Hide Overview in a dedicated single chrome row whose
+ * padding matches PaneScaffold's header, so the top divider stays aligned even
+ * when the breadcrumb row below wraps to multiple lines. */
+.sidebar:not(.sidebarMobile) .head {
+  align-items: center;
+  padding: var(--space-3);
+}
+
+@media (any-pointer: coarse) {
+  .sidebar:not(.sidebarMobile) .head {
+    padding-block: var(--space-2);
+  }
+}
+
+.scopeBar {
+  flex: none;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--edge);
 }
 
 .body {
@@ -64,7 +129,7 @@
 /* The header and tab strip look through to the workspace. Each activity tab
  * gets a solid reading surface for its rows and any open detail. The tab strip
  * is the Tabs widget's own element, so the glass sits on the mobile sidebar
- * itself rather than on a class inside the widget. */
+ * itself (beside the untransformed edge gutter in .mobileModal). */
 :global([data-iphone-glass]) .sidebarMobile {
   background: var(--glass-panel);
   background-image: var(--glass-sheen);

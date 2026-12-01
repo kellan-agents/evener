@@ -717,6 +717,15 @@ type Session struct {
 	// clientMutationInterruptJoined observes a same-ID interrupt owner join in
 	// deterministic concurrency tests. Nil in production.
 	clientMutationInterruptJoined func()
+	// uploadsInitMu serializes the one-time uploads directory creation and its
+	// leftover staging sweep, so a concurrent caller cannot stage into the
+	// directory while another caller's sweep is still removing leftovers.
+	uploadsInitMu sync.Mutex
+	// uploadsSweepDone records that this session's one-time uploads sweep ran.
+	uploadsSweepDone bool
+	// uploadsSweepHook is a deterministic test seam inside the one-time sweep.
+	// Nil in production.
+	uploadsSweepHook func()
 	// restoredClientMutationTurns is the complete transcript identity index
 	// captured before ResumeHistory compacts model context.
 	restoredClientMutationTurns map[string]string
@@ -1111,6 +1120,12 @@ type Session struct {
 
 	// skills discovered at session startup
 	skills skill.Catalog
+	// skillCollisions holds collision diagnostics by catalog name, built once at
+	// startup and immutable thereafter. A name can displace several sources.
+	skillCollisions map[string][]skill.Diagnostic
+	// skillCollisionWarned records catalog names whose collision warnings have
+	// already been emitted on a genuine activation this session. Guarded by mu.
+	skillCollisionWarned map[string]bool
 
 	// skillLifecycle is activation metadata, separate from the full catalog.
 	// Guarded by mu; ordinary instruction bodies are never stored here.
@@ -1210,6 +1225,10 @@ type Session struct {
 	// read-before-write guardrail
 	readFiles   map[string]bool
 	readFilesMu sync.RWMutex
+	// fileStamps records the last observed (size, mtime) stamp per resolved
+	// path from a successful read or write in this session. Guarded by
+	// readFilesMu.
+	fileStamps map[string]readStamp
 	// priorReads remembers the line ranges already read from each read_file
 	// path, with the file's state and the turn of each read. Guarded by
 	// readFilesMu.
@@ -1481,6 +1500,9 @@ type Session struct {
 
 	// Cached tool definitions.
 	cachedToolDefs []llm.ToolDefinition
+	// Provider-facing full schemas for deferred stubs (by canonical name),
+	// rebuilt alongside cachedToolDefs and guarded by mu.
+	cachedDeferredFullDefs map[string]llm.ToolDefinition
 	// cachedToolDefsJSONBytes is cachedToolDefs' serialized length, measured
 	// where the defs are built so the token estimator can price them without
 	// re-serializing the list every round (#6406). It is written only where
@@ -1491,6 +1513,10 @@ type Session struct {
 	// reads this to notice a list that changed while the reply streamed.
 	// Guarded by mu.
 	toolDefsGen int
+
+	// Per-session idempotent schema disclosure tracking for deferred tools.
+	// Guarded by mu.
+	disclosedToolSchemas map[string]bool
 
 	systemPromptOverride string
 	cachedSystemPrompt   string
@@ -3284,9 +3310,14 @@ func (s *Session) extractOriginalPrompt() string {
 	for _, t := range s.history {
 		if t.Kind == schema.TurnUserInput {
 			// The first user input may carry machinery note parts (the
-			// attachment persistence note); OriginalPrompt feeds titles and
-			// search, so project the user's own words only.
-			return apptranscript.UserFacingText(t.Message)
+			// attachment manifest); OriginalPrompt feeds titles and search,
+			// so project the user's own words only. A file-only input has
+			// none, and is identified by its attachment names instead.
+			text := apptranscript.UserFacingTextForTurn(t.Message, len(t.Files) > 0)
+			if text == "" && len(t.Files) > 0 {
+				return attachedFileSummary(t.Files)
+			}
+			return text
 		}
 	}
 	return s.cfg.spawn.subagentTask
@@ -3375,7 +3406,7 @@ func (s *Session) envContextDue() bool {
 func (s *Session) envRuntimeSnapshot(snap envctx.Snapshot) envctx.Snapshot {
 	var skills []string
 	for _, d := range s.skills.ModelEntries() {
-		if s.skillAvailableToSession(d.CatalogName) {
+		if s.skillAvailableToSession(d.CatalogName) && !skill.IsAutoDisclosedGuideSkill(d) {
 			skills = append(skills, d.CatalogName)
 		}
 	}
@@ -3563,6 +3594,7 @@ func (s *Session) resetEnvContextTrackerLocked() bool {
 			s.envTracker.ReplayBlock(turn.Message.Text())
 		}
 	}
+	s.filterEnvTrackerBundledGuidesLocked()
 	s.envTracker.ResetState()
 	state := envctx.State{}
 	s.envContextState = &state

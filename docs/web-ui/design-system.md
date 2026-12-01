@@ -33,8 +33,17 @@ material and stops the transcript renderer.
 
 The Duo inner display keeps the Board and the reader side by side while there
 is room for both at the chosen text size. When iOS reserves a side edge for
-the status area, its navigation bar owns the reader’s actions. The composer
-stays with the conversation. See the [Duo layout guide](../design/mobile/iphone-duo.md).
+the status area, its navigation bar owns the reader’s actions. Find and
+Overview return to the same edge after opening a menu or switching
+conversations, and Sessions (`sidebar.leading`) stays in one consistent edge
+slot across reader, Welcome, navigation pages, the Sessions drawer, and
+Overview. In both the Home Screen PWA edge rail and the native Duo edge bar,
+the single-pane Sessions drawer moves New session (`plus`), Settings (plus
+native Hubs), and Hide Sessions (`sidebar.leading`) into the edge while
+omitting the empty drawer header and in-list create button, and Overview keeps
+Hide Overview (`sidebar.trailing`) and Sessions (`sidebar.leading`) in that
+same edge while omitting its in-header close button. The composer stays with
+the conversation. See the [Duo layout guide](../design/mobile/iphone-duo.md).
 
 In the hosted composer, WebKit owns editing, selection, dictation and the
 keyboard. Value selectors use the platform picker. Command menus and inline
@@ -71,20 +80,22 @@ symbols with SVG. Native iOS controls use the corresponding SF Symbols.
 | Action | Shape | iOS symbol |
 | --- | --- | --- |
 | New session, including within a project | Plus | `plus` |
-| Send a message or start a session | Upright arrow | `arrow.up` |
+| Send a message or start a session | Paper airplane | `paperplane.fill` |
 | Attach an image | Paperclip | `paperclip` |
 | More actions | Three horizontal dots | `ellipsis` |
 | Back | Backward chevron | `chevron.backward` |
 | Show or hide Sessions | Window with the leading sidebar marked | `sidebar.leading` |
-| Open Overview | Window with the trailing sidebar marked | `sidebar.trailing` |
+| Show or hide Overview | Window with the trailing sidebar marked | `sidebar.trailing` |
 | Search or find in a session | Magnifying glass | `magnifyingglass` |
 | Settings | Gear | `gearshape` |
+| Switch hubs in the iPhone app | Server rack | `server.rack` |
+| Close a sheet | Cross | `xmark` |
 | Share through the system share sheet | Up arrow emerging from a square | `square.and.arrow.up` |
 
-The plus opens a new-session form. The arrow submits it. A compact composer
-shows the arrow alone, with a round button on touch layouts. A wider composer
-can also show **Send** or **Start**. Keep the action name on an icon-only button
-for people using a screen reader. Include a count in that name when its badge
+The plus opens a new-session form. The paper airplane submits it. A compact
+composer shows the plane alone in a circle. A wider composer can also show
+**Send** or **Start**. Keep the action name on an icon-only button for people
+using a screen reader. Include a count in that name when its badge
 conveys information, as with sessions that need attention.
 
 Shared web action glyphs use an 18 px canvas on a roomy desktop and a 24 px
@@ -185,14 +196,17 @@ losing the conversation that made the evidence relevant.
   but separates reading from scanning. Shared size and width preferences remain available.
   Phones reflow speaker rows, controls and evidence rather than shrinking a desktop page;
   wide evidence scrolls within its surface instead of widening the page or shrinking targets.
-- **Keep session reading controls in the header.** Find in session, then Overview, occupy the
-  session pane header's action slot at every width: labeled controls on desktop, and 44px
-  icon controls below 900px (§12). The ordinary composer menu leaves those
-  actions to the header and retains Verbosity, turn verbs, and session management. Rail and
-  embedded-column menus keep their existing inspection access. Mobile session titles align
-  left. A session with no real Back
-  destination gets Sessions as its only leading navigation control; a retained parent, valid
-  back-stack destination, or attention Back uses Back instead. Non-session top bars are unchanged.
+- **Keep session reading controls in the header.** On desktop, Find in session occupies the
+  session pane header's action slot as an icon-only secondary square; below 900px the header
+  carries Find in session beside Overview as 44px
+  icon controls (§12). On desktop, the ordinary composer menu leaves Find to the header and
+  Overview to the sidebar's Hide/Show control, and retains Verbosity, turn verbs, and session
+  management. Rail and embedded-column menus keep their existing inspection access. Mobile
+  session titles align left. A session with no real Back destination gets Sessions as its only
+  leading navigation control; a retained parent, valid back-stack destination, or attention Back
+  uses Back instead. Non-session top bars keep Back leading with the drawer trigger trailing;
+  a pane with no Back (Welcome) leads with the Sessions drawer trigger, matching the no-back
+  session bar.
 - **Keep session status inside its pane.** Every visible desktop session pane ends
   with its own
   flush status footer, never one strip spanning sibling panes. The footer leads with that
@@ -200,22 +214,25 @@ losing the conversation that made the evidence relevant.
   counts. A count click focuses the owning pane before opening the matching Overview category.
   The shared sidebar retains its scope breadcrumb and an accessible, visually hidden
   “Overview kind” label. About is the first category and has no footer counter.
-  At the narrow shell breakpoint (899px and below), phones keep one bottom surface:
+  On the mobile and tablet shell (`899px` and below, Home Screen safe-area windows with
+  under `900px` of workspace width, and primary-touch landscape phones up to `1000×700px`
+  including the Duo's `951×669pt` inner display), phones keep one bottom surface:
   the pane renders no separate footer strip below the composer. The control row carries
-  Attach, the session menu and Send or Stop. Overview holds the activity tabs and
+  Attach, the session menu and Send or Stop, plus Steer whenever the card is expanded. Overview holds the activity tabs and
   session facts, so their arrival never moves the card's persistent controls. The card remains the
   lowest interactive surface. The composer dock owns the home-indicator band, and that band is one
   token: `--dock-clearance` in `tokens.css` (`max(0px, env(safe-area-inset-bottom) -
   var(--keyboard-inset, 0px))`). Every dock reads that one value, and it yields when the
   on-screen keyboard covers the band. The working-directory strip follows that shell breakpoint:
-  the narrow phone reads the session's working directory and branch through the top bar's
-  Overview (About), while a primary-touch phone whose wider landscape viewport uses the desktop
-  shell retains the separate status footer. An empty composer
+  mobile and tablet shells read the session's working directory and branch through the top bar's
+  Overview (About), while desktop shells retain the separate status footer. An empty composer
   with room folds to one row: Attach keeps its leading utility slot, the message field
   keeps a readable floor left of the status chrome and absorbs all leftover width, and
   the session menu sits flush beside Send or Stop with no hidden-Steer gap. When content
   arrives, Attach and the primary action keep their slots while Steer enters to the
-  primary action's left (shifting the menu left only when inline Steer appears).
+  primary action's left (shifting the menu left only when inline Steer appears). Steer
+  draws as a steering wheel at the attach clip's and Send plane's own size, so the row
+  reads as one set of glyphs; its word follows them at the same rung.
   Focus, including session-opening
   autofocus, never grows the empty card; typing or another content contribution expands
   it on the spatial recipe (§5). Clearing while focused keeps that expanded shape stable,
@@ -225,26 +242,26 @@ losing the conversation that made the evidence relevant.
   hides inline Steer; Session actions keeps queue draining available whenever
   inline Steer is unavailable. A focused clear preserves the
   existing control geometry. Where the 559px pane-width compression rung
-  hides Send and Stop's words, their glyphs and accessible names remain.
+  hides Send, Stop and Steer's words, their glyphs and accessible names remain.
   At container widths up to 340px, the card yields its inline padding and column
   gap in every state; the field's own text inset remains, leaving half the card
   for writing beside three tap targets without moving them when content arrives.
-  A phone's resting composer is one line too. Content expands the editor without adding
-  model, effort, status or activity controls. This phone treatment also holds
-  on a primary-touch landscape viewport up to 1000px wide and 700px tall, including the
-  Duo's 951×669pt inner display, even though that width uses the desktop shell. A
-  fine-pointer desktop card under 620px keeps the stacked control row and the folded
-  one-line field. At the 466px Duo cover width the control row tightens; drafts,
-  attachments, and question/approval docks keep their writing and response space. The
-  four activity categories stay in the app's Overview tabs. The
+  A narrow phone's resting composer is a compact one-line pill (Attach, field,
+  Session actions, Send or Stop) and expands on tap/focus or content to reveal
+  Model and reasoning effort below the editor so either can be changed before
+  typing. Duo inner displays (669×951 portrait, 951×669 landscape) and tablets
+  (>= 600px wide and >= 600px tall) keep the same one-line folded chrome ladder
+  as desktop: below 620px card width the resting row drops its effort readout
+  before the model label yields, and editor focus returns the dropped effort
+  readout in place without resizing the row; only content (a draft, an
+  attachment) stacks the card. At the 466px Duo cover width the resting pill
+  drops its block padding and field gap (`promptcard.module.css`'s 440–500px
+  portrait query, with the matching dock gap in `composer.module.css`), and
+  focus or content expands the card to expose Model and reasoning effort while
+  keeping persistent controls anchored at zero bottom padding and zero Attach
+  inset. The four activity categories stay in the app's Overview tabs. The
   OS-owned Duo system rail is not a public customization surface, so no counters move
-  there. The 466px cover treatment is a fit pass on that existing session screen, not
-  a new mode: content, controls and workflow stay, and an empty folded card gives
-  its block padding and field gap back to the transcript regardless of focus
-  (`promptcard.module.css`'s 440–500px portrait query, with the matching dock gap
-  in `composer.module.css`). Every Duo card keeps zero bottom padding and a zero
-  Attach inset, so persistent controls do not move when content expands the card.
-  The Overview underline tabs meet the 44px `--tap-min` floor.
+  there. The Overview underline tabs meet the 44px `--tap-min` floor.
 - **Let the lowest footer own the safe area.** A pane with a flush `edgeFooter`
   below its padded composer footer gives that edge footer the home-indicator band
   at every width. The composer footer keeps only its ordinary `--space-3` gap, so a
@@ -267,8 +284,18 @@ losing the conversation that made the evidence relevant.
   intended session, preferring the originating pane. Desktop remains nonmodal. Existing
   standalone Details views and the `/tasks` pane toggle retain their behavior.
 - **Keep inspection readable at larger text sizes.** Desktop Overview defaults to 320px
-  wide and is user-resizable (`280–640px`, clamped against narrow desktop viewports)
+  wide and is user-resizable (`280–640px` on fine pointers, `340–640px` on coarse pointers
+  so all six 44px-tap-floor tabs fit without clipping, clamped against narrow desktop
+  viewports and reserving a `460px` center workspace floor beside an open Sessions rail)
   from its left edge using the same edge-resize separator contract as the Sessions rail.
+  When the viewport cannot fit both sidebars beside that `460px` center floor (for example
+  a widened rail at `1024px` or a `920px` desktop window), the left Sessions rail yields
+  transiently in memory without mutating the persisted `sidebarHidden` preference, returning
+  automatically when Overview closes or the window widens; explicitly showing the sidebar
+  (`Show sidebar` or `⌘B`) while yielded closes Overview and restores the rail. Its desktop
+  top chrome row places Hide Overview on the leading inner seam with its bottom rule aligned
+  with `PaneScaffold`'s header rule, and places the wrapping scope breadcrumb directly below
+  that row.
   Both desktop and mobile use one shared `Tabs` underline tablist with six
   two-level headings (About, Links, Agents, Jobs, Watches, Tasks: label on top,
   count underneath; About stays a single centered label) without wrapping onto
@@ -326,8 +353,11 @@ renderer rather than becoming a second prose summary.
 
 **Group routine work by spacing and alignment.** Leave the page visible between calls,
 with no card or vertical line around the run. A prose or notification row breaks the
-run. Intent groups and calls inside a turn share their [row insets](../../cmd/evener-hub/frontend/src/styles/surface.module.css)
-on desktop and phone.
+run. Keep the action divider even for a single call. Its hairline header has 2px of
+vertical padding per edge, and its open body starts at the header's bottom. A collapsed
+Thought takes only the space its disclosure needs. On narrow screens and coarse pointers,
+each disclosure and separate Open control owns at least 44px in the layout, including Open
+on a wrapped summary's last line. Let larger text and expanded evidence grow the row.
 
 Keep each kind icon at the head of its row. A failed call gets a quiet `--surface-1`
 band and its failure glyph even while collapsed. Opening evidence reveals it directly
@@ -451,8 +481,8 @@ not establish reading comfort or usability. The accessibility gaps in §8 remain
 ## 1. Direction (the design law)
 
 **Reading before chrome.** Cool neutral paper/ink with one indigo signature, not sepia
-decoration, with the rail one
-visible step from the page. Dark remains the
+decoration, the sidebars seated on the page itself with their split carried by a hairline
+and a soft cast. Dark remains the
 default; `system`, `light`, and `dark` preferences keep their existing behavior. A page is
 flat, a field is visibly editable, an object the reader acts on is a rounded surface with a
 quiet lift, and a floating layer retains a boundary and depth. Use whitespace, aligned
@@ -519,11 +549,16 @@ wordmark never truncates: the row is sized to fit at the 200px sidebar minimum, 
 mark's gap to the wordmark tightens. No rule closes the header: it
 shares the rail's one surface with the tree, and the first section's eyebrow does the
 dividing. The rail names the product once; it does not also print the hub's advertised
-server name, which is the constant `evener-hub` on every hub. The phone drawer uses its
-Sheet header instead of the brand row.
+server name, which is the constant `evener-hub` on every hub. Whenever the docked rail or tablet board is hidden, the shared decorative `EvenerMark`
+tile stays anchored at the same far top-left corner (`x = 16px`, row 1) ahead of
+navigation controls: leading `Show sidebar` in the desktop/wide-tablet collapsed chip
+(`--collapsed-rail-inset` widens horizontally while keeping the header band at
+`--collapsed-chip-inset`), leading the top bar in `StackHost` and native iPhone
+`SessionHeader` (fading with the title while the reading bar collapses), and leading the
+Sessions drawer's top row via `Sheet`'s `headerLeading` prop (or the compact brand strip
+on edge-gutter Duo drawers) instead of sitting beside the filter input.
 
-**Rail rows.** Compact rows sit one `--space-2` in from both rail edges, so a row is a rounded
-pill (`--radius-control`) rather than an edge-to-edge band. Hover is the `--hover-1` wash
+**Rail rows.** Compact rows sit one `--space-2` in from both rail edges and use `--radius-control` corners. Hover is the `--hover-1` wash
 and a press is `--hover-2`. The selected row, the session the workspace is showing, lifts
 onto `--surface-1` with `--shadow-card-ringed` and semibold ink, the one selected-row
 recipe `Tree` and `ListRow` share. `Tree` owns the inset, all three states, the press and
@@ -582,23 +617,26 @@ selected row. A pending question shows its own words when supplied and falls bac
 the attention label otherwise. The title and reason share one control: tap either line
 to open the session, or hold either line to reveal the full name and context.
 
-The rail's New-session control is the session list's floating action across desktop, tablet,
-and mobile: an icon-only `IconButton variant="primary"` (a plus glyph named `"New session"`)
-in a right-aligned, pointer-pass-through row pinned sticky to the scroll owner's
-bottom-right corner, so it holds its place while rows scroll beneath it and reserves its own
-in-flow row below the final section at maximum scroll. The row rests at that same bottom
-corner on short lists instead of parking mid-list: the rail scroll body is a column that
-hands free space to the row (`margin-top: auto`), the parent-scroll rail fills its host
-(`min-height: 100%`), and the mobile drawer's sheet body stretches to the panel's bottom.
-The pinned offset clears the home-indicator band with `--dock-clearance` (`0px` on desktop).
-On iPad, New session lines up with Send or Stop in the focused bottom-docked conversation.
+The rail's New-session control (`RailCreateButton`) is an icon-only `IconButton variant="primary"`
+(`size="md"`, a plus glyph named `"New session"`) rendered as a sticky floating action button
+over the bottom-right corner of the session list (`.newSessionRow` as the last child of `.body`)
+across desktop, tablet split, and non-gutter mobile web drawers, so the list keeps full vertical
+height without an external footer bar while in-flow end placement lets the final session row
+scroll clear above the button at maximum scroll. The strip stays pointer-transparent except over
+the button itself, pads clear of `--dock-clearance` (`0px` on desktop), and on tablet split
+(`--composer-action-inset`) and wide iPad (`body[data-docked-composer-action]`) aligns vertically
+with Send or Stop in the focused bottom-docked conversation while preserving native iPhone
+`createButton` glass frame reporting via `useIPhoneCreateButton`. On Duo single-pane edge-gutter
+hosts (Home Screen PWA safe edge and native `EdgeSessionToolbar`), New session moves into the top
+slot of the open drawer's edge gutter and suppresses `.newSessionRow` via `RailCreateActionProvider`.
 The session status bar stays below the composer, including when its controls wrap.
 Sessions and Overview use the leading and trailing sidebar symbols across platforms.
 The controls size their glyphs for compact desktop toolbars and larger touch targets.
-It is the list's primary verb, one ladder step above the rows it floats over; the task
-surface still keeps at most one filled primary of its own, and `scripts/shellguard`
-(`run.mjs`'s `railNewSession`/`primaryButtons` probes) fails if the floating action loses
-its primary treatment or the shell route shows two filled primaries outside it.
+It is the list's primary verb, one ladder step above the rows; the task surface still keeps at
+most one filled primary of its own, and `scripts/shellguard` (`run.mjs`'s `railNewSession`,
+`primaryButtons`, and floating FAB end-clearance probes) fails if the action loses its primary
+treatment, moves into an external drawer footer, leaves the final row covered at max scroll, or
+the shell route shows two filled primaries outside it.
 
 The archived section keeps its existing grouping (archived projects, then per-project
 archived lists) and loads automatically as you reach it: an archived overflow row that
@@ -642,7 +680,7 @@ web's custom properties, and `@evener/appwire-client/palette` for the values the
 | Role | Dark | Light |
 |---|---|---|
 | Page `--surface-0` | `#111214` | `#F6F7F9` |
-| Wells/rail `--surface-canvas` | `#16181C` | `#EEF0F3` |
+| Wells `--surface-canvas` | `#16181C` | `#EEF0F3` |
 | Evidence/structural fill `--surface-1` | `#1D2025` | `#FFFFFF` |
 | Floating layer `--surface-2` | `#1D2025` | `#FFFFFF` |
 | Evidence inset `--surface-inset` | `#191C21` | `#F2F4F7` |
@@ -653,10 +691,11 @@ web's custom properties, and `@evener/appwire-client/palette` for the values the
 | Accent `--accent` | `#8A96FF` | `#4F5BF5` |
 | Accent as text `--accent-ink` | `#96A1FF` | `#3A44D6` |
 | On a solid accent fill `--on-accent` | `#111214` | `#FFFFFF` |
+| Theme-invariant accent fill `--accent-fill` | `#4F5BF5` | `#4F5BF5` |
+| White ink on `--accent-fill` `--on-fill` | `#FFFFFF` | `#FFFFFF` |
 
 PaneScaffold shares the page ground. `Card`, the prompt card and the
-selected rail row sit on `--surface-1`, one step up from the page and two from the rail's
-canvas. Evidence and overlays still have their own grounds. Fine borders are structure,
+selected rail row sit on `--surface-1`, one step up from the page. Evidence and overlays still have their own grounds. Fine borders are structure,
 not text. Low ink clears 4.5:1 on page and evidence surfaces: dark 7.20/6.56, light 5.72/6.14.
 Readable secondary metadata uses medium ink; low ink stays placeholders, disabled and timestamps.
 
@@ -669,10 +708,13 @@ The tests compute every semantic pairing, including each hue's own wash, at ≥4
 Accent is the brand indigo. It carries focus, selection, links and the one primary action:
 the filled primary `Button` (which is also the composer's Send) and the agent's
 `SpeakerAvatar` tile are solid `--accent` with `--on-accent` content. `--on-accent` is the
-only ink that may sit on a solid accent fill; it turns with the theme because the accent
+only ink that may sit on a solid `--accent` fill; it turns with the theme because `--accent`
 does (white on the deep light indigo, the dark page ground on the pale dark one) and the
 contract holds the pair to ≥4.5:1 (light 5.06, dark 7.04) and the fill to ≥3:1 against the
-page, well and evidence grounds. The primary's hover and pressed fills mix the accent toward
+page, well and evidence grounds. Where a filled accent surface stays white-on-indigo in
+both themes (delivered user message bubbles on both clients, and filled native actions), it
+uses `--accent-fill` (`#4F5BF5`) with `--on-fill` (`#FFFFFF`), clearing 5.06:1 text contrast
+and ≥3:1 surface separation in both light and dark themes. The primary's hover and pressed fills mix the accent toward
 `--ink-hi`, which is away from `--on-accent` in both themes, so each state gains contrast.
 Tooltips retain their inverted mini-palette. ANSI roles and values are unchanged.
 
@@ -684,10 +726,16 @@ theme is applied, `applyTheme` rewrites the meta to the active page ground so li
 browser chrome does not stay dark.
 
 The neutral grounds are the cool-neutral ruling, not a preference: no warm or beige ground
-may replace them. The accent is the one chromatic signature laid over them. The rail stays
-one visible step from the page (`--surface-canvas` over
-`--surface-0`). Delivered user and agent messages share the page ground; the speaker
-row identifies the voice. Keep the dashed accent edge for a message awaiting delivery.
+may replace them. The accent is the one chromatic signature laid over them. The rail and
+the Overview sidebar share the page's `--surface-0`; their split from it is the 1px `--edge`
+hairline plus the one-sided `--shadow-rail`/`--shadow-overview` casts, and `--surface-canvas`
+belongs to wells (the dock tab strip and its inactive tabs, status bar pills, the
+segmented-control track, diagram and preview wells). Delivered agent messages share the page
+ground, while delivered user messages sit in a `fit-content` rounded `--accent-fill` bubble
+with `--on-fill` white text (`--radius-chip` toward the avatar, `--radius-pane` on the other
+three corners) in both light and dark themes; non-user `UserMessageView` callers (`delegate_send`)
+and dashed provisional pending rows keep neutral surfaces. Keep the dashed accent edge for a
+message awaiting delivery.
 `token-contract.test.ts`, `pwa-manifest-colors.test.ts`, `prefs.test.ts` and the
 `zscn-theme-flip-dark-surface` layoutguard case pin the palette; change them together
 with the tokens, never one at a time.
@@ -770,19 +818,26 @@ arithmetic on `--space-1`.
 `--field-seat-size` (32px) sizes the field seat, the rounded `--field` square a glyph
 sits on: a summary tile's leading box. It is one recipe in `styles/surface.module.css`.
 
-The radius ladder has five steps, and each has named users:
+Button shape follows its content across the website, Home Screen app and native app.
+An icon alone sits in a circle. A label, with or without an icon, sits in a capsule.
+The resting fill, pressed feedback and focus ring follow the same outline. This
+includes **Needs you**, **Latest**, counters and the actions in a notice.
+Phone windows center short confirmations below the toolbar in the usable pane,
+including on the Duo inner display in landscape. The composer and its Send or
+Stop button stay clear while the keyboard is open. Desktop windows put notices
+in the lower right. Native notices with an action give its label a separate capsule.
 
 | Token | Value | Used by |
 |---|---|---|
-| `--radius-chip` | 6px | keycaps, small inline tags, tight inner corners such as a tab's close button |
-| `--radius-control` | 8px | buttons, fields, rail and tree rows, dock tabs, menu items, tooltips, icon seats, an inset band inside a card |
-| `--radius-pane` | 12px | `Card`, code and diff blocks, menus, dialogs, popovers, toasts, hover cards, grouped phone lists |
-| `--radius-panel` | 16px | the largest surfaces: the prompt card, the notes panel's lower corners, the bottom sheet's top corners |
-| `--radius-pill` | 999px | control geometry only — chips, badges, count pills, switch, meter and segmented-control tracks, round avatars. Never a surface shape: surfaces take the ladder (`--radius-control` for controls and small chrome, `--radius-pane` for floating chrome one step above the buttons inside it, `--radius-panel` for cards). |
+| `--radius-chip` | 6px | keycaps, small inline tags, tight inner corners |
+| `--radius-control` | 8px | fields, rail and tree rows, dock tabs, menu items, tooltips, icon seats |
+| `--radius-pane` | 12px | cards, code, diff blocks, menus, dialogs, popovers, hover cards, grouped phone lists |
+| `--radius-panel` | 16px | prompt cards, the notes panel's lower corners and the bottom sheet's top corners |
+| `--radius-toast` | 22px | transient notices on web and native. A short message fits a 44-point capsule. Longer text wraps while the corners keep their radius. |
+| `--radius-pill` | 999px | action buttons, toolbar groups, chips, badges, count pills, switch and meter tracks, segmented controls, round avatars |
 
 A surface nested in another takes the next step down, so the two arcs stay concentric:
-a `--radius-control` button one `--space-2` inside the `--radius-panel` prompt card, a
-`--radius-control` option row inside the `--radius-pane` question frame. The page
+for example, a `--radius-control` option row inside the `--radius-pane` question frame. The page
 frame is not on the ladder: PaneScaffold, tables and side sheets are square, and a bottom
 sheet rounds only its top corners, on the panel step. Existing widget
 dimensions and touch targets do not depend on the radius.
@@ -791,12 +846,11 @@ clear of, `max(0px, env(safe-area-inset-bottom) - var(--keyboard-inset, 0px))`:
 0 off a phone, and it yields as the on-screen keyboard rises so a dock spends
 the band once rather than padding under it.
 
-**Vertical rhythm** is four named steps over that same grid, so the transcript has a vocabulary
-for how far apart two things sit: `--rhythm-line` (4px, inside one item, an intent line above
-its call), `--rhythm-item` (8px, between items in a run of tool calls), `--rhythm-group` (16px,
-between a run and the next speaker header, and above a turn footer) and `--rhythm-exchange`
-(24px, above a user message). `src/styles/rhythm.test.ts` pins each step to the site that names
-it.
+**Transcript rhythm** is four named steps over that same grid: `--rhythm-line` (2px, inside
+one item), `--rhythm-item` (4px, between related items), `--rhythm-group` (8px, at a group
+boundary) and `--rhythm-exchange` (16px, before a new exchange). These are gaps, not control
+heights. `src/styles/rhythm.test.ts` checks where the steps are used, and the
+`transcript-spacing` browser guard measures the messages and the bars in `/dev/type`.
 
 **`--session-measure` is the app's one reading measure**: 44rem (704px; actual character count depends on the face and preference), declared on `<body>` and raised to 64rem under
 `<body data-transcript-measure="wide">`. Settings → Theme → Transcript width is what writes that
@@ -841,7 +895,8 @@ paints outside that box, from clipping. `global.css` owns the one rule, and toke
 every positive outline-offset in the tree against it.
 
 **Stacking order** — The app's own z-index values are tokenized to keep stacking context
-predictable. The ladder: `--z-raised` (1, local resize handles/overlay controls within a pane),
+predictable. The ladder: `--z-raised` (1, local resize handles/overlay controls within a pane,
+and the docked sidebars' casts above the workspace),
 `--z-sticky-bar` (20, pane-level pinned bars), `--z-dialog` (1000, modal dialogs + scrim),
 `--z-menu` (1020, menus, popovers, anchored floats), `--z-tooltip` (1030, tooltips beat menus),
 `--z-toast` (1040, tops the app's own ladder). Raw z-index integers are contract-banned; see §4.
@@ -849,7 +904,8 @@ dockview's stylesheet sits outside the ladder: its drag overlay is 999 (`--z-dia
 clears it deliberately) and its drop-target container is 9999, which sits above everything for
 the duration of a dock drag.
 
-**Elevation** — depth is quiet and has three steps plus a focus halo. Each shadow token is
+**Elevation** — depth is quiet and has three steps plus the docked sidebars' casts and a
+focus halo. Each shadow token is
 declared in both theme blocks, because the shadow ink differs by theme.
 
 | Token | Value (light / dark shadow ink) | Used by |
@@ -857,6 +913,8 @@ declared in both theme blocks, because the shadow ink differs by theme.
 | `--shadow-card` | `0 1px 2px` at 6% ink / 35% black | outlined `Card`, a provisional message awaiting delivery, raised segmented-control thumb, secondary buttons, summary tiles, grouped phone lists |
 | `--shadow-card-ringed` | a 1px `--edge` ring plus `--shadow-card` | a raised surface with no border of its own, so the ring costs no box size: the flat `Card`, the selected row (rail and settings nav), the active dock tab |
 | `--shadow-raised` | `--shadow-card` plus a wide soft ambient, `0 8px 24px` at 6% ink / 40% black | the one surface a pane is about: the prompt card (the session composer and the New session task card) |
+| `--shadow-rail` | one-sided `8px 0 24px -12px` at 6% ink / 40% black | the docked Sessions rail's cast onto the page it overlays |
+| `--shadow-overview` | the left-pointing mirror, `-8px 0 24px -12px` | the docked Overview sidebar's cast onto the page it overlays |
 | `--shadow-overlay` | a 1px `--edge` ring plus `0 12px 40px` | floating layers: menus, popovers, toasts, dialogs, sheets, hover cards, floating dock groups |
 | `--focus-halo` | `0 0 0 4px var(--accent-bg)` | under the prompt card's accent hairline while focus is inside it |
 
@@ -915,11 +973,11 @@ during implementation (noted inline); this table is the one to trust.
 | **Loader** | `{label?; rail?; startedAt?; now?}` | Indeterminate-wait indicator (pixel grid + mm:ss elapsed); prop-driven like Cadence, no internal timers. Its animation is the sanctioned exception for user-initiated waits — never agent liveness — and lives entirely inside the reduced-motion gate. `rail` seats the grid in the transcript's icon-rail slot (the content-free "Thinking…" row's status glyph). Ported from Beautiful UI's Loading State. |
 | **ContextCard** | `{source; snippet; meta?; href?}` | Retrieved-knowledge chunk: inset card, ToolIcon source glyph, 3-line snippet clamp; renders as a link when `href` given. Ported from Beautiful UI's Context Cards. |
 | **Card** | `{children: ReactNode; variant?: "flat"\|"outlined"; tone?: "neutral"\|"attention"} & Omit<HTMLAttributes<HTMLDivElement>, "children"\|"className"\|"style">` | `variant="flat"` (default) is the roomy rounded surface for a section of a page: `--surface-1`, `--radius-pane`, `--space-4` padding, and `--shadow-card-ringed`, whose 1px `--edge` ring is drawn in the shadow, so the edge costs no box size. `variant="outlined"` is the same surface with a real border and tighter padding for a block inside a denser flow (an `ask_user` question in the transcript, a pending AskDock batch, the spawn form's access tile and its plugin and advanced-options panels, the marketplace add form, the provider-connection review summary): 1px `--edge`, `--radius-pane`, `--surface-1`, `--shadow-card`, `--space-3` padding. Pending AskDock batches use this neutral frame with a small `StatusDot` needs-you cue rather than an amber envelope. `tone="attention"` is the "a human is needed right now" envelope (a parked sandbox approval): the outlined geometry without the lift, in `color-mix(--attention 24%, --surface-1)` over a `color-mix(--attention 55%, --edge)` edge, mixed past the `--attention-bg/-edge` token defaults because those barely tint dark's `--surface-1`; it ignores `variant`. Card is on the token-contract `SEMANTIC_USE_ALLOWLIST` for that tone. Spreads native attributes (`role`, `aria-*`, `data-*`, `id`, `tabIndex`, key handlers) onto its `<div>` before `className`, so a caller can make the card a labelled group with a shared keybinding; `className`/`style` are not accepted. Layout of the children (a flex column and its gap) is the caller's, on an inner element. Passive: no focus ring of its own. |
-| **PromptCard** | `{field: ReactNode; leading?: ReactNode; actions?: ReactNode; folded?: boolean; foldedCompact?: boolean; controlsTestId?; "data-testid"?; hidden?: boolean}` | The app's one prompt surface — the session composer and the spawn form both render it: a `--radius-panel` `--surface-1` card with a 1px `--edge` border and `--shadow-raised`, holding `field` (a `seamless` autoGrow Textarea) over a control row (`leading` slot, spacer, `actions` cluster). Padding is `--space-3` above the field and `--space-2` at the sides and bottom, with a `--space-2` gap to the control row, so the row's `--radius-control` buttons sit concentric with the card's corner; the field adds its own `--space-2` inline inset, and the folded one-line card takes `--space-2` above and below. The card owns the border, padding and the `:focus-within` ring (the accent hairline with `--focus-halo` under it), so the field inside must draw neither; no state, no opinion about verbs. `folded` puts the field and control row on one line when the card is at least 620px wide and animates the height between the folded and stacked shapes; a narrower card keeps the stacked shape. `foldedCompact` lets a caller that knows its control row is compact use the one-line shape below that threshold (the phone's menu-only resting row). `hidden` also makes the card `inert`. |
+| **PromptCard** | `{field: ReactNode; leading?: ReactNode; actions?: ReactNode; folded?: boolean; foldedCompact?: boolean; controlsTestId?; "data-testid"?; hidden?: boolean}` | The app's one prompt surface — the session composer and the spawn form both render it: a `--radius-panel` `--surface-1` card with a 1px `--edge` border and `--shadow-raised`, holding `field` (a `seamless` autoGrow Textarea) over a control row (`leading` slot, spacer, `actions` cluster). Padding is `--space-3` above the field and `--space-2` at the sides and bottom, with a `--space-2` gap to the control row, with circular icon buttons and capsule labels. The field adds its own `--space-2` inline inset, and the folded one-line card takes `--space-2` above and below. The card owns the border, padding and the `:focus-within` ring (the accent hairline with `--focus-halo` under it), so the field inside must draw neither; no state, no opinion about verbs. The card clips its own overflow, so slot content stays inside its rounded box; anchored popovers mount outside it, as both callers' slash menus do. `folded` puts the field and control row on one line at every card width and animates the height between the folded and stacked shapes; only engaged content (a draft, an attachment) stacks it — width pressure compresses the row instead, and the status row's ladder owns what drops. `foldedCompact` lets a caller that knows its control row is compact use the one-line shape's compact variant (the phone's menu-only resting row). `hidden` also makes the card `inert`. |
 | **Input** | `{value: string; onChange; placeholder?; disabled?; required?; autoComplete?; type?: "text"\|"password"\|"email"\|"search"\|"number"\|"tel"\|"url"; id?; name?; "aria-label"?; "aria-describedby"?}` | Controlled only; labeling is the consumer's job via `<label htmlFor>`. `aria-label` names a field with no visible label (the settings filter, an env-add row) in place of a hand-made visually-hidden `<label>`. |
 | **Textarea** | `{value: string; onChange; placeholder?; disabled?; autoGrow?: boolean; rows?; minLines?; id?; name?; onKeyDown?; onFocus?; onBlur?; onPaste?; "aria-label"?; seamless?: boolean; monospace?: boolean}` | `forwardRef<HTMLTextAreaElement>`. `autoGrow` measures the rendered `scrollHeight` after each value change (so wrapped lines grow it too), clamped to half the viewport height. `minLines` sets the resting height in lines. `seamless` drops the field's own box and focus ring for a card that draws one (PromptCard), which must then own the focus affordance. `monospace` sets the mono face for text edited as code or config (the AGENTS.md editor, a credential's JSON); only the face changes, so the field keeps its control-size floor on phones. |
 | **Select** | `{value: string; onChange; options: {value; label; disabled?: boolean}[]; disabled?; id?; name?}` | Native `<select>`, restyled — no custom listbox (the richer pickers, PathField and ModelCatalog, own their own floating panels). A `disabled` option is listed but cannot be picked; say why in its `label`, since a native option has room for nothing else. |
-| **SegmentedControl** | `{label: string; hideLabel?: boolean; value: T; options: readonly {value: T; label; detail?; accessibleLabel?; disabled?}[]; onChange(value: T); disabled?; size?: "sm"\|"md"; fullWidth?; id?; "aria-describedby"?}` (`T extends string`) | Two-to-six concise choices; horizontal radiogroup of native buttons with roving focus, `md` default, and optional full-width track. The track is a sunken `--surface-canvas` pill; the chosen option is a raised `--surface-1` thumb with a `--edge` hairline and `--shadow-card`, a neutral selected state. `hideLabel` drops the visible label and names the group with `aria-label` instead. An option's `detail` is a second, quieter line (`--font-size-caption`, `--ink-mid`, tabular figures, regular weight) under its label; when any option has one the whole control is stacked: the track takes `--radius-pane`, each option is a content-height two-row column with a concentric inner radius (the track's minus its padding and border), and the fixed `sm`/`md` block size no longer applies. In the stacked shape the label takes `--font-size-caption` and the detail takes the same size capped at the unscaled caption size (12px), so a count such as `100/100` stays whole in one of five equal columns on a 320px sidebar at every font-size setting. The chosen thumb travels between options as the Move recipe (recipe 6 in [motion.md](motion.md)). Options without a detail centre their label in the same height. `accessibleLabel` still names the option. |
+| **SegmentedControl** | `{label: string; hideLabel?: boolean; value: T; options: readonly {value: T; label; detail?; accessibleLabel?; disabled?}[]; onChange(value: T); disabled?; size?: "sm"\|"md"; fullWidth?; id?; "aria-describedby"?}` (`T extends string`) | Two-to-six concise choices; horizontal radiogroup of native buttons with roving focus, `md` default, and optional full-width track. The track is a sunken `--surface-canvas` pill; the chosen option is a raised `--surface-1` thumb with a `--edge` hairline and `--shadow-card`, a neutral selected state. `hideLabel` drops the visible label and names the group with `aria-label` instead. An option's `detail` is a second, quieter line (`--font-size-caption`, `--ink-mid`, tabular figures, regular weight) under its label; when any option has one the whole control is stacked: the track and thumb retain their capsule ends, each option is a content-height two-row column, and the fixed `sm`/`md` block size no longer applies. In the stacked shape the label takes `--font-size-caption` and the detail takes the same size capped at the unscaled caption size (12px), so a count such as `100/100` stays whole in one of five equal columns on a 320px sidebar at every font-size setting. The chosen thumb travels between options as the Move recipe (recipe 6 in [motion.md](motion.md)). Options without a detail centre their label in the same height. `accessibleLabel` still names the option. |
 | **RadioGroup** | `{label: string; value: string; onChange(value: string); options: {value; label; accessibleLabel?; disabled?}[]; disabled?; description?: ReactNode}` | Custom `role="radio"` buttons under an always-visible legend that names the group (required). `description` is help text set under the options and wired to the radiogroup via `aria-describedby`. Roving tabindex keeps the group one Tab stop; arrow keys move focus AND check, wrapping and skipping disabled options (the APG radiogroup bindings, unlike Menu/Tree's move-then-Enter); Home/End jump to the ends. |
 | **Disclosure** | `{summary: ReactNode; children: ReactNode; variant?: "default"\|"quiet"\|"rule"; disabled?; "data-testid"?} & ({id: string; defaultOpen?; ignoreBaseline?: boolean; open?: never; onOpenChange?: never} \| {open: boolean; onOpenChange(open: boolean); id?: never; defaultOpen?: never; ignoreBaseline?: never})` | Native `<details>/<summary>` with persistent store-backed or controlled state; the body mounts only while open. Every variant's summary draws the token focus ring inset (`outline-offset: -2px`), so flush rows inside a clipping scroll port keep all four sides. `variant` is reported as `data-variant` on the `<details>`. `variant="quiet"` drops the hover fill, the open-state wash and the summary's inline inset, so the chevron and summary text sit in the content column with the body below; the focus ring stays. Every transcript row uses it except action groups. `variant="rule"` renders the summary as an italic caption centred between two `--edge` hairlines that span the column, with no chevron, hover fill or open wash; the summary stays a keyboard-operable `<summary>` with the token focus ring. Use it to group a run of transcript actions under a quiet divider caption (TurnBlock's "N actions" intent group); keep the caption short, since it is the only affordance. A store-backed click flips the state the reader sees, so it also closes a row the transcript's expand-all baseline is holding open. `ignoreBaseline` keeps a row on `defaultOpen` through expand-all/collapse-all while a reader's click still wins (shared-notes snapshots, steering and memory dividers). Icons and transcript glyphs go inside `summary`. Interactive controls never go there: put them in the body or beside the disclosure. Disabled summaries are inert, removed from the tab order, and attenuated without dimming an open body. |
 | **Switch** | `{checked: boolean; onChange: (checked: boolean) => void; pending?; disabled?; label: string; description?: ReactNode}` | `role="switch"` on a real `<button>`, not a styled checkbox; the off track is `--field` with a 1px `--edge-strong` edge so it reads on the page ground in both themes, and the on track is solid `--accent` under an `--on-accent` thumb; `label` is required and always-visible, wired via `aria-labelledby`. `description` is secondary text set under the label (aligned with it, not the track, at every control width) and wired via `aria-describedby`; it is not a click target. `pending` (the switch's own activation started the work) is an `aria-disabled` refusal that keeps focus on the switch; `disabled` is the native attribute, inert and out of the tab order. |
@@ -934,7 +992,7 @@ during implementation (noted inline); this table is the one to trust.
 | **Popover** | `{open; onClose; trigger: ReactElement; children; autoFocus? (true); closeOnScroll? (true); stretchTrigger? (false); "data-testid"?}` | The shared floating panel: `trigger` renders in flow and anchors a panel portaled to `document.body` at a fixed position (flip-then-clamp, shared with Menu), so opening never reflows the page. Outside click, Escape, and (unless `closeOnScroll={false}`) scroll or resize call `onClose`; toggling from the trigger is the caller's job. `autoFocus={false}` keeps focus in an anchoring input (the combobox pattern). |
 | **Dialog** | `{open; onClose; title; children; footer?; size?: "default"\|"large"}` | Modal: centered, enters and leaves on the Float recipe (§5), Escape/scrim-click close, trapped + restored focus. Shares its whole contract with Sheet via the internal `OverlayPanel`. `size="large"` fills almost the whole viewport for lightbox-style content. |
 | **ConfirmDialog** | `{open; title; children; confirmLabel: string; cancelLabel? ("Cancel"); destructive? (true); busy? (false); onConfirm(); onCancel()}` | A Dialog pre-composed for "every destructive action confirms": body copy plus a Cancel / confirm-verb footer, danger-toned unless `destructive={false}` (a consequential but non-destructive action like Install). Controlled — key `open` off one "what's pending" state. Escape and scrim-click call `onCancel`, never `onConfirm`; `busy` disables both buttons against a double submit. |
-| **Sheet** | `{side?: "right"\|"bottom"\|"left"; size?: "standard"\|"wide"; open; onClose; title; headerActions?: ReactNode; children; footer?; panelClassName?; bodyClassName?}` | Same contract as Dialog (shared `OverlayPanel`); edge geometry and the Slide recipe place and animate it. Optional `headerActions` groups controls with the labelled title, followed by Close in visual and tab order. Without actions, Close keeps its top-right position and comes last in the DOM, so focus can enter the body first. `bodyClassName` lands on the sheet's own body element, which is how the sessions drawer renders the Rail flush inside the sheet instead of as a bordered box nested in a bordered box. `side="bottom"` dismisses on a downward swipe from the grab pill, the header, or an unscrolled body: the panel follows the finger and the scrim fades with it; a drag past 35% of the panel's height (capped at 160px) or a fast flick (velocity measured over the last 100ms, discarded when the finger rests 80ms before lifting) projected 200ms ahead calls `onClose`, and the slide out continues from the dragged position; a shorter drag snaps back on the spatial exit budget, instantly under reduced motion. A drag never starts on an interactive control (a range, textarea, select or contenteditable in the body, a button or link in the header), and a touch that starts in a scrolled body or nested scroller, or within 180ms of the sheet's last scroll, stays a scroll, so scrolling an inner list to its top does not dismiss the sheet. A bottom sheet shows a decorative grab pill (36×4px) above its header on coarse pointers only (`@media (any-pointer: coarse)`); it carries no role or tab stop, so keyboard and assistive-tech readers keep Escape and the close button. The swipe and the pill are behavior of the existing props: no new public prop. `side="left"` and `side="right"` sheets do not swipe. |
+| **Sheet** | `{side?: "right"\|"bottom"\|"left"; size?: "standard"\|"wide"; open; onClose; title; headerActions?: ReactNode; hideHeader?: boolean; dismissControl?: SheetDismissControl; children; footer?; panelClassName?; bodyClassName?}` (`SheetDismissControl` = `{placement?: "trailing"\|"leading"; icon?: ReactNode; label?: string}`, barrel-exported) | Same contract as Dialog (shared `OverlayPanel`); edge geometry and the Slide recipe place and animate it. Optional `headerActions` groups controls with the labelled title, followed by Close in visual and tab order. Without actions, Close keeps its top-right position and comes last in the DOM, so focus can enter the body first. Optional `dismissControl` customizes the header dismiss button (`icon` and `label` apply in either placement and use quiet `md` sizing): when omitted it renders the trailing quiet `xs` `CloseIcon` button named `"Close"`; `placement: "leading"` renders the control at the start of `<header>` before the `<h2>` title (padded `var(--space-2)` so it aligns with `StackHost`'s `.topBar` when `MobilePanel` owns top safe-area clearance, receiving initial focus as the first tabbable header control), keeps `headerActions` at the trailing end, and omits the trailing Close button and `.closeSeat`; explicit `placement: "trailing"` aligns the custom button to the trailing top-bar edge (`var(--space-2)`) after `headerActions` — how the non-gutter phone `Sessions` drawer aligns `SidebarIcon` (`"Hide Sessions"`) with its top-left opener on Welcome/sessions and with its top-right opener on Back-owning panes such as Settings. Optional `hideHeader` omits the visible `<header>`, `headerActions`, and dismiss button when an external edge gutter owns navigation and dismiss controls, while keeping the `<h2>` title visually hidden (via `visuallyhidden.module.css`) and wired to `aria-labelledby` so heading rotor navigation and dialog naming stay intact. `bodyClassName` lands on the sheet's own body element, which is how the sessions drawer renders the Rail flush inside the sheet instead of as a bordered box nested in a bordered box. `side="bottom"` dismisses on a downward swipe from the grab pill, the header, or an unscrolled body: the panel follows the finger and the scrim fades with it; a drag past 35% of the panel's height (capped at 160px) or a fast flick (velocity measured over the last 100ms, discarded when the finger rests 80ms before lifting) projected 200ms ahead calls `onClose`, and the slide out continues from the dragged position; a shorter drag snaps back on the spatial exit budget, instantly under reduced motion. A drag never starts on an interactive control (a range, textarea, select or contenteditable in the body, a button or link in the header), and a touch that starts in a scrolled body or nested scroller, or within 180ms of the sheet's last scroll, stays a scroll, so scrolling an inner list to its top does not dismiss the sheet. A bottom sheet shows a decorative grab pill (36×4px) above its header on coarse pointers only (`@media (any-pointer: coarse)`); it carries no role or tab stop, so keyboard and assistive-tech readers keep Escape and the close button. The swipe and the pill are behavior of `side="bottom"` with no separate swipe prop; `side="left"` and `side="right"` sheets do not swipe. |
 | **FocusScope** | `{trap?: boolean; autoFocus?: boolean (true); children}` | The focus-management primitive Dialog/Sheet/Menu build on: moves focus in on mount, restores on unmount; traps Tab/Shift+Tab when `trap`. `autoFocus={false}` skips both the move-in and the restore, for a popover whose focus must stay in its anchoring input. Does not (yet) set `inert` on anything outside the scope — see §4. |
 | **Tooltip** | `{label: string; children: ReactNode}` | Hover/focus-triggered, 300ms delay, neither triggered on touch (a tap fires both and dismisses neither) and hidden there via CSS. `aria-describedby` wired via `cloneElement` onto a single-element child — works for a native element or any widget that forwards a ref + spreads rest props (Button/IconButton both do, since the fix-wave in §4). |
 | **HoverCard** | `{label: ReactNode; children: ReactNode \| (association) => ReactNode; focusTarget?: () => HTMLElement \| null; longPressEnabled?: boolean; sideAnchor?: () => SideAnchor \| null}` (`HoverCardProps`, barrel-exported) | Rich, non-interactive hover/focus description on the shared floating-bubble lifecycle. Use for structured context that would overload a compact surface; function children place `aria-describedby` on the actual trigger, while `focusTarget` can associate and trigger from an owning composite widget. On a touch device neither hover nor the focus a tap takes reveals it; `longPressEnabled` adds a long press that does, a plain tap activates the trigger's own control, and keyboard or assistive-tech focus still reveals it. `sideAnchor` supplies a caller-measured side placement; without it placement is unchanged. |
@@ -951,7 +1009,7 @@ during implementation (noted inline); this table is the one to trust.
 | **Chevron** | `{direction?: "right"\|"down"\|"left"\|"up" ("right"); size?: number (14)}` | The app's one chevron: every disclosure triangle, tree twisty and dropdown caret draws from it. A square block-level SVG box, so rotating it in CSS cannot overhang its layout box; a fixed direction draws a different path rather than transforming. Decorative, stroke in currentColor. |
 | **ToolIcon** | `{kind: ToolIconKind; size?: number (14); tone?: "alive"\|"attention"\|"danger"}` | The transcript row-kind glyph: one line-art icon per tool family (terminal, file, edit, search, …, with `wrench` for every unregistered or MCP tool), plus `person`/`thought`, the status shapes `check`/`cross`/`alert`/`info`, and two chrome glyphs: `mark`, the evener mark (two level bars) that the rail's brand tile and the agent's SpeakerAvatar both draw, and `shield`, effective access (the New session access tile). They are kinds here so the product mark and the tile glyphs share the family's grid and stroke weight. Same 16-grid stroke grammar and square box as Chevron; single-colour, currentColor. `tone` is for a glyph whose hue IS the state (the activity sidebar's agent and job rows: working, needs you, failed); it is reported as `data-tone` on the `<svg>`. Omitted, the icon inherits the surrounding ink, so a settled row stays in its caller's quiet ink. On the semantic allowlist for its tones. |
 | **SpeakerAvatar** | `{speaker: "user"\|"agent"; size?: number (24)}` | The transcript's round speaker tile at exchange-boundary headers, glyph scaled with the tile. The user wears ToolIcon `person` in `--ink-mid` on a hairline-edged tile. The agent wears ToolIcon `mark`, the evener mark (two level bars, an equals sign), in `--on-accent` on a solid `--accent` tile: the product's own sign, the same glyph the rail header leads with. Decorative (`aria-hidden`) because the header beside it names the speaker in words. |
-| **SendIcon** | none | Send and Start share the upright submit arrow across platforms. The decorative stroke inherits the button's text colour. When the card hides its label, the arrow sits in a round button. |
+| **SendIcon** | none | Send and Start share the paper airplane across platforms. The decorative stroke inherits the button's text colour, and the glyph's shared action-symbol size matches the Steer wheel and the Stop sign beside it. When the card hides its label, the plane sits in a round button. |
 | **VisuallyHidden** | `{children: ReactNode}` | Text for assistive tech only: the accessible name of an icon-only control, or a live-region announcement with no visible twin. Use it instead of a local `.srOnly` recipe. |
 | **InlineNotice** | `{tone?: "neutral"\|"danger"; live?: "status"\|"alert"\|"off"; title?: ReactNode; action?: ReactNode; children: ReactNode} & Omit<HTMLAttributes<HTMLDivElement>, "className"\|"role"\|"title"\|"children">` | In-flow status/hint/error message with no box of its own: message wraps, `action` (Retry, Connect, a dismiss IconButton) holds the trailing edge and drops below on narrow rows; `title` heads a list body (Warnings, plugin errors). Ink follows §2: neutral `--ink-mid` (title `--ink-hi`), danger `--danger-ink` — never the bare hue, never `--ink-hi` for an error. `live` defaults by tone (danger → `role="alert"`, neutral → `role="status"`); `"off"` for a notice inside a region that already announces. `forwardRef` + rest-spread like Button (aria-label, data-testid, `tabIndex={-1}` for focus-on-error). No attention tone: no inline site expresses "a human is needed". On the semantic allowlist for its danger tone. Banner stays the overlay strip for connection state. |
 | **Eyebrow** | `{as?: "div"\|"span"\|"h3"; children: ReactNode}` | The one eyebrow recipe (§2): `--font-size-caption`, `--font-weight-medium`, `--ink-mid`, uppercase, `--tracking-eyebrow`, at most two words, copy sentence-case in source. Titles a group inside a page, never a pane title. `as="h3"` when the label heads a section readers navigate by heading (cheatsheet groups, rail sections); `"span"` inline beside other text (a hover card's kind label). Layout around it (rules, margins, padding in a list) stays the caller's. |
@@ -1224,6 +1282,17 @@ container (`overflow-x: clip`), interruptible at any point, `inert` while exitin
 instant under `prefers-reduced-motion: reduce`. Initial mount and restoration, breakpoint
 crossings, data or reconnect updates, and non-edge content swaps (tab switches, dock pane
 changes, settings sections) change immediately without sliding.
+
+Each desktop docked rail carries its Hide toggle on the inner seam of its own header beside
+the workspace (trailing in the left Sessions rail header, leading in the right Overview's
+top chrome row above its scope breadcrumb) and, once hidden, places its matching quiet `md`
+Show control inside the workspace's top header/tab chrome row at that corner without reserving
+an outer column that squeezes the pane: Show sidebar at top-left for the left rail, Show
+Overview at top-right for the right Overview sidebar. Only the screen-edge top header or
+visible tab strip reserves corner clearance for a collapsed control while pane borders, bodies,
+composers and status bars span full width. The control uses that rail's symbol
+(`sidebar.leading` or `sidebar.trailing`), so the inside toggle and the corner control read as
+the same control.
 
 ---
 
@@ -1571,8 +1640,11 @@ motion exception, the Reasoning placeholder's `Loader` grid, is recorded in
 
 ### Tablet session board
 
-At 768–899px, the Sessions rail replaces the drawer with a full-height board
+At 768–899px when at least 600px tall (and on primary-touch landscape phones up to
+1000×700px that meet that 768×600 floor, such as the Duo's 951×669pt inner display in
+Safari and Home Screen PWA), the Sessions rail replaces the drawer with a full-height board
 beside the conversation. The list scrolls below the header so focused rows stay visible.
+Shorter landscape phones such as 844×390 stay single-pane.
 The board shares the desktop sidebar's saved width, 280px by default, and its
 drag, keyboard and double-click reset controls. The displayed board width is
 at least 256px to fit the header. It leaves at least 392px for the reader, or
@@ -1581,7 +1653,7 @@ and its clear button. The desktop maximum still applies.
 Crossing a viewport boundary does not rewrite the saved width.
 The Board toggle moves from the board header to the conversation header when
 collapsed and keeps keyboard focus. The active conversation stays mounted
-when crossing the tablet floor. At 900px and above the desktop shell owns
+when crossing the tablet floor. At 900px and above (outside primary-touch landscape phones) the desktop shell owns
 the layout, including at 1024px.
 
 Below 700px both speaker rows become a grid rather than a flex row: the avatar
@@ -1590,10 +1662,16 @@ underneath them, instead of being indented into the avatar's column for its
 whole height. Measured before this, agent prose got 260px of a 375px screen,
 28 characters a line.
 
-**The phone drawer has one heading.** The Sheet's Sessions heading labels the dialog
-and shares one row with Settings and Close, in that order. The drawer omits
-the rail's brand row. A nonzero needs-you count and the New session button remain
-in the body. The Rail fills the Sheet body without a second surface or frame
+**The phone drawer has one heading.** On non-gutter phones, the Sheet's `Sessions` heading
+labels the dialog and shares one header row with a leading `Hide Sessions` (`SidebarIcon`,
+`dismissControl` with `placement: "leading"` aligned over the top-bar opener) and trailing
+`Settings` (plus native `Hubs`), with no trailing `Close`; on Duo edge-gutter drawers
+(`hideHeader`), the visible header is omitted while keeping the visually-hidden `<h2>` heading
+wired to `aria-labelledby`, and `Hide Sessions`, `Settings`, and `New session` sit in the edge
+gutter. The drawer omits the rail's brand row. A nonzero needs-you count remains in the body,
+and on non-gutter phones `New session` floats as a sticky action button over the bottom-right of
+the scrollable list (with no external `Sheet` footer bar).
+The Rail fills the Sheet body without a second surface or frame
 (`bodyClassName`, §3). Selecting any session closes the drawer, including the
 session already being read.
 
@@ -1605,8 +1683,9 @@ Hosts, Test runs and Archived sessions follow.
 ## 12. Phone session controls
 
 On session-family panes (`session`, `sessionZoom`, `transcript`), scrolling down
-past the fold (bar height plus the 12px at-top reveal band, floored at 48px)
-trades the solid `StackHost` top bar for floating `--radius-pane` blur capsules
+past the fold (height of the visible bar and collapsed notes summary, plus
+the 12px at-top reveal band, floored at 48px)
+trades the solid `StackHost` top bar for floating `--radius-pill` blur capsules
 over the transcript while fading the title. Scrolling up 8px, reaching the top,
 or changing panes restores the solid bar, with pre-paint scroll compensation so
 content stays put and height changes and elastic overscroll rebounds remain
@@ -1625,30 +1704,43 @@ circular `Meter` ring, Workspace with click-to-copy Directory, Session with one
 `StatusDot` and click-to-copy Session ID, and collapsed Launch settings); saved
 session links live in the dedicated Links tab (Recent or Grouped, filterable,
 hover-underlined labels with hover/focus destination bar and Open beside for
-local files) on both desktop and mobile. Dismissing Overview returns focus to
-the header entry when it still belongs to that session.
+local files) on both desktop and mobile. The overlay's header carries the
+trailing-panel Hide Overview control (while the desktop sidebar places Hide
+Overview on its inner-left seam beside the workspace); on Duo edge-gutter
+layouts (Home Screen PWA and native edge toolbar), the overlay omits its
+in-header Hide Overview control and keeps Overview (`sidebar.trailing`) and
+Sessions (`sidebar.leading`) in the edge rail or native bar. Dismissing
+Overview returns focus to its opener when it still belongs to that session.
 
-The phone composer keeps Attach, Session actions and Send or Stop while
-collapsed or expanded. It announces current work to assistive technology
-without adding a visible row. Model and reasoning effort are session facts in
-Overview; Settings owns the default choices. The desktop header, model and
-effort controls, and pane footer keep their independent behavior.
+On narrow phones (< 600px wide or < 600px tall, including native iPhone and
+the 466×678 Duo exterior cover), the resting composer stays a compact one-line
+pill with Attach, Session actions, and Send or Stop; tapping or focusing the
+editor or entering content expands the card to reveal the Model and reasoning
+effort controls in the status row below the field. Duo inner views (669×951
+portrait and 951×669 landscape) and tablets keep the inline status row mounted
+at rest on the same one-line folded ladder as desktop (Model visible at rest,
+reasoning effort visible at >= 620px card width or on editor focus). The phone
+and Duo shell still announces current work to assistive technology without
+adding a visible row, and keeps Overview and Settings as the session-facts and
+defaults surfaces. The desktop header and pane footer keep their independent
+behavior.
 
 The phone composer floats as one card over the transcript with no outer
-rectangle or border-top: the card is `--field` on `--radius-panel` (the same
-radius the desktop card carries, concentric with its `--radius-control` verbs)
+rectangle or border-top. The card uses `--field` and the desktop card's `--radius-panel` corners
 with a 16px backdrop blur and a soft shadow over a transparent gradient scrim.
 Content scrolls behind the floating card. At the end, the last turn clears the
 card and any floating reading controls. Those controls sit one gutter above the
 card, whether a draft grows or the keyboard closes and exposes the home
 indicator.
 
-**One search field per Sessions surface.** Below 900px (both the phone Sessions
-drawer and the persistent tablet Sessions board), the rail header omits the
-duplicate Search magnifier button (`rail-search`) and renders an inline filter
+**One search field per Sessions surface.** On mobile and tablet surfaces, the
+Sessions drawer and persistent tablet Sessions board render an inline filter
 field (`Input type="text" role="searchbox"` with a quiet clear control when
 non-empty, avoiding a duplicate browser-native search cancel glyph) directly
-below the header. Typing filters sessions in place (case-insensitive substring
+below the header; coarse-pointer surfaces omit the header Search magnifier
+button (`rail-search`), while narrowed fine-pointer desktop windows below 900px
+retain both the header `Search` (`⌘K`) palette trigger and compact session rows
+by default. Typing filters sessions in place (case-insensitive substring
 match across titles, status/subtitle text, project names, and remote host names),
 hides empty sections and groups, auto-expands matching ancestor groups (keeping
 matched unloaded projects collapsed and loadable on expand) without mutating
@@ -1657,10 +1749,22 @@ Pressing `Escape` clears a non-empty query before dismissing the drawer, and
 `ArrowDown` moves focus into the filtered tree. Desktop (`>= 900px`) keeps the
 header Search palette trigger (`rail-search`) and global `⌘K` shortcut unchanged.
 
-Below 900px, the collapsed whiteboard (session notes) rests as one quiet
+In the mobile workspace, the collapsed whiteboard (session notes) rests as one quiet
 centered line above the transcript — an em-dash-framed count in caption ink
 with no card chrome, keeping the body's own top spacing and growing to the
-44px tap floor on touch. Its first-priority content rides the trigger's
+44px tap floor on touch. The mobile reader tucks the summary away while
+scrolling in the initial reading direction. A deliberate reversal of 8px
+returns the summary over the current reading position. While reading, the title
+and summary overlay the transcript so its viewport stays fixed as either returns.
+When there is room to fold only the summary before reaching the start, the title
+stays docked for that reading pass. The summary returns over the transcript.
+Continuing in that
+direction keeps it in reach. Resuming the initial direction tucks it again.
+An upward gesture restores navigation. Reaching the top or explicitly
+opening Notes restores both the summary and the solid header. When Find is open
+or a sandbox approval awaits a decision, the header stays in flow so the query,
+request and controls remain reachable.
+Its first-priority content rides the trigger's
 accessible name, and expanding opens the header-attached notes card with full
 read and edit controls; desktop keeps its collapsed preview card.
 

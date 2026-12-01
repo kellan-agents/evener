@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -109,12 +110,12 @@ func formatDirListing(r listDirResult) string {
 		}
 		if r.HitWalkCap {
 			if r.Depth > 1 {
-				fmt.Fprintf(&b, "\nThe listing stopped after visiting its cap of %d entries; there may be more beyond the cap. Narrow the path, reduce depth, or page with %s(offset=%d) to see the rest.", r.WalkTruncatedAt, toolName, nextOffset)
+				fmt.Fprintf(&b, "\nWalk cap (%d entries) reached; narrow path, reduce depth, or page with %s(offset=%d).", r.WalkTruncatedAt, toolName, nextOffset)
 			} else {
-				fmt.Fprintf(&b, "\nThe listing stopped after visiting its cap of %d entries; there may be more beyond the cap. Narrow the path or page with %s(offset=%d) to see the rest.", r.WalkTruncatedAt, toolName, nextOffset)
+				fmt.Fprintf(&b, "\nWalk cap (%d entries) reached; narrow path or page with %s(offset=%d).", r.WalkTruncatedAt, toolName, nextOffset)
 			}
 		} else {
-			fmt.Fprintf(&b, "\nThe walk stopped after %d entries once this page filled; total count was not enumerated.", r.WalkTruncatedAt)
+			fmt.Fprintf(&b, "\nWalk stopped at %d entries (total unenumerated).", r.WalkTruncatedAt)
 			if r.Depth > 1 {
 				fmt.Fprintf(&b, " Page with %s(offset=%d), narrow the path, or reduce depth.", toolName, nextOffset)
 			}
@@ -210,7 +211,7 @@ func registerShellTools(reg *tool.Registry, s *Session, deps *toolDeps) error {
 					return "", errors.New("shell jobs require an initialized JobManager")
 				}
 				shellArgs = applyShellTimeoutPolicy(deps, shellArgs)
-				return marshalShellToolResult(runShell(ctx, s.jobManager, se, shellArgs), shellToolResultMaxChars(reg), shellToolResultMaxLines(reg), s.cfg.TurnEndsProcess)
+				return marshalShellToolResult(runShell(ctx, s.jobManager, se, shellArgs), shellToolResultMaxChars(reg), shellToolResultMaxLines(reg), s.cfg.TurnEndsProcess, s.resultToolName())
 			}
 			return runBufferedShell(ctx, env, deps, shellArgs)
 		},
@@ -331,14 +332,7 @@ func registerShellTools(reg *tool.Registry, s *Session, deps *toolDeps) error {
 				notes = append(notes, fmt.Sprintf("0 matches after excluding %d dotfile/gitignored path(s); set include_ignored to include them", excluded))
 			}
 			if truncatedAt > 0 {
-				// Silent truncation is the same enemy: the matches collected
-				// before the cap tripped look exactly like the whole answer,
-				// and a fully-excluded or fully-masked capped walk would
-				// otherwise report its emptiness as if the walk had finished.
-				// The cap counts candidate matches, before the dotfile/
-				// gitignore exclusion above drops any of them, so the number
-				// of paths actually shown can be smaller than the cap itself.
-				notes = append(notes, fmt.Sprintf("The glob stopped after considering its cap of %d candidate matches; fewer may be shown above once excluded paths are dropped, and there may be more beyond the cap. Narrow the pattern or point path at a smaller directory to see the rest.", truncatedAt))
+				notes = append(notes, fmt.Sprintf("Glob cap (%d candidate matches) reached before exclusions; narrow pattern or path to see more.", truncatedAt))
 			}
 			if len(notes) > 0 {
 				return searchresult.WithNotes(result, notes...), nil
@@ -358,7 +352,22 @@ func registerShellTools(reg *tool.Registry, s *Session, deps *toolDeps) error {
 			if !ok {
 				return "", errors.New("apply_patch: execution environment does not support file mutation")
 			}
-			return tool.ApplyPatch(ctx, fm, patch)
+			var guard readGuard
+			if deps != nil {
+				guard = deps.readGuard
+			}
+			out, effects, err := tool.ApplyPatch(ctx, fm, patch)
+			if mismatch, ok := errors.AsType[*tool.PatchMismatchError](err); ok && mismatch.Path != "" {
+				mismatch.FileState = guard.PatchFileState(mismatch.Path)
+				target := resolvePathIn(env, mismatch.Path)
+				if slices.ContainsFunc(effects, func(e tool.PatchEffect) bool { return resolvePathIn(env, e.Path) == target }) {
+					mismatch.FileState = tool.PatchFileStateChanged
+				}
+			}
+			for _, e := range effects {
+				guard.TrackChange(e.Path, e.Deleted)
+			}
+			return out, err
 		},
 	})
 
@@ -557,7 +566,7 @@ func shellIntArg(args map[string]any, key string) (int, bool) {
 }
 
 const (
-	shellToolResultDefaultMaxChars = 30_000
+	shellToolResultDefaultMaxChars = 6_000
 	shellToolResultMinJSONChars    = 800
 	minShellMaxRuntimeMS           = 1000
 )
@@ -602,7 +611,7 @@ func shellToolResultMaxLines(reg *tool.Registry) int {
 	return registered.Limit.MaxLines
 }
 
-func marshalShellToolResult(res shellResult, maxChars, maxLines int, turnEndsProcess bool) (tool.StateResult, error) {
+func marshalShellToolResult(res shellResult, maxChars, maxLines int, turnEndsProcess bool, resultToolName string) (tool.StateResult, error) {
 	// complete-or-handle (spec §0.6): within-bound results carry a settle
 	// closure. Apply both layers — ride-whole budget (shellRideWholeBytes)
 	// and tool-result char bound (maxChars) — to decide keep vs discard.
@@ -619,17 +628,32 @@ func marshalShellToolResult(res shellResult, maxChars, maxLines int, turnEndsPro
 		TimedOut:        res.TimedOut,
 		WaitElapsedMS:   res.WaitElapsedMS,
 		ExitCode:        res.ExitCode,
+		TotalBytes:      res.TotalBytes,
+		DroppedBytes:    res.DroppedBytes,
 		TurnEndsProcess: turnEndsProcess,
+		ResultToolName:  resultToolName,
 	}
 	if res.RunningInBackground {
 		out.Mode = string(shellModeBackground)
 	}
 	if !res.RunningInBackground || res.Output != "" {
-		out.Output = &res.Output
-		out.Truncated = &res.Truncated
-		out.TotalBytes = res.TotalBytes
-		out.DroppedBytes = res.DroppedBytes
-		out.OutputStatus = outputWindowStatus(res.TotalBytes, res.DroppedBytes, res.Truncated)
+		preview := res.Output
+		truncated := res.Truncated
+		if res.RunningInBackground && res.JobID != "" && maxChars > 0 {
+			chromeRunes := len([]rune(formatShellResult(out)))
+			previewBudget := maxChars - chromeRunes - 1
+			if runes := []rune(preview); len(runes) > previewBudget {
+				if previewBudget <= 0 {
+					preview = ""
+				} else {
+					preview = string(runes[len(runes)-previewBudget:])
+				}
+				truncated = true
+			}
+		}
+		out.Output = &preview
+		out.Truncated = &truncated
+		out.OutputStatus = outputWindowStatus(res.TotalBytes, res.DroppedBytes, truncated)
 	}
 	return tool.StateResult{
 		Output: formatShellResult(out),
@@ -644,7 +668,7 @@ func marshalShellToolResult(res shellResult, maxChars, maxLines int, turnEndsPro
 // marshalCompleteOrHandleResult implements spec §0.6 for within-bound shell
 // completions. It checks both layers:
 //
-//  1. Ride-whole budget (shellRideWholeBytes): output > 8KB cannot ride whole
+//  1. Ride-whole budget (shellRideWholeBytes): output > 6KB cannot ride whole
 //     in the inline result.
 //  2. Tool-result char bound (maxChars): marshaled JSON > bound also exceeds.
 //
@@ -669,15 +693,17 @@ func marshalCompleteOrHandleResult(res shellResult, maxChars, maxLines int, turn
 
 	out.OutputStatus = outputWindowStatus(res.TotalBytes, res.DroppedBytes, false)
 
-	// Two layers decide keep vs ephemeral (spec §6.4c): the ride-whole budget
-	// (output too big to inline) and the tool-result char bound (the rendered
-	// result would overflow maxChars). Either → keep a durable job so the model
-	// can page; neither → return the complete output inline and discard the job.
-	disp := shellResultDisposition(len(res.Output), len([]rune(formatShellResult(out))), maxChars, shellRideWholeBytes)
+	// Three checks decide keep vs ephemeral: the ride-whole byte budget, the
+	// rendered char bound (maxChars), and the rendered line bound (maxLines).
+	// Any overflow keeps a durable job so the model receives a bounded digest
+	// and job ref; otherwise return the complete output inline and discard.
+	renderedInline := formatShellResult(out)
+	renderedLines := strings.Count(renderedInline, "\n") + 1
+	disp := shellResultDisposition(len(res.Output), len([]rune(renderedInline)), maxChars, renderedLines, maxLines, shellRideWholeBytes)
 	if !disp.Keep {
 		_ = res.settle(false)
 		return tool.StateResult{
-			Output: formatShellResult(out),
+			Output: renderedInline,
 			State:  out,
 			// A failed shell status means the machinery could not finalize
 			// the command; the model and the no-progress signal must see that
@@ -721,23 +747,25 @@ func marshalCompleteOrHandleResult(res shellResult, maxChars, maxLines int, turn
 
 // shellSettleDisposition is the keep-vs-discard decision for a within-bound
 // shell completion (spec §6.4c). Keep reports whether the delayed job must be
-// retained; EmbedExceeded and CharBoundExceeded attribute why. The two reasons
-// are mutually exclusive: EmbedExceeded short-circuits the char-bound check.
-type shellSettleDisposition struct{ Keep, EmbedExceeded, CharBoundExceeded bool }
+// retained; EmbedExceeded, CharBoundExceeded, and LineBoundExceeded attribute
+// why. The reasons are mutually exclusive in that priority order.
+type shellSettleDisposition struct{ Keep, EmbedExceeded, CharBoundExceeded, LineBoundExceeded bool }
 
 // shellResultDisposition decides whether a within-bound shell completion must
 // keep its delayed job. rawOutputBytes is the byte length of the full output;
-// renderedRuneLen is the rune length of the rendered tool result. Output larger
-// than rideWholeBytes cannot ride whole inline (EmbedExceeded); otherwise a
-// rendered result over a positive maxChars exceeds the char bound
-// (CharBoundExceeded). Either reason keeps the job.
-func shellResultDisposition(rawOutputBytes, renderedRuneLen, maxChars, rideWholeBytes int) shellSettleDisposition {
+// renderedRuneLen and renderedLines are the rune and line counts of the
+// rendered tool result. Output larger than rideWholeBytes cannot ride whole
+// inline (EmbedExceeded); otherwise overflowing positive maxChars
+// (CharBoundExceeded) or positive maxLines (LineBoundExceeded) keeps the job.
+func shellResultDisposition(rawOutputBytes, renderedRuneLen, maxChars, renderedLines, maxLines, rideWholeBytes int) shellSettleDisposition {
 	embedExceeded := rawOutputBytes > rideWholeBytes
 	charBoundExceeded := !embedExceeded && maxChars > 0 && renderedRuneLen > maxChars
+	lineBoundExceeded := !embedExceeded && !charBoundExceeded && maxLines > 0 && renderedLines > maxLines
 	return shellSettleDisposition{
-		Keep:              embedExceeded || charBoundExceeded,
+		Keep:              embedExceeded || charBoundExceeded || lineBoundExceeded,
 		EmbedExceeded:     embedExceeded,
 		CharBoundExceeded: charBoundExceeded,
+		LineBoundExceeded: lineBoundExceeded,
 	}
 }
 
@@ -803,17 +831,17 @@ func formatShellResult(out shellToolResult) string {
 	case promoted:
 		foot = append(foot,
 			foregroundWaitEndedLine(out.WaitElapsedMS),
-			fmt.Sprintf("output accumulates durably; read it with read_transcript(transcript_ref=%q)", "job:"+out.JobID),
+			fmt.Sprintf("read_transcript(transcript_ref=%q)", "job:"+out.JobID),
 			"completion arrives by notification — do not relaunch or poll",
 		)
 	case directBackground:
 		// The identifying footer is appended after optional retention details so
 		// the job ID remains at the absolute tail.
 	case out.JobID != "":
-		foot = append(foot, fmt.Sprintf("output windowed — read more with read_transcript(transcript_ref=%q)", "job:"+out.JobID))
+		foot = append(foot, "output windowed", fmt.Sprintf("read_transcript(transcript_ref=%q)", "job:"+out.JobID))
 	}
 	if out.DroppedBytes > 0 {
-		foot = append(foot, fmt.Sprintf("%d bytes dropped past the retention cap", out.DroppedBytes))
+		foot = append(foot, fmt.Sprintf("%d bytes dropped (retention cap)", out.DroppedBytes))
 	}
 	if promoted {
 		foot = append(foot, "still running as "+out.JobID)
@@ -821,19 +849,7 @@ func formatShellResult(out shellToolResult) string {
 		foot = append(foot, "running in background as "+out.JobID)
 	}
 	if backgrounded {
-		// The reminder branches on TurnEndsProcess (#2644): a one-shot run exits
-		// once the turn's work drains, so a background job still running then is
-		// stopped unless a job_watch is set — the serve-mode "no need to wait"
-		// promise is false there. Keep the wording aligned with the system
-		// prompt's one-shot Background work section.
-		if out.TurnEndsProcess {
-			b.WriteString(systemReminder(fmt.Sprintf(
-				`This is a one-shot run: the process exits once this turn's work is drained, and a background job still running then is stopped unless a job_watch is set on it. If you need its result, call job_watch(operation="create", source=%q, progress_interval_ms=180000) or pass output_match.`,
-				out.JobID,
-			)))
-		} else {
-			b.WriteString(systemReminder("This job will notify you when it completes. If your session is idle, the notification will wake it. You do not need to wait for it explicitly."))
-		}
+		b.WriteString(systemReminder(formatBackgroundShellReminder(out, promoted)))
 		b.WriteByte(' ')
 	}
 	if len(foot) > 0 {
@@ -842,6 +858,32 @@ func formatShellResult(out shellToolResult) string {
 		b.WriteString("]")
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// formatBackgroundShellReminder explains auto-backgrounding, stdout/pipe
+// buffering, automatic job-notification surfacing, and the exact waiting
+// contract for both one-shot and persistent sessions.
+func formatBackgroundShellReminder(out shellToolResult, promoted bool) string {
+	resultTool := out.ResultToolName
+	if resultTool == "" {
+		resultTool = tool.DefaultResultToolName
+	}
+	var lead string
+	if promoted {
+		lead = "Still running (not failed; quiet output is often stdout/pipe buffering)."
+	} else {
+		lead = fmt.Sprintf("Running in background (log job:%s).", out.JobID)
+	}
+	if out.TurnEndsProcess {
+		return fmt.Sprintf(
+			`%s One-shot: unwatched jobs stop at turn end. If you need completion, call job_watch(operation="create", source=%q, progress_interval_ms=180000), then work or call %s(next="log_quietly_and_end_turn", message="Waiting.") (no sleep/polling/killing). Use output_match instead to wake when ready.`,
+			lead, out.JobID, resultTool,
+		)
+	}
+	return fmt.Sprintf(
+		`%s Completion notifies and wakes you automatically; do other work or call %s(next="log_quietly_and_end_turn", message="Waiting.") instead of sleep/polling/killing.`,
+		lead, resultTool,
+	)
 }
 
 // foregroundWaitEndedLine is the promoted-command footer line. When the caller
@@ -880,6 +922,9 @@ type shellToolResult struct {
 	// selects the background reminder wording and is presentation-only, never
 	// part of the structured result the hub sees.
 	TurnEndsProcess bool `json:"-"`
+	// ResultToolName is the session's active result tool name for background
+	// reminder copy; presentation-only and never serialized.
+	ResultToolName string `json:"-"`
 }
 
 func shellStringPtrOrNil(s string) *string {

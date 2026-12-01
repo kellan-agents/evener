@@ -110,6 +110,14 @@ type DelegateStopSource interface {
 	StopDelegate(context.Context, appwire.DelegateStopParams) (appwire.DelegateStopResponse, error)
 }
 
+// MutationStatusSource forwards evener/mutation/status to the target that owns
+// the session: the live local daemon or the remote hub. A source without it has
+// no live journal to ask, so a caller falls back to the session's persisted
+// store for a local session and reports unavailability otherwise.
+type MutationStatusSource interface {
+	MutationStatus(context.Context, appwire.MutationStatusParams) (appwire.MutationStatusResponse, error)
+}
+
 // JobStopSource forwards the two typed human job_stop modes to their owner.
 type JobStopSource interface {
 	StopJob(context.Context, appwire.SessionStopRequest) (appwire.SessionStopResponse, error)
@@ -896,6 +904,14 @@ func localDaemonItemCandidates(turns []appwire.Turn) ([]appitempaging.Transcript
 // and rejects every unpositioned item in the item-only read response.
 func localDaemonInitialItemCandidates(response appwire.ThreadReadResponse) ([]appitempaging.TranscriptItemCandidate, error) {
 	return localDaemonItemCandidates(response.Thread.Turns)
+}
+
+// ThreadMetadataReadSource is optionally implemented by federated sources that
+// can forward evener/thread/metadata/read directly to a peer hub so the peer
+// takes its own non-relaying snapshot path (falling back to non-subscribing
+// thread/read on older peers).
+type ThreadMetadataReadSource interface {
+	ReadThreadMetadata(ctx context.Context, ref string) (appwire.ThreadReadResponse, error)
 }
 
 // RelaySessionSource is implemented by the retained local-daemon source, which
