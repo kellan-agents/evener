@@ -2,8 +2,21 @@ import { chromium as playwrightChromium } from 'playwright'
 import { WebsnapError } from './errors.js'
 import { createQueue } from './queue.js'
 import { buildShotPlan, buildPdfPlan } from './plan.js'
+import { MAX_DEVICE_PIXELS } from './validate.js'
 
 let probePromise = null
+
+// Redirect statuses the proxy follows at all. Anything else a server sends
+// (300, 304, 305, …) is delivered to the browser as a final response, the
+// way a browser treats it.
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+// route.fetch buffers the whole response body in Node before it is
+// fulfilled — a huge subresource would balloon RSS (round-2 review R2-1).
+// Oversized responses (by content-length) are dropped instead; the page
+// renders without them. Length-unknown (chunked) bodies pass through — the
+// unhandledRejection backstop in main.js is the guard there.
+const MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
 // Launch-and-close probe: returns the Chromium version, or null when no
 // usable browser exists on this host. Cached module-level so repeated
@@ -12,11 +25,17 @@ export function probeChromium() {
   if (probePromise === null) {
     probePromise = (async () => {
       try {
-        const browser = await playwrightChromium.launch({ chromiumSandbox: true })
+        const browser = await playwrightChromium.launch({
+          chromiumSandbox: true,
+          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+        })
         const version = browser.version()
         await browser.close()
         return version
-      } catch {
+      } catch (err) {
+        // Distinguish the two skip reasons: a missing browser vs a browser
+        // that cannot launch with the required sandbox config.
+        console.error(`probe: Chromium launch failed (sandbox/WebRTC flags): ${String(err?.message ?? err)}`)
         return null
       }
     })()
@@ -42,7 +61,14 @@ export function createCore({ chromium, policy } = {}) {
   async function ensureBrowser() {
     if (stopped) throw new WebsnapError('not_started', 500, null)
     if (browser !== null && browser.isConnected()) return
-    const b = await engine.launch({ chromiumSandbox: true })
+    const b = await engine.launch({
+      chromiumSandbox: true,
+      // WebRTC is UDP and never enters the HTTP interception/proxy layer:
+      // without this flag a rendered page can STUN-probe internal UDP
+      // services (round-2 review R2-2). The policy disables all UDP that
+      // does not go through a proxy — and there is no UDP proxy here.
+      args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+    })
     b.on('disconnected', () => {
       if (browser === b) browser = null
     })
@@ -88,64 +114,94 @@ export function createCore({ chromium, policy } = {}) {
       // In-process egress proxy. Chromium follows server-side redirects
       // BELOW the interception layer (verified against Playwright 1.65 /
       // headless-shell: no hop after a continued or fulfilled request ever
-      // re-enters the route), so the handler fetches every request itself:
-      // the target URL is policy-checked before the first fetch, each
-      // redirect hop's Location is policy-checked BEFORE that hop is
-      // fetched, and only the final response is fulfilled to the browser.
-      // The browser makes no network connections of its own, which also
-      // closes the DNS-rebinding window for everything it loads.
+      // re-enters the route), so the handler fetches every request itself,
+      // policy-checking the target and every redirect hop's Location BEFORE
+      // it is fetched, and fulfills only the final response. Redirect hop
+      // hygiene mirrors browser semantics (per RFC 7231 + fetch): only POST
+      // converts to GET on 301/302 (303 always GET, dropping the body),
+      // credentials (Authorization/Cookie) do not cross origins, and only
+      // 301/302/303/307/308 are followed at all. Only NAVIGATION aborts are
+      // recorded for error mapping, so a blocked subresource cannot change
+      // a job's error class.
       await context.route('**', async (route) => {
         const request = route.request()
+        const isNavigation = request.isNavigationRequest()
         const target = request.url()
-        try {
-          await policy.assertUrl(target)
-        } catch {
-          // Recorded so a goto that failed because of this abort reports
-          // blocked_address — the same answer whether the blocked port is
-          // open or closed, so it cannot be used as a probe oracle.
-          guards.blocked.push(target)
-          await route.abort()
-          return
-        }
         let url = target
         let method = request.method()
+        let headers = { ...request.headers() }
         let postData = request.postDataBuffer() ?? undefined
+        const safeAbort = async () => {
+          try {
+            await route.abort()
+          } catch {
+            // Already handled (e.g. the fulfill raced a target close) —
+            // never let a double-handle rejection escape the handler.
+          }
+        }
+        const recordBlocked = (blockedUrl) => {
+          if (isNavigation) guards.blocked.push(blockedUrl)
+        }
         try {
-          let response = await route.fetch({ url, method, postData, maxRedirects: 0 })
+          try {
+            await policy.assertUrl(url)
+          } catch {
+            recordBlocked(url)
+            await safeAbort()
+            return
+          }
+          let response = await route.fetch({ url, method, headers, postData, maxRedirects: 0, timeout: guards.fetchTimeoutMs })
           for (let hop = 0; ; hop++) {
             const status = response.status()
-            const location = status >= 300 && status <= 399 ? response.headers()['location'] : undefined
+            const location = REDIRECT_STATUSES.has(status) ? response.headers()['location'] : undefined
             if (location == null) {
+              const contentLength = Number(response.headers()['content-length'] ?? 0)
+              if (contentLength > MAX_RESPONSE_BYTES) {
+                await safeAbort()
+                return
+              }
+              if (isNavigation) guards.landingUrl = url
               await route.fulfill({ response })
               return
             }
             if (hop >= 10) {
               // A chain longer than we will follow: refuse rather than let
               // Chromium follow the rest below interception.
-              await route.abort()
+              await safeAbort()
               return
             }
             const next = new URL(location, url).toString()
             try {
               await policy.assertUrl(next)
             } catch {
-              guards.blocked.push(next)
-              await route.abort()
+              recordBlocked(next)
+              await safeAbort()
               return
             }
-            url = next
-            // RFC 7231: 303 is always GET; 301/302 are de-facto GET.
-            // 307/308 keep method and body, which fetch re-sends.
-            if (status === 303 || ((status === 301 || status === 302) && method !== 'HEAD')) {
-              method = 'GET'
-              postData = undefined
+            const crossOrigin = new URL(next).origin !== new URL(url).origin
+            let hopMethod = method
+            let hopData = postData
+            const hopHeaders = { ...headers }
+            if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
+              hopMethod = 'GET'
+              // route.fetch falls back to the ORIGINAL body unless an empty
+              // one is passed explicitly (verified in the pinned source).
+              hopData = Buffer.alloc(0)
+              for (const h of ['content-length', 'content-type', 'content-encoding']) delete hopHeaders[h]
             }
-            response = await route.fetch({ url, method, postData, maxRedirects: 0 })
+            if (crossOrigin) {
+              for (const h of ['authorization', 'cookie', 'proxy-authorization']) delete hopHeaders[h]
+            }
+            url = next
+            method = hopMethod
+            postData = hopData
+            headers = hopHeaders
+            response = await route.fetch({ url, method, headers, postData, maxRedirects: 0, timeout: guards.fetchTimeoutMs })
           }
         } catch {
           // A fetch failure on an allowed URL (unreachable, TLS): abort so
           // the page sees a failed request; goto maps it to 502.
-          await route.abort()
+          await safeAbort()
         }
       })
     }
@@ -158,12 +214,15 @@ export function createCore({ chromium, policy } = {}) {
     return { context, page }
   }
 
-  // The URL the main frame landed on is judged twice — after goto (catches
-  // redirect/rebind at the URL level) and after capture (catches anything
-  // that navigated the page during the shot, before bytes are returned).
-  function assertLandingUrl(page) {
+  // The URL the rendered content actually came from is judged twice — after
+  // goto and after capture. Proxied redirects fulfill at the original
+  // request URL, so page.url() can lag the truth: the handler records the
+  // final fetched URL of navigations (guards.landingUrl) and that is the
+  // authoritative landing URL; page.url() is checked alongside it for what
+  // a post-load JavaScript navigation leaves in the address bar.
+  function assertLandingUrl(page, guards) {
     if (policy === undefined) return
-    return policy.assertUrl(page.url())
+    return policy.assertUrl(guards.landingUrl ?? page.url())
   }
 
   async function gotoOr502(page, req, gotoOptions, guards) {
@@ -219,10 +278,15 @@ export function createCore({ chromium, policy } = {}) {
   async function screenshotJob(req, signal) {
     const plan = buildShotPlan(req)
     const startedAt = Date.now()
-    const guards = { blocked: [] }
-    const { context, page } = await newPage(plan.contextOptions, guards)
+    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    // Context setup sits INSIDE the bounded window: a hung launch or context
+    // creation is cut off by the same deadline as everything else (R2-10).
+    let context = null
     try {
       return await runBounded(req, signal, async () => {
+      const created = await newPage(plan.contextOptions, guards)
+      context = created.context
+      const { page } = created
       let logs = null
       let pageErrors = null
       if (plan.captureConsole) {
@@ -232,7 +296,22 @@ export function createCore({ chromium, policy } = {}) {
         page.on('pageerror', (e) => pageErrors.push(String(e)))
       }
       const response = await gotoOr502(page, req, plan.gotoOptions, guards)
-      await assertLandingUrl(page)
+      await assertLandingUrl(page, guards)
+
+      if (plan.screenshotOptions.fullPage) {
+        // A full-page capture rasters width x document-height x DPR^2 device
+        // pixels and the page controls the height: measure before capture and
+        // refuse over-budget pages instead of letting them balloon memory.
+        const height = await page.evaluate(() => Math.max(
+          document.documentElement ? document.documentElement.scrollHeight : 0,
+          document.body ? document.body.scrollHeight : 0
+        ))
+        const { width } = plan.contextOptions.viewport
+        const dpr = plan.contextOptions.deviceScaleFactor ?? 1
+        if (width * height * dpr * dpr > MAX_DEVICE_PIXELS) {
+          throw new WebsnapError('capture_too_large', 400, { max_device_pixels: MAX_DEVICE_PIXELS })
+        }
+      }
 
       let image
       if (plan.selector !== null) {
@@ -262,7 +341,7 @@ export function createCore({ chromium, policy } = {}) {
         }
       }
 
-      await assertLandingUrl(page)
+      await assertLandingUrl(page, guards)
 
       if (!plan.captureConsole) {
         return image
@@ -276,18 +355,21 @@ export function createCore({ chromium, policy } = {}) {
       }
       })
     } finally {
-      await context.close()
+      if (context !== null) await context.close().catch(() => {})
     }
   }
 
   async function pdfJob(req, signal) {
     const plan = buildPdfPlan(req)
-    const guards = { blocked: [] }
-    const { context, page } = await newPage(plan.contextOptions, guards)
+    const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
+    let context = null
     try {
       return await runBounded(req, signal, async () => {
+      const created = await newPage(plan.contextOptions, guards)
+      context = created.context
+      const { page } = created
         const response = await gotoOr502(page, req, plan.gotoOptions, guards)
-        await assertLandingUrl(page)
+        await assertLandingUrl(page, guards)
         let doc
         try {
           doc = await page.pdf(plan.pdfOptions)
@@ -295,11 +377,11 @@ export function createCore({ chromium, policy } = {}) {
           if (err instanceof WebsnapError) throw err
           throw new WebsnapError('capture_failed', 502, null)
         }
-        await assertLandingUrl(page)
+        await assertLandingUrl(page, guards)
         return doc
       })
     } finally {
-      await context.close()
+      if (context !== null) await context.close().catch(() => {})
     }
   }
 }

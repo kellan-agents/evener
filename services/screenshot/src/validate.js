@@ -5,7 +5,9 @@ const fail = (field, code = 'invalid_request') => ({ ok: false, field, code })
 // Device-pixel budgets: a screenshot rasterizes width×height×DPR² device
 // pixels, and a full-page capture multiplies height by the page length —
 // these caps keep one request from turning into a multi-gigabyte render.
-const MAX_DEVICE_PIXELS = 33_554_432 // 2^25 ≈ 33.5M
+// Exported because core.js measures the document height before a full-page
+// capture and refuses pages that would exceed the same budget.
+export const MAX_DEVICE_PIXELS = 33_554_432 // 2^25 ≈ 33.5M
 const MAX_FULL_PAGE_DEVICE_PIXELS = 8_388_608 // 2^23 ≈ 8.4M
 
 function isPlainObject(value) {

@@ -28,7 +28,7 @@ async function startServer({ configOverrides = {}, coreOverrides = {} } = {}) {
           image: Buffer.from('fakepng').toString('base64'),
           console: [],
           page_errors: [],
-          final_url: 'https://example.com/final',
+          final_url: 'http://93.184.216.34/final',
           elapsed_ms: 1,
         }
       }
@@ -77,8 +77,8 @@ test('every route requires the bearer token', async () => {
   for (const callSpec of [
     { method: 'GET', path: '/health' },
     { method: 'GET', path: '/devices' },
-    { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } },
-    { method: 'POST', path: '/pdf', body: { url: 'https://example.com/' } },
+    { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } },
+    { method: 'POST', path: '/pdf', body: { url: 'http://93.184.216.34/' } },
   ]) {
     for (const token of [null, 'wrong']) {
       const { status, json } = await call(s.base, { ...callSpec, token })
@@ -102,7 +102,7 @@ test('POST /screenshot returns raw png bytes', async () => {
   const { status, contentType, text } = await call(s.base, {
     method: 'POST',
     path: '/screenshot',
-    body: { url: 'https://example.com/' },
+    body: { url: 'http://93.184.216.34/' },
   })
   assert.equal(status, 200)
   assert.ok(contentType.startsWith('image/png'))
@@ -117,7 +117,7 @@ test('jpeg screenshots come back as image/jpeg', async () => {
   const { status, contentType } = await call(s.base, {
     method: 'POST',
     path: '/screenshot',
-    body: { url: 'https://example.com/', format: 'jpeg' },
+    body: { url: 'http://93.184.216.34/', format: 'jpeg' },
   })
   assert.equal(status, 200)
   assert.ok(contentType.startsWith('image/jpeg'))
@@ -129,7 +129,7 @@ test('console mode returns JSON carrying the core result', async () => {
   const { status, json } = await call(s.base, {
     method: 'POST',
     path: '/screenshot',
-    body: { url: 'https://example.com/', console: true },
+    body: { url: 'http://93.184.216.34/', console: true },
   })
   assert.equal(status, 200)
   assert.equal(Buffer.from(json.image, 'base64').toString(), 'fakepng')
@@ -141,7 +141,7 @@ test('device and viewport together is a 400 invalid_request', async () => {
   const { status, json } = await call(s.base, {
     method: 'POST',
     path: '/screenshot',
-    body: { url: 'https://example.com/', device: 'iPhone 15', viewport: { width: 10, height: 10 } },
+    body: { url: 'http://93.184.216.34/', device: 'iPhone 15', viewport: { width: 10, height: 10 } },
   })
   assert.equal(status, 400)
   assert.equal(json.error, 'invalid_request')
@@ -155,7 +155,7 @@ test('an oversized body is rejected with 413 body_too_large', async () => {
   const { status, json } = await call(s.base, {
     method: 'POST',
     path: '/screenshot',
-    body: { url: 'https://example.com/', pad: 'x'.repeat(17000) },
+    body: { url: 'http://93.184.216.34/', pad: 'x'.repeat(17000) },
   })
   assert.equal(status, 413)
   assert.equal(json.error, 'body_too_large')
@@ -177,20 +177,20 @@ test('garbage JSON is rejected with 400 invalid_json', async () => {
 
 test('core navigation failure maps to 502, queue full to 503', async () => {
   const failing = {
-    screenshot: () => Promise.reject(new WebsnapError('navigation_failed', 502, { url: 'https://example.com/' })),
+    screenshot: () => Promise.reject(new WebsnapError('navigation_failed', 502, { url: 'http://93.184.216.34/' })),
   }
   const s = await startServer({ coreOverrides: failing })
-  const r502 = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } })
+  const r502 = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } })
   assert.equal(r502.status, 502)
   assert.equal(r502.json.error, 'navigation_failed')
-  assert.deepEqual(r502.json.detail, { url: 'https://example.com/' })
+  assert.deepEqual(r502.json.detail, { url: 'http://93.184.216.34/' })
   await s.stop()
 
   const full = {
     screenshot: () => Promise.reject(new WebsnapError('queue_full', 503, { capacity: 8 })),
   }
   const s2 = await startServer({ coreOverrides: full })
-  const r503 = await call(s2.base, { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } })
+  const r503 = await call(s2.base, { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } })
   assert.equal(r503.status, 503)
   assert.equal(r503.json.error, 'queue_full')
   await s2.stop()
@@ -240,7 +240,7 @@ test('POST /pdf returns pdf bytes', async () => {
   const { status, contentType, text } = await call(s.base, {
     method: 'POST',
     path: '/pdf',
-    body: { url: 'https://example.com/' },
+    body: { url: 'http://93.184.216.34/' },
   })
   assert.equal(status, 200)
   assert.ok(contentType.startsWith('application/pdf'))
@@ -276,7 +276,7 @@ test('each job is handed a live abort signal', async () => {
       },
     },
   })
-  const { status } = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } })
+  const { status } = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } })
   assert.equal(status, 200)
   assert.ok(seen[0].signal instanceof AbortSignal, 'the core receives an AbortSignal')
   assert.equal(seen[0].signal.aborted, false)
@@ -297,7 +297,7 @@ test('a client that disconnects mid-job gets its job cancelled', async () => {
     },
   })
   const port = Number(new URL(s.base).port)
-  const body = JSON.stringify({ url: 'https://example.com/' })
+  const body = JSON.stringify({ url: 'http://93.184.216.34/' })
   const sock = net.connect(port, '127.0.0.1')
   sock.write(
     `POST /screenshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\ncontent-type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
@@ -317,7 +317,7 @@ test('an unexpected core exception is 500 and the server keeps serving', async (
       health: () => ({ ok: true, chromium: 'still-alive' }),
     },
   })
-  const r500 = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'https://example.com/' } })
+  const r500 = await call(s.base, { method: 'POST', path: '/screenshot', body: { url: 'http://93.184.216.34/' } })
   assert.equal(r500.status, 500)
   assert.equal(r500.json.error, 'internal')
   const rHealth = await call(s.base, { path: '/health' })
