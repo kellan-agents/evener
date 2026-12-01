@@ -2,10 +2,15 @@ import http from 'node:http'
 import { loadConfig } from './config.js'
 import { createCore } from './core.js'
 import { createApp } from './server.js'
+import { assertAllowedHost } from './addresses.js'
 
 try {
   const config = loadConfig(process.env)
-  const core = createCore()
+  const core = createCore({
+    // Post-goto barrier: re-validate the host the navigation actually
+    // landed on (redirects and rebinding), not just the requested URL.
+    assertAllowed: (url) => assertAllowedHost(url, { allowPrivate: config.allowPrivateAddresses }),
+  })
   await core.start()
   const server = http.createServer(createApp({ config, core }))
   server.listen(config.port)

@@ -152,16 +152,24 @@ reason where none is installed.
 
 - The token is required on every route; a missing `WEBSNAP_TOKEN` at launch
   means the process refuses to start, so it never runs open.
-- The service host's own loopback (`127.0.0.0/8`, `::1`, and v4-mapped forms)
-  is **always refused**, regardless of flags — a token-holder can never
-  probe the deploy host's localhost services. All other private and
-  link-local ranges are refused by default; `ALLOW_PRIVATE_ADDRESSES=true`
-  lifts exactly those — private LAN and link-local, needed on the home
+- The service host's own loopback (`127.0.0.0/8`, `::1`, `0.0.0.0/8`, and
+  every IPv6 spelling that embeds a loopback v4 — v4-mapped `::ffff:127.0.0.1`,
+  deprecated v4-compatible `::127.0.0.1`, 6to4 `2002:7f00:1::`, and NAT64
+  `64:ff9b::7f00:1`) is **always refused**, regardless of flags — a
+  token-holder can never probe the deploy host's localhost services. All
+  other private, link-local, reserved, multicast, and documentation ranges
+  (including 100.64.0.0/10 CGNAT, 198.18.0.0/15, 192.0.0.0/24, and the
+  TEST-NET blocks) are refused by default; `ALLOW_PRIVATE_ADDRESSES=true`
+  lifts exactly the private LAN and link-local ranges — needed on a home
   network to screenshot dev servers on other sprites — never loopback.
-- **Accepted risk:** the policy check resolves the target once, at
-  validation; navigation resolves it again and follows HTTP redirects. A
-  public hostname that rebinds to a private address, or a public URL that
-  redirects to a private target, renders unchecked — those are stopped by
-  the token, not by the range check. This is a trusted-network posture, not
-  an internet-facing one; do not expose the service to an untrusted
-  network.
+- **Redirect and rebinding check:** the target host is validated before
+  navigation, and the URL the navigation actually landed on is re-validated
+  after it — an HTTP redirect (or a DNS answer that changed between the two
+  resolutions) that lands the main frame on a private or loopback host is
+  refused with `blocked_address` and no image is returned. Remaining gap,
+  honestly stated: in-page subresource requests and post-load JavaScript
+  navigations to private addresses are not individually checked, and there
+  is no auth rate limiting. This is a trusted-network posture; do not expose
+  the service to an untrusted network, and terminate TLS in front of it —
+  the service itself speaks plain HTTP and the bearer token must not cross
+  an unencrypted hop.

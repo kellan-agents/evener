@@ -39,7 +39,7 @@ function fakeChromium(overrides = {}) {
         return Buffer.from('fakepng-element')
       },
     }),
-    url: () => 'https://example.com/final',
+    url: () => overrides.finalUrl ?? 'https://example.com/final',
   }
   const browser = {
     version: () => '117.0.fake',
@@ -146,6 +146,48 @@ test('pdf navigation failure surfaces as 502 navigation_failed', async () => {
 test('health reports the browser version', async () => {
   const { core } = await makeCore()
   assert.deepEqual(core.health(), { ok: true, chromium: '117.0.fake' })
+})
+
+test('the assertAllowed hook re-validates the final URL after goto', async () => {
+  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
+  const seen = []
+  const core = createCore({ chromium: fake.chromium, assertAllowed: async (u) => { seen.push(u) } })
+  await core.start()
+  await core.screenshot(shot({ url }))
+  assert.deepEqual(seen, ['http://192.168.1.1/redirected'])
+})
+
+test('a redirect that lands the main frame on a private host fails the screenshot with the hook error', async () => {
+  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
+  const core = createCore({
+    chromium: fake.chromium,
+    assertAllowed: async () => {
+      throw new WebsnapError('blocked_address', 400, { host: '192.168.1.1' })
+    },
+  })
+  await core.start()
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'blocked_address', status: 400 })
+})
+
+test('a redirect that lands the main frame on a private host fails the pdf job too', async () => {
+  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
+  const core = createCore({
+    chromium: fake.chromium,
+    assertAllowed: async () => {
+      throw new WebsnapError('blocked_address', 400, { host: '192.168.1.1' })
+    },
+  })
+  await core.start()
+  const req = parsePdfBody({ url }).req
+  await assertRejectsWith(core.pdf(req), { code: 'blocked_address', status: 400 })
+})
+
+test('without a hook the final URL is not re-checked (unit posture; main.js always wires one)', async () => {
+  const fake = fakeChromium({ finalUrl: 'http://192.168.1.1/redirected' })
+  const core = createCore({ chromium: fake.chromium })
+  await core.start()
+  const result = await core.screenshot(shot({ url }))
+  assert.equal(result.toString(), 'fakepng')
 })
 
 test('stop closes the browser', async () => {
