@@ -8,5 +8,6 @@ export function loadConfig(env) {
     port,
     token,
     allowPrivateAddresses: env.ALLOW_PRIVATE_ADDRESSES === 'true',
+    allowLocalListeners: env.WEBSNAP_ALLOW_LOCAL_LISTENERS === '1' || env.WEBSNAP_ALLOW_LOCAL_LISTENERS === 'true',
   }
 }

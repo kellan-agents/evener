@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "HTTP service that screenshots web pages and prints PDFs with Playwright-Chromium, for agents and pipelines that can't run a browser",
   "license": "MIT",
-  "private": false,
+  "private": true,
   "type": "module",
   "repository": {
     "type": "git",

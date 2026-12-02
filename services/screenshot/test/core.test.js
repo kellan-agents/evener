@@ -6,12 +6,17 @@ import { parseScreenshotBody, parsePdfBody } from '../src/validate.js'
 
 const url = 'https://example.com/'
 
+// The one main frame every fake request belongs to by default; requests
+// from iframes or popups pass a different frame object.
+const MAINFRAME = {}
+
 // A fake Playwright chromium stack: launch -> browser -> newContext -> page.
 // Failure injection is configured per test through the overrides.
 function fakeChromium(overrides = {}) {
   const listeners = {}
-  const calls = { launch: [], newContext: [], goto: [], screenshot: [], pdf: [], route: [] }
+  const calls = { launch: [], newContext: [], contextCloses: [], goto: [], screenshot: [], pdf: [], route: [], routeWebSocket: [] }
   let routeHandler = null
+  let wsHandler = null
   // Each launch makes a fresh browser handle; a relaunch is observable via
   // calls.launch.length, and "disconnecting" flips the connected flag.
   let connected = true
@@ -27,10 +32,16 @@ function fakeChromium(overrides = {}) {
       if (overrides.hangContext) return new Promise(() => {})
       return {
         newPage: async () => page,
-        close: async () => {},
+        close: async () => {
+          calls.contextCloses.push(opts)
+        },
         route: async (pattern, handler) => {
           calls.route.push(pattern)
           routeHandler = handler
+        },
+        routeWebSocket: async (pattern, handler) => {
+          calls.routeWebSocket.push(pattern)
+          wsHandler = handler
         },
       }
     },
@@ -41,6 +52,7 @@ function fakeChromium(overrides = {}) {
     on: (evt, fn) => {
       listeners[evt] = fn
     },
+    mainFrame: () => MAINFRAME,
     goto: async (gotoUrl, opts) => {
       calls.goto.push({ url: gotoUrl, opts })
       // The fake honors a registered context route the way Chromium does:
@@ -54,6 +66,7 @@ function fakeChromium(overrides = {}) {
             postDataBuffer: () => null,
             headers: () => ({}),
             isNavigationRequest: () => true,
+            frame: () => MAINFRAME,
           }),
           fetch: async () => ({ status: () => 200, headers: () => ({}) }),
           fulfill: async () => {},
@@ -86,15 +99,21 @@ function fakeChromium(overrides = {}) {
       },
     }),
     url: () => (typeof overrides.finalUrl === 'function' ? overrides.finalUrl() : (overrides.finalUrl ?? 'https://example.com/final')),
-    evaluate: async (fn) => (overrides.evaluate ? overrides.evaluate(fn) : 100),
+    evaluate: async (fn) => (overrides.evaluate ? overrides.evaluate(fn) : { width: 100, height: 100 }),
   }
   return {
-    chromium: { launch: async (launchOpts) => { calls.launch.push(launchOpts ?? {}); latestBrowser = makeBrowser(); return latestBrowser } },
+    chromium: { launch: async (launchOpts) => {
+      calls.launch.push(launchOpts ?? {})
+      if (overrides.launchDelayMs) await new Promise((resolve) => setTimeout(resolve, overrides.launchDelayMs))
+      latestBrowser = makeBrowser()
+      return latestBrowser
+    } },
     get browser() { return latestBrowser },
     page,
     calls,
     listeners,
     getRouteHandler: () => routeHandler,
+    getWsHandler: () => wsHandler,
     disconnect: () => {
       connected = false
       listeners['browser:disconnected']?.()
@@ -255,7 +274,7 @@ test('a request the policy refuses is aborted, never continued', async () => {
   assert.ok(handler, 'a route handler must be registered')
   const stub = (u) => {
     const s = {
-      request: () => ({ url: () => u, method: () => 'GET', postDataBuffer: () => null, headers: () => ({}), isNavigationRequest: () => false }),
+      request: () => ({ url: () => u, method: () => 'GET', postDataBuffer: () => null, headers: () => ({}), isNavigationRequest: () => false, frame: () => MAINFRAME }),
       fetched: [],
       fulfilled: null,
       aborted: false,
@@ -311,6 +330,10 @@ function hopStub(req, responses) {
       postDataBuffer: () => req.postDataBuffer,
       headers: () => req.headers,
       isNavigationRequest: () => req.isNavigationRequest(),
+      // Model the real API: frames come from the REQUEST, not the route
+      // (Route has no frame() method — caught on the sprite after the
+      // unit fakes modeled a nonexistent one and the real suite failed).
+      frame: () => (req.frame ? req.frame() : MAINFRAME),
     }),
     fetched: [],
     fulfilled: null,
@@ -352,6 +375,202 @@ test('every route fetch gets the job timeout_ms, not Playwright default 30s', as
   await handler(s)
   assert.equal(s.fetched.length, 1)
   assert.equal(s.fetched[0].timeout, 95000, 'the fetch gets the job budget, not the hidden 30s default')
+  await core.stop()
+})
+
+test('every proxied fetch sends accept-encoding: identity (no compression bombs)', async () => {
+  // R3-1: route.fetch buffers the DECODED body in Node while content-length
+  // holds the compressed size, so a gzip bomb passed the 128 MiB cap. With
+  // identity encoding there is no decode: the declared length is the real
+  // one, and the cap bites.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    {
+      url: 'https://a.example/x',
+      method: 'GET',
+      postDataBuffer: null,
+      headers: { 'accept-encoding': 'gzip, deflate, br' },
+      isNavigationRequest: () => false,
+    },
+    { 'https://a.example/x': () => ({ status: () => 302, headers: () => ({ location: 'https://b.example/y' }) }) }
+  )
+  await handler(s)
+  assert.equal(s.fetched.length, 2, 'the hop is followed inside the proxy')
+  assert.equal(s.fetched[0].headers['accept-encoding'], 'identity')
+  assert.equal(s.fetched[1].headers['accept-encoding'], 'identity')
+  await core.stop()
+})
+
+test('an oversized redirect-hop body is refused before the hop is followed', async () => {
+  // R3-2: hop responses were never size-checked — a huge 3xx body stayed
+  // buffered in Node until the context closed.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://a.example/r', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    {
+      'https://a.example/r': () => ({
+        status: () => 302,
+        headers: () => ({ location: 'https://b.example/y', 'content-length': String(200 * 1024 * 1024) }) }),
+    }
+  )
+  await handler(s)
+  assert.equal(s.fetched.length, 1, 'the hop with the oversized body must never be fetched')
+  assert.equal(s.aborted, true, 'the request is aborted, not fulfilled')
+  await core.stop()
+})
+
+test('every fetched response is disposed once the handler is done with it', async () => {
+  // R3-3: responses were never dispose()d, so every buffered body stayed
+  // in Node until the context closed.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const hopResp = { status: () => 302, headers: () => ({ location: 'https://b.example/end' }) }
+  const finalResp = { status: () => 200, headers: () => ({}) }
+  const disposed = []
+  hopResp.dispose = async () => { disposed.push('hop') }
+  finalResp.dispose = async () => { disposed.push('final') }
+  const s = hopStub(
+    { url: 'https://a.example/chain', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    { 'https://a.example/chain': () => hopResp, 'https://b.example/end': () => finalResp }
+  )
+  await handler(s)
+  assert.equal(s.fulfilled, finalResp, 'the final response is fulfilled to the browser')
+  assert.deepEqual(disposed, ['hop', 'final'], 'the hop buffer is freed before following; the final buffer after fulfilling')
+  await core.stop()
+})
+
+test('a garbage or negative content-length is treated as unknown and passes the cap', async () => {
+  // The bar's R3-3 rule: missing, garbage or negative lengths are unknown,
+  // and unknown lengths pass (documented residual — the unhandledRejection
+  // handler exits and the supervisor restarts). Only a valid integer above
+  // the cap may abort.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  for (const bad of ['garbage', '-5', 'NaN', '1.5e400']) {
+    const s = hopStub(
+      { url: 'https://a.example/f', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+      { 'https://a.example/f': () => ({ status: () => 200, headers: () => ({ 'content-length': bad }) }) }
+    )
+    await handler(s)
+    assert.equal(s.aborted, false, `garbage length ${bad} must not abort`)
+    assert.ok(s.fulfilled, `garbage length ${bad} must be fulfilled as an unknown-length body`)
+  }
+  await core.stop()
+})
+
+test('a blocked iframe navigation does not change the main frame error class (R3-6)', async () => {
+  // isNavigationRequest() is true for iframes and popups too; a blocked
+  // subframe navigation must not make the job answer blocked_address when
+  // the MAIN frame failed for an unrelated reason.
+  const { core, fake } = await makeCore(
+    {
+      goto: async () => {
+        const handler = fake.getRouteHandler()
+        await handler(
+          hopStub(
+            { url: 'http://192.168.1.1/frame', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true, frame: () => ({ id: 'iframe-1' }) },
+            {}
+          )
+        )
+        throw new Error('net::ERR_TIMED_OUT')
+      },
+    },
+    blockPrivatePolicy
+  )
+  await assertRejectsWith(core.screenshot(shot({ url })), { code: 'navigation_failed', status: 502 })
+  await core.stop()
+})
+
+test('a popup navigation does not replace the landing URL the re-check validates (R3-6)', async () => {
+  // Rebinding model: the main frame's landing was allowed at fetch time but
+  // must be re-validated after capture. A popup that loads mid-capture must
+  // not overwrite that landing URL — the re-check must still catch the flip.
+  let rebindFlipped = false
+  const rebindPolicy = {
+    assertUrl: async (u) => {
+      if (u === 'http://victim.example/' && rebindFlipped) {
+        throw new WebsnapError('blocked_address', 400, { url: u })
+      }
+    },
+  }
+  const { core, fake } = await makeCore(
+    {
+      goto: async () => ({}),
+      finalUrl: () => 'http://victim.example/',
+      screenshot: async () => {
+        rebindFlipped = true
+        const handler = fake.getRouteHandler()
+        await handler(
+          hopStub(
+            { url: 'https://popup.example/', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true, frame: () => ({ id: 'popup' }) },
+            { 'https://popup.example/': () => ({ status: () => 200, headers: () => ({}) }) }
+          )
+        )
+        return Buffer.from('fakepng')
+      },
+    },
+    rebindPolicy
+  )
+  await assertRejectsWith(core.screenshot(shot({ url: 'http://victim.example/' })), { code: 'blocked_address', status: 400 })
+  await core.stop()
+})
+
+test('a selector capture interrupted by a policy abort is capture_failed, not invalid_selector (R3-10)', async () => {
+  // The finding-2 scenario: the selector is valid and present, but the page
+  // navigates itself to a blocked URL mid-capture, the proxy aborts the
+  // navigation, and the in-flight selector capture is torn down with a
+  // non-timeout error. That is an interrupted capture (502), not a client
+  // error about the selector (400).
+  const { core, fake } = await makeCore(
+    {
+      ...gotoPublicIp,
+      locatorScreenshot: async () => {
+        const handler = fake.getRouteHandler()
+        await handler(
+          hopStub(
+            { url: 'http://192.168.1.1/selfnav', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true, frame: () => MAINFRAME },
+            {}
+          )
+        )
+        throw new Error('Target page, context or browser has been closed')
+      },
+    },
+    blockPrivatePolicy
+  )
+  await assertRejectsWith(
+    core.screenshot(shot({ url, selector: 'pre' })),
+    { code: 'capture_failed', status: 502 }
+  )
+  await core.stop()
+})
+
+test('a policy-refused WebSocket target is closed before the handshake is relayed (R3-4)', async () => {
+  // WebSocket handshakes never enter context.route — they were the one
+  // request class that bypassed the policy entirely. routeWebSocket closes
+  // a refused ws:// target locally; an allowed one is relayed normally.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const wsHandler = fake.getWsHandler()
+  assert.ok(wsHandler, 'a WebSocket route handler must be registered')
+  const closed = []
+  const connected = []
+  const ws = (u) => ({
+    url: () => u,
+    close: async (opts) => closed.push({ u, opts }),
+    connectToServer: async () => connected.push(u),
+  })
+  await wsHandler(ws('ws://192.168.1.1/wsprobe'))
+  await wsHandler(ws('wss://example.com/ws'))
+  assert.equal(closed.length, 1, 'the refused target is closed, never relayed')
+  assert.equal(closed[0].u, 'ws://192.168.1.1/wsprobe')
+  assert.equal(closed[0].opts.code, 1008)
+  assert.deepEqual(connected, ['wss://example.com/ws'], 'allowed WebSocket targets are relayed to their servers')
   await core.stop()
 })
 
@@ -645,7 +864,7 @@ test('a response without content-length is fulfilled as usual', async () => {
 
 test('a full-page capture over the device-pixel budget is refused', async () => {
   const { core } = await makeCore(
-    { ...gotoPublicIp, evaluate: async () => 20000 },
+    { ...gotoPublicIp, evaluate: async () => ({ width: 2000, height: 20000 }) },
     allowAllPolicy
   )
   await assertRejectsWith(
@@ -654,9 +873,39 @@ test('a full-page capture over the device-pixel budget is refused', async () => 
   )
 })
 
+test('a full-page capture is refused on WIDTH alone — the document width is measured, not the viewport (R2-7)', async () => {
+  // The round-2 bug: the budget used the viewport width while the capture
+  // rasters the document — a 16000x16000 page passed a 33.5M-px budget with
+  // a 1000px viewport.
+  const { core } = await makeCore(
+    { ...gotoPublicIp, evaluate: async () => ({ width: 16000, height: 16000 }) },
+    allowAllPolicy
+  )
+  await assertRejectsWith(
+    core.screenshot(shot({ url, full_page: true, viewport: { width: 1000, height: 800 } })),
+    { code: 'capture_too_large', status: 400 }
+  )
+})
+
+test('an allowed full-page capture is pinned to the measured size by an explicit clip (R3-7)', async () => {
+  // A page that keeps growing after the measurement must not be able to
+  // raster more pixels than were budgeted: the capture is a clip of the
+  // measured document size, not an open-ended fullPage shot.
+  const { core, fake } = await makeCore(
+    { ...gotoPublicIp, evaluate: async () => ({ width: 2000, height: 2000 }) },
+    allowAllPolicy
+  )
+  const result = await core.screenshot(shot({ url, full_page: true, viewport: { width: 1000, height: 800 } }))
+  assert.equal(result.toString(), 'fakepng')
+  const opts = fake.calls.screenshot[0]
+  assert.equal(opts.fullPage, false, 'the capture is a clip, not fullPage')
+  assert.deepEqual(opts.clip, { x: 0, y: 0, width: 2000, height: 2000 })
+  await core.stop()
+})
+
 test('a modest full-page capture is allowed', async () => {
   const { core } = await makeCore(
-    { ...gotoPublicIp, evaluate: async () => 2000 },
+    { ...gotoPublicIp, evaluate: async () => ({ width: 1000, height: 2000 }) },
     allowAllPolicy
   )
   const result = await core.screenshot(shot({ url, full_page: true, viewport: { width: 1000, height: 800 } }))
@@ -667,6 +916,30 @@ test('a modest full-page capture is allowed', async () => {
 test('a hung context setup is cut off by the job deadline', async () => {
   const { core } = await makeCore({ hangContext: true }, allowAllPolicy)
   await assertRejectsWith(core.screenshot(shot({ url, timeout_ms: 100 })), { code: 'timeout', status: 504 })
+})
+
+test('a deadline during a relaunch leaks no browser or context and runs no late goto (R3-5)', async () => {
+  const { core, fake } = await makeCore({ launchDelayMs: 1500, ...gotoPublicIp }, allowAllPolicy)
+  // Kill the healthy start-up browser so the next job relaunches, slowly —
+  // slower than the deadline plus its 1s grace (100ms job + 1000ms).
+  fake.disconnect()
+  // Job 1's deadline fires while the launch is still in flight.
+  await assertRejectsWith(core.screenshot(shot({ url, timeout_ms: 100 })), { code: 'timeout', status: 504 })
+  // The queue frees immediately; job 2 runs while job 1's launch is pending.
+  const second = await core.screenshot(shot({ url, timeout_ms: 10000 }))
+  assert.equal(second.toString(), 'fakepng')
+  assert.equal(
+    fake.calls.launch.length,
+    2,
+    'exactly one relaunch: start-up + one shared in-flight launch, never one per job'
+  )
+  assert.equal(fake.calls.goto.length, 1, 'the abandoned job must never run goto after its 504')
+  assert.equal(
+    fake.calls.contextCloses.length,
+    fake.calls.newContext.length,
+    'every created context must be closed, including one that resolved after its job returned'
+  )
+  await core.stop()
 })
 
 test('without a policy, no request-level checks run (main.js always wires one)', async () => {

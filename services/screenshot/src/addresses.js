@@ -111,9 +111,11 @@ export function isLoopbackIp(ip) {
   return classifyIp(ip) === 'loopback'
 }
 
-// Judge a connected address directly (no name, no lookup): used for the IP
-// Chromium actually connected to, response.serverAddr(). Async so callers
-// always get a promise (the policy interface is awaitable).
+// Judge a connected address directly (no name, no lookup): a public helper
+// for embedders and tests. The default main.js wiring uses only assertUrl —
+// no post-connect check exists on this stack (response.serverAddr() is
+// always empty on the pinned Playwright, so the one attempted was removed).
+// Async so callers always get a promise (the policy interface is awaitable).
 export async function assertAllowedIp(ip, { allowPrivate }) {
   assertAddress(ip, ip, allowPrivate)
 }
@@ -138,12 +140,16 @@ function assertAddress(address, hostname, allowPrivate) {
   if (!allowPrivate && isBlockedIp(address)) throw blockedError(hostname)
 }
 
-// The target host is resolved once, here; navigation resolves it again and
-// follows redirects. The second half of that gap is closed in core: every
-// request the page issues is checked in a context.route handler before it
-// is sent, and the main frame's connected address (response.serverAddr()) is
-// validated after goto. In-page post-load activity is therefore stopped at
-// the request level, not just at the URL level.
+// The target host is resolved once, here; the route handler resolves it
+// again before its own fetch, both through the host resolver. That leaves a
+// small in-process DNS-rebinding window between the check and the fetch —
+// it is NOT closed (a response.serverAddr() check was removed as
+// unimplementable on this Playwright stack, and comments must not imply
+// otherwise). Enforcement is request-level: every request the page issues
+// is checked in a context.route handler before it is sent, and every
+// WebSocket handshake in a routeWebSocket handler, so in-page post-load
+// activity is stopped at the request level, not just at the URL level. The
+// window is documented as a residual in the README.
 export async function assertAllowedHost(url, { allowPrivate }) {
   const { hostname: rawHost } = new URL(url)
   // URL.hostname keeps brackets on IPv6 literals ([::1]), which isIP rejects.
