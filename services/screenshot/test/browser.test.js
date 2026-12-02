@@ -30,6 +30,14 @@ async function getFixture() {
   if (fixturePromise === null) {
     fixturePromise = new Promise((resolve) => {
       fixtureServer = http.createServer((req, res) => {
+        if (req.url === '/tall') {
+          // R4-A fixture: a document 900 wide and 3000 tall (zero body
+          // margin so the measured scroll size is exactly 900x3000), for
+          // asserting the REAL captured image dimensions against the viewport.
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end('<!doctype html><body style="margin:0"><div style="width:900px;height:3000px;background:rebeccapurple"></div></body>')
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'text/html' })
         res.end(FIXTURE_HTML)
       })
@@ -39,6 +47,14 @@ async function getFixture() {
     })
   }
   return fixturePromise
+}
+
+// PNG IHDR: bytes 16-23 hold width and height as big-endian uint32.
+function pngDimensions(buffer) {
+  return {
+    width: buffer.readUInt32BE(16),
+    height: buffer.readUInt32BE(20),
+  }
 }
 
 let corePromise = null
@@ -548,6 +564,19 @@ test('an unreachable URL is 502 navigation_failed', async (t) => {
       return true
     }
   )
+})
+
+test('a full-page capture returns the real document size, not the viewport (R4-A)', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const core = await getCore()
+  const base = await getFixture()
+  const image = await core.screenshot(
+    shot({ url: `${base}tall`, full_page: true, viewport: { width: 800, height: 600 } })
+  )
+  const { width, height } = pngDimensions(image)
+  assert.equal(width, 900, 'the capture is document-wide, not viewport-wide')
+  assert.equal(height, 3000, 'the capture is full-document height, not viewport height')
 })
 
 test('pdf of the fixture page produces a real PDF', async (t) => {
