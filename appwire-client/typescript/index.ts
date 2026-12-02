@@ -319,6 +319,7 @@ export {
   isInstanceRemoveApplied,
   isInstanceRenamePersisted,
   isMethodNotFound,
+  isOutlineUnsupportedError,
   isSocketDroppedError,
   isStaleCursorError,
   isTranscriptHistoryFailedError,
@@ -371,6 +372,7 @@ export type { HistoryServingFacts } from "./historyServing";
 export { historyFallback, historyReplacesWindow, historyServingFacts } from "./historyServing";
 export type { NormalizedHostDiagnostic } from "./hostDiagnostic";
 export {
+  hostEntryWithEvenerPath,
   latestOperationFromPage,
   normalizeHostDiagnostic,
   operationShownInIncarnation,
@@ -399,7 +401,8 @@ export {
 } from "./hostMutations";
 export type { HostDependentDiscoveryMethod } from "./hostRouting";
 export { HOST_DEPENDENT_DISCOVERY_METHODS, hostRequest, isLocalHost, LOCAL_HOST, normalizeHost } from "./hostRouting";
-export { housekeepingAction } from "./housekeepingSteps";
+export type { AgentNoteBody } from "./housekeepingSteps";
+export { agentNoteBody, housekeepingAction, noteLeft } from "./housekeepingSteps";
 export type { HubOverviewClient, HubOverviewListener, HubOverviewState, HubOverviewStore } from "./hubOverview";
 export { createHubOverviewStore } from "./hubOverview";
 export type {
@@ -590,6 +593,16 @@ export {
 } from "./memorySteps";
 export { MERMAID_FORBID_TAGS, MERMAID_SANITIZE_CONFIG } from "./mermaidSecurity";
 export type {
+  CachedItemBody,
+  CachedOutlineItem,
+  CachedSessionHeader,
+  CachedSessionMeta,
+  CachedSessionOutline,
+  CachedTurnScalars,
+  CacheFence,
+  CacheResolvedIdentity,
+  CacheSourceAuthority,
+  CacheWriteOutcome,
   CapabilitySource,
   HistoryState,
   ItemFile,
@@ -597,6 +610,8 @@ export type {
   ItemModel,
   ModelRetryState,
   OlderFrontier,
+  OutlineCacheWrite,
+  OutlineWriteMode,
   ThreadDiagnostics,
   ThreadModel,
   TurnModel,
@@ -650,7 +665,6 @@ export {
   retryEligibility,
 } from "./retryEligibility";
 export type {
-  PluginComponentsReadArgs,
   PluginPreviewLoadState,
   PluginPreviewReadArgs,
   ScopedHostReadInputs,
@@ -660,7 +674,6 @@ export type {
 } from "./scopedHostRead";
 export {
   createScopedHostReadStore,
-  pluginComponentsReadInputs,
   pluginPreviewReadInputs,
   SCOPED_HOST_READ_DEBOUNCE_MS,
 } from "./scopedHostRead";
@@ -781,6 +794,7 @@ export {
   sessionControls,
   TURN_RUNNING,
 } from "./submitRouting";
+export { isHighSurrogate, isLowSurrogate } from "./surrogates";
 export { ERROR_EVENT_KIND, echoesTurnError, isErrorEvent, systemEventWords } from "./systemEventCopy";
 export type { TaskCounts, TaskRow, TaskStatus, TaskStatusValue } from "./taskListData";
 export { isKnownTaskStatus, parseTaskListData, taskAggregateLabel, taskSettledCount } from "./taskListData";
@@ -856,16 +870,23 @@ export {
   clipJobID,
   formatByteCount,
   formatToolDuration,
+  intentDisposition,
+  intentTextOf,
+  leftoverArgs,
   lineCount,
   parseArgs,
   parseJSONObject,
+  rawArgumentsText,
+  statedIntentOf,
   str,
+  TOOL_BODY_MAX_CHARS,
   tailFold,
   tailFoldNote,
   tailSlice,
   trailingBracketFooter,
 } from "./toolCallText";
 export {
+  paintedJSONText,
   prettyJSON,
   type ShellOutput,
   shellOutput,
@@ -920,6 +941,37 @@ export {
   threadModelFromCache,
   threadModelFromCurrentState,
 } from "./transcriptCache";
+export {
+  chunkFrames,
+  chunkKey,
+  TRANSCRIPT_CACHE_MAX_CHUNK_BYTES,
+  utf8Length,
+} from "./transcriptCacheFrames";
+export type {
+  AppliedOutlineWrite,
+  BodyWritePlan,
+  BodyWritePlanInput,
+  EvictionBody,
+  EvictionPlan,
+  EvictionPlanInput,
+  EvictionSession,
+  OutlineWritePlan,
+  OutlineWritePlanInput,
+  TranscriptOutlineRow,
+  TranscriptTurnRow,
+} from "./transcriptCachePlanners";
+export {
+  compareOutlineRows,
+  outlineRow,
+  planBodyWrite,
+  planEviction,
+  planOutlineWrite,
+  positionKey,
+  transcriptCacheFence,
+  transcriptCacheKey,
+  transcriptFenceHolds,
+  turnRow,
+} from "./transcriptCachePlanners";
 // TranscriptDisplayConfig (an unused alias of TranscriptDisplayConfigV1) is
 // deliberately absent: the root publishes the wire type of that name from
 // types.gen, which it would shadow.
@@ -1014,6 +1066,7 @@ export {
   pruneBackgroundHistoryBodies,
   readDisposition,
   readWindowBounds,
+  withDisplay,
   withOlderFrontier,
 } from "./transcriptHistory";
 export {
@@ -1026,6 +1079,7 @@ export {
   joinedReasoningParagraphs,
   markItemIdentityOnly,
   markItemTextOmitted,
+  wireItemToModel,
 } from "./transcriptItems";
 export type {
   ProjectedAnchor,

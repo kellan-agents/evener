@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"primeradiant.com/evener/agent"
 	"primeradiant.com/evener/agent/execenv"
@@ -372,7 +373,7 @@ func pastThreadTurnsListOwned(
 	configureWindow func(*transcriptWindowPackOptions),
 ) (appwire.ThreadTurnsListResponse, bool, error) {
 	readParams := appwire.ThreadReadParams{Ref: params.Ref, ThreadID: params.ThreadID, IncludeTurns: true}
-	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit)
+	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit, params.ItemsView)
 	if err != nil {
 		return appwire.ThreadTurnsListResponse{}, true, err
 	}
@@ -382,7 +383,7 @@ func pastThreadTurnsListOwned(
 	}
 	if params.TurnWindow != nil {
 		loaded, _, err := resolveTranscriptWindowContinuation(ctx, params, itemLimit, func(ctx context.Context, selector *appwire.ThreadTurnWindow) (transcriptWindowLoadedRange, error) {
-			page, loadErr := pastEntryTurnWindowItems(ctx, entry, *selector, false)
+			page, loadErr := pastEntryTurnWindowItems(ctx, entry, *selector, false, params.Ref)
 			if loadErr != nil {
 				return transcriptWindowLoadedRange{}, loadErr
 			}
@@ -399,6 +400,7 @@ func pastThreadTurnsListOwned(
 			candidates, params.ThreadWindowParams, itemLimit,
 			transcriptWindowAppliedBySavedIndex, appitempaging.FetchCursorOriginSavedIndex,
 		)
+		options.JournalTarget = entry.Meta.ID
 		options.CanonicalizeCandidates = func(candidates []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
 			return canonicalizeTranscriptItemCandidatesWith(base, candidates, func(thread appwire.Thread) appwire.Thread {
 				return stampItemPageTurns(cfg, entry, thread)
@@ -421,12 +423,18 @@ func pastThreadTurnsListOwned(
 	if err != nil {
 		return appwire.ThreadTurnsListResponse{}, true, err
 	}
-	packed, packErr := packThreadTurnsItemCandidates(page.candidateResult(), func(response appwire.ThreadTurnsListResponse) (appwire.ThreadTurnsListResponse, error) {
-		thread := appwire.Thread{ID: entry.Meta.ID, SessionID: entry.Meta.ID, CWD: entry.Meta.EnvInfo.WorkingDir, Turns: response.Data}
-		thread = stampItemPageTurns(cfg, entry, thread)
-		response.Data = thread.Turns
+	base := appwire.Thread{ID: entry.Meta.ID, SessionID: entry.Meta.ID, CWD: entry.Meta.EnvInfo.WorkingDir}
+	packed, packErr := packThreadTurnsItemCandidatesWithOptions(page.candidateResult(), func(response appwire.ThreadTurnsListResponse) (appwire.ThreadTurnsListResponse, error) {
 		return response, nil
-	}, itemLimit)
+	}, packItemCandidatesOptions{
+		requestedLimit: itemLimit,
+		itemsView:      params.ItemsView,
+		canonicalizeCandidates: func(candidates []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
+			return canonicalizeTranscriptItemCandidatesWith(base, candidates, func(thread appwire.Thread) appwire.Thread {
+				return stampItemPageTurns(cfg, entry, thread)
+			})
+		},
+	})
 	if packErr != nil {
 		return appwire.ThreadTurnsListResponse{}, true, packErr
 	}
@@ -488,7 +496,7 @@ func pastEntryItemReadResponseOwned(
 	}
 	if !params.IncludeTurns {
 		if appwire.HistoryServingFactsRequested(ctx) {
-			page, err := pastEntryLatestItems(ctx, entry, 1, nil, false)
+			page, err := pastEntryLatestItems(ctx, entry, "", 1, nil, false, params.Ref)
 			if err != nil {
 				return appwire.ThreadReadResponse{}, true, err
 			}
@@ -501,15 +509,18 @@ func pastEntryItemReadResponseOwned(
 			BootGeneration:    appwire.DaemonlessBootGeneration,
 		}, true, nil
 	}
-	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit)
+	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit, params.ItemsView)
 	if err != nil {
 		return appwire.ThreadReadResponse{}, true, err
 	}
+	if params.ItemsView == appwire.ItemsViewOutline {
+		return pastEntryOutlineReadResponse(ctx, cfg, params, entry, thread, itemLimit)
+	}
 	var page pastItemPage
 	if params.TurnWindow != nil {
-		page, err = pastEntryTurnWindowItems(ctx, entry, *params.TurnWindow, true)
+		page, err = pastEntryTurnWindowItems(ctx, entry, *params.TurnWindow, true, params.Ref)
 	} else {
-		page, err = pastEntryLatestItems(ctx, entry, itemLimit, params.HeldSnapshot, true)
+		page, err = pastEntryLatestItems(ctx, entry, params.ItemsView, itemLimit, params.HeldSnapshot, true, params.Ref)
 	}
 	if err != nil {
 		return appwire.ThreadReadResponse{}, true, err
@@ -520,6 +531,7 @@ func pastEntryItemReadResponseOwned(
 				candidates, params.ThreadWindowParams, itemLimit,
 				transcriptWindowAppliedBySavedIndex, appitempaging.FetchCursorOriginSavedIndex,
 			)
+			options.JournalTarget = entry.Meta.ID
 			options.CanonicalizeCandidates = func(candidates []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
 				return canonicalizeTranscriptItemCandidatesWith(thread, candidates, func(candidateThread appwire.Thread) appwire.Thread {
 					return stampItemPageTurns(cfg, entry, candidateThread)
@@ -538,11 +550,18 @@ func pastEntryItemReadResponseOwned(
 				return response, nil
 			}, options)
 		}
-		return packThreadReadItemCandidates(candidates, enrich, itemLimit)
+		return packThreadReadItemCandidatesWithOptions(candidates, enrich, packItemCandidatesOptions{
+			requestedLimit: itemLimit,
+			itemsView:      params.ItemsView,
+			canonicalizeCandidates: func(candidates []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
+				return canonicalizeTranscriptItemCandidatesWith(thread, candidates, func(candidateThread appwire.Thread) appwire.Thread {
+					return stampItemPageTurns(cfg, entry, candidateThread)
+				})
+			},
+		})
 	}
 	packed, packErr := pack(page.candidateResult(), func(response appwire.ThreadReadResponse) (appwire.ThreadReadResponse, error) {
 		thread.Turns = response.Thread.Turns
-		thread = stampItemPageTurns(cfg, entry, thread)
 		thread = stampDerivedTotalsWith(cfg, entry, thread, page.Derived)
 		response.Thread = thread
 		response.LatestExecutionTurnID = page.LatestExecutionTurnID
@@ -558,6 +577,190 @@ func pastEntryItemReadResponseOwned(
 	packed.Changes = pastHistoryChanges(cfg, entry, page.Changes, packed.Thread.Turns)
 	packed.ServingFacts = savedServingFacts(page.AsOf)
 	return packed, true, nil
+}
+
+// pastEntryOutlineReadResponse answers an outline read from the saved index.
+// A resumable held snapshot returns only its delta, with no turns; everything
+// else returns a newest outline window marked as replacing the held history.
+func pastEntryOutlineReadResponse(
+	ctx context.Context,
+	cfg hubcore.WebConfig,
+	params appwire.ThreadReadParams,
+	entry hubcore.PastEntry,
+	thread appwire.Thread,
+	itemLimit int,
+) (appwire.ThreadReadResponse, bool, error) {
+	page, err := pastEntryOutlineItems(ctx, entry, itemLimit, params.HeldSnapshot, true, params.Ref)
+	if err != nil {
+		return appwire.ThreadReadResponse{}, true, err
+	}
+	thread.Turns = nil
+	thread = stampDerivedTotalsWith(cfg, entry, thread, page.Derived)
+	if page.DeltaOnly {
+		response := stampSavedOutlineRead(appwire.ThreadReadResponse{Thread: thread}, page, params)
+		response.Changes = pastHistoryChanges(cfg, entry, page.Changes, nil)
+		return response, true, nil
+	}
+	packed, packErr := packThreadReadItemCandidatesWithOptions(page.candidateResult(), func(response appwire.ThreadReadResponse) (appwire.ThreadReadResponse, error) {
+		thread.Turns = response.Thread.Turns
+		thread = stampDerivedTotalsWith(cfg, entry, thread, page.Derived)
+		response.Thread = thread
+		response.LatestExecutionTurnID = page.LatestExecutionTurnID
+		return response, nil
+	}, packItemCandidatesOptions{
+		requestedLimit: itemLimit,
+		itemsView:      appwire.ItemsViewOutline,
+		canonicalizeCandidates: func(candidates []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
+			return canonicalizeTranscriptItemCandidatesWith(thread, candidates, func(candidateThread appwire.Thread) appwire.Thread {
+				return stampItemPageTurns(cfg, entry, candidateThread)
+			})
+		},
+	})
+	if packErr != nil {
+		return appwire.ThreadReadResponse{}, true, packErr
+	}
+	return stampSavedOutlineRead(packed, page, params), true, nil
+}
+
+// stampSavedOutlineRead applies a saved outline page's serving identity to a
+// delta reply or a packed page.
+func stampSavedOutlineRead(response appwire.ThreadReadResponse, page pastItemPage, params appwire.ThreadReadParams) appwire.ThreadReadResponse {
+	response.RequestGeneration = params.RequestGeneration
+	response.BootGeneration = appwire.DaemonlessBootGeneration
+	response.Snapshot = &page.Snapshot
+	response.Authoritative = true
+	response.LatestExecutionTurnID = page.LatestExecutionTurnID
+	response.ServingFacts = savedServingFacts(page.AsOf)
+	response.DeltaOnly = page.DeltaOnly
+	response.ReplacedHeldHistory = page.ReplacedHeldHistory
+	return response
+}
+
+// fetchHistoryItems hydrates full items at positions the client's outline page
+// named. A live or remote source owns the answer when it is serving the thread;
+// otherwise the saved index answers under its own incarnation and serving
+// facts. The method never subscribes.
+func (o *sessionOperations) fetchHistoryItems(ctx context.Context, params appwire.ThreadHistoryItemsFetchParams) (appwire.ThreadHistoryItemsFetchResponse, error) {
+	ctx = appwire.WithHistoryServingFacts(ctx)
+	if err := appwire.ValidateThreadHistoryItemsFetchParams(params); err != nil {
+		return appwire.ThreadHistoryItemsFetchResponse{}, err
+	}
+	if err := deletionFenceError(o.cfg, params.Ref, params.ThreadID, ""); err != nil {
+		return appwire.ThreadHistoryItemsFetchResponse{}, err
+	}
+	source, srcErr := sourceForThreadWithDeletionFence(ctx, o.cfg, o.sources, params.Ref, params.ThreadID)
+	if srcErr != nil {
+		if isTargetDeletedError(srcErr) {
+			return appwire.ThreadHistoryItemsFetchResponse{}, srcErr
+		}
+		saved, found, savedErr := fetchSavedHistoryItems(ctx, o.cfg, params)
+		if savedErr != nil {
+			return appwire.ThreadHistoryItemsFetchResponse{}, savedErr
+		}
+		if found {
+			return saved, nil
+		}
+		return appwire.ThreadHistoryItemsFetchResponse{}, srcErr
+	}
+	fetcher, ok := source.(appsource.HistoryItemsFetcher)
+	if !ok {
+		return appwire.ThreadHistoryItemsFetchResponse{}, appwire.OutlineUnsupported()
+	}
+	response, err := fetcher.FetchHistoryItems(ctx, params)
+	if err != nil {
+		// A dead local route with the roster establishing absence is an
+		// archived session: its saved index answers the same positions under
+		// its own incarnation.
+		if isDeadSessionError(err) && rosterEstablishesAbsence(ctx, o.cfg, appwire.ThreadReadParams{Ref: params.Ref, ThreadID: params.ThreadID}) {
+			saved, found, savedErr := fetchSavedHistoryItems(ctx, o.cfg, params)
+			if savedErr != nil {
+				return appwire.ThreadHistoryItemsFetchResponse{}, savedErr
+			}
+			if found {
+				return saved, nil
+			}
+		}
+		return response, err
+	}
+	return enrichFetchedHistoryItems(ctx, source, params, response), nil
+}
+
+// enrichFetchedHistoryItems runs the source's image passes over the fetched
+// bodies. The local passes need the session id and CWD, so they use one
+// metadata read; a remote source only has its hub-relative routes stripped.
+func enrichFetchedHistoryItems(
+	ctx context.Context,
+	source appsource.Source,
+	params appwire.ThreadHistoryItemsFetchParams,
+	response appwire.ThreadHistoryItemsFetchResponse,
+) appwire.ThreadHistoryItemsFetchResponse {
+	if len(response.Items) == 0 {
+		return response
+	}
+	carrier := appwire.Thread{Turns: []appwire.Turn{{Items: response.Items}}}
+	if threadImagesLocal(source) {
+		meta, err := source.ReadThread(ctx, appwire.ThreadReadParams{Ref: params.Ref, ThreadID: params.ThreadID, IncludeTurns: false})
+		if err != nil {
+			return response
+		}
+		carrier.ID = meta.Thread.ID
+		carrier.SessionID = meta.Thread.SessionID
+		carrier.CWD = meta.Thread.CWD
+	}
+	carrier = enrichSourcedThreadImages(source, carrier)
+	response.Items = carrier.Turns[0].Items
+	if response.ServedFrom == "" && source.ID() == appwire.LocalSourceID {
+		response.HistoryServingFacts = appwire.HistoryServingFacts{ServedFrom: "live-daemon", AsOf: time.Now().UTC().Format(time.RFC3339Nano)}
+	}
+	return response
+}
+
+// fetchSavedHistoryItems answers items/fetch from the saved index. Positions
+// from another incarnation are stale, never a partial answer.
+func fetchSavedHistoryItems(ctx context.Context, cfg hubcore.WebConfig, params appwire.ThreadHistoryItemsFetchParams) (appwire.ThreadHistoryItemsFetchResponse, bool, error) {
+	entry, ok := pastEntryForRead(cfg, appwire.ThreadReadParams{Ref: params.Ref, ThreadID: params.ThreadID})
+	if !ok {
+		return appwire.ThreadHistoryItemsFetchResponse{}, false, nil
+	}
+	var response appwire.ThreadHistoryItemsFetchResponse
+	err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
+		incarnation, err := index.Incarnation()
+		if err != nil {
+			return err
+		}
+		if incarnation != params.Incarnation {
+			return appwire.TranscriptItemCursorStale()
+		}
+		latest, err := index.Latest(1)
+		if err != nil {
+			return err
+		}
+		candidates, missing, err := index.CandidatesAt(params.Positions)
+		if err != nil {
+			return err
+		}
+		items, remaining, err := appitempaging.BoundHistoryItems(candidates)
+		if err != nil {
+			return err
+		}
+		carrier := appwire.Thread{
+			ID: entry.Meta.ID, SessionID: entry.Meta.ID, CWD: entry.Meta.EnvInfo.WorkingDir,
+			Turns: []appwire.Turn{{Items: items}},
+		}
+		carrier = stampItemPageTurns(cfg, entry, carrier)
+		response = appwire.ThreadHistoryItemsFetchResponse{
+			Items:              carrier.Turns[0].Items,
+			RemainingPositions: remaining,
+			MissingPositions:   missing,
+			Snapshot:           &appwire.SnapshotIdentity{Incarnation: latest.Incarnation, Length: latest.Length},
+			BootGeneration:     appwire.DaemonlessBootGeneration,
+		}
+		if facts := savedServingFacts(asOf); facts != nil {
+			response.HistoryServingFacts = *facts
+		}
+		return nil
+	})
+	return response, true, err
 }
 
 // pastTranscriptIndexes holds the hub's open transcript indexes, one per
@@ -578,6 +781,11 @@ type pastItemPage struct {
 	Identity              appitempaging.CursorIdentity
 	Exhausted             bool
 	Snapshot              appwire.SnapshotIdentity
+	// DeltaOnly marks an outline page that answers a held snapshot with the
+	// changes since it instead of a full window; ReplacedHeldHistory marks an
+	// outline window that replaces a held snapshot the index cannot resume.
+	DeltaOnly           bool
+	ReplacedHeldHistory bool
 	// Changes is what changed since the client's held snapshot, when the
 	// index could answer for it; nil sends the window as a full replacement.
 	Changes *transcriptindex.Changes
@@ -610,21 +818,29 @@ func (p pastItemPage) history() appsource.HistoryIdentity {
 	return appsource.HistoryIdentity{BootGeneration: appwire.DaemonlessBootGeneration, Snapshot: &p.Snapshot, Authoritative: true, ServingFacts: savedServingFacts(p.AsOf), LatestExecutionTurnID: p.LatestExecutionTurnID}
 }
 
-func pastItemPageFromWindow(entry hubcore.PastEntry, window transcriptindex.Window) pastItemPage {
+func pastItemPageFromWindow(entry hubcore.PastEntry, window transcriptindex.Window, requestRef string) pastItemPage {
 	return pastItemPage{
 		Candidates:            window.Candidates,
 		LatestExecutionTurnID: window.LatestExecutionTurnID,
-		Identity:              pastCursorIdentity(entry, window.Incarnation),
+		Identity:              pastCursorIdentity(entry, window.Incarnation, requestRef),
 		Exhausted:             !window.HasOlder,
 		Snapshot:              appwire.SnapshotIdentity{Incarnation: window.Incarnation, Length: window.Length},
 	}
 }
 
 // pastCursorIdentity names a daemonless page's cursors by the index
-// incarnation they were read from, so a cursor from before a rebuild is stale.
-func pastCursorIdentity(entry hubcore.PastEntry, incarnation string) appitempaging.CursorIdentity {
+// incarnation they were read from, so a cursor minted before a rebuild is
+// stale, and by the ref the request named, so minting and validation bind one
+// ref even when the request also names a replacement threadId. A read with no
+// usable ref of its own — a bare threadId, or a ref this hub cannot parse —
+// binds the resolved journal instead.
+func pastCursorIdentity(entry hubcore.PastEntry, incarnation, requestRef string) appitempaging.CursorIdentity {
+	threadRef := appwire.LocalRef(entry.Meta.ID).String()
+	if ref, err := appwire.ParseRef(requestRef); err == nil && ref.SourceID == appwire.LocalSourceID {
+		threadRef = requestRef
+	}
 	return appitempaging.CursorIdentity{
-		ThreadRef:         appwire.Ref{SourceID: appwire.LocalSourceID, ThreadID: entry.Meta.ID}.String(),
+		ThreadRef:         threadRef,
 		Incarnation:       incarnation,
 		ProjectionVersion: appitempaging.TranscriptItemProjectionVersion,
 	}
@@ -720,19 +936,19 @@ func answerPastTranscriptIndexError(entry hubcore.PastEntry, err error) error {
 // snapshot of the same incarnation, what changed since it. Only a caller that
 // returns the session totals (thread/read) asks for them with includeTotals; a
 // history page discards them and must not pay to derive them.
-func pastEntryLatestItems(ctx context.Context, entry hubcore.PastEntry, limit int, held *appwire.SnapshotIdentity, includeTotals bool) (pastItemPage, error) {
+func pastEntryLatestItems(ctx context.Context, entry hubcore.PastEntry, itemsView string, limit int, held *appwire.SnapshotIdentity, includeTotals bool, requestRef string) (pastItemPage, error) {
 	var page pastItemPage
 	err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
 		var window transcriptindex.Window
 		var changes *transcriptindex.Changes
 		if held == nil {
 			var err error
-			if window, err = index.Latest(limit); err != nil {
+			if window, err = index.LatestForView(limit, itemsView); err != nil {
 				return err
 			}
 		} else {
 			var err error
-			window, changes, err = index.LatestSince(limit, *held)
+			window, changes, err = index.LatestSinceForView(limit, *held, itemsView)
 			if errors.Is(err, transcriptindex.ErrUpdateLogTruncated) {
 				return appwire.TranscriptItemCursorStale()
 			}
@@ -740,7 +956,7 @@ func pastEntryLatestItems(ctx context.Context, entry hubcore.PastEntry, limit in
 				return err
 			}
 		}
-		page = pastItemPageFromWindow(entry, window)
+		page = pastItemPageFromWindow(entry, window, requestRef)
 		page.AsOf = asOf
 		if includeTotals {
 			page.Derived = pastIndexDerivedTotals(index, entry)
@@ -751,7 +967,7 @@ func pastEntryLatestItems(ctx context.Context, entry hubcore.PastEntry, limit in
 	return page, err
 }
 
-func pastEntryTurnWindowItems(ctx context.Context, entry hubcore.PastEntry, selector appwire.ThreadTurnWindow, includeTotals bool) (pastItemPage, error) {
+func pastEntryTurnWindowItems(ctx context.Context, entry hubcore.PastEntry, selector appwire.ThreadTurnWindow, includeTotals bool, requestRef string) (pastItemPage, error) {
 	var page pastItemPage
 	err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
 		resolved, err := index.ResolveTurnWindow(selector)
@@ -769,10 +985,52 @@ func pastEntryTurnWindowItems(ctx context.Context, entry hubcore.PastEntry, sele
 			Candidates:            resolved.Candidates,
 			TurnIDs:               resolved.TurnIDs,
 			LatestExecutionTurnID: latest.LatestExecutionTurnID,
-			Identity:              pastCursorIdentity(entry, resolved.Incarnation),
+			Identity:              pastCursorIdentity(entry, resolved.Incarnation, requestRef),
 			Exhausted:             true,
 			Snapshot:              appwire.SnapshotIdentity{Incarnation: resolved.Incarnation, Length: resolved.Length},
 		}
+		page.AsOf = asOf
+		if includeTotals {
+			page.Derived = pastIndexDerivedTotals(index, entry)
+		}
+		return nil
+	})
+	return page, err
+}
+
+// pastEntryOutlineItems reads one outline page, or the delta since held when
+// the index can still answer it. A held snapshot that cannot be resumed by the
+// same incarnation yields a replacing window in the same round trip.
+func pastEntryOutlineItems(ctx context.Context, entry hubcore.PastEntry, limit int, held *appwire.SnapshotIdentity, includeTotals bool, requestRef string) (pastItemPage, error) {
+	var page pastItemPage
+	err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
+		latest, err := index.Latest(1)
+		if err != nil {
+			return err
+		}
+		page = pastItemPage{LatestExecutionTurnID: latest.LatestExecutionTurnID}
+		if held != nil && held.Incarnation == latest.Incarnation && held.Length <= latest.Length {
+			changes, fits, err := index.OutlineSince(held.Length, limit, transcriptRPCResultSoftLimit)
+			if err != nil && !errors.Is(err, transcriptindex.ErrUpdateLogTruncated) {
+				return err
+			}
+			if err == nil && fits {
+				page.Snapshot = appwire.SnapshotIdentity{Incarnation: changes.Incarnation, Length: changes.Length}
+				page.Changes = &changes
+				page.DeltaOnly = true
+				page.AsOf = asOf
+				if includeTotals {
+					page.Derived = pastIndexDerivedTotals(index, entry)
+				}
+				return nil
+			}
+		}
+		window, err := index.Outline(limit, transcriptRPCResultSoftLimit)
+		if err != nil {
+			return err
+		}
+		page = pastItemPageFromWindow(entry, window, requestRef)
+		page.ReplacedHeldHistory = held != nil
 		page.AsOf = asOf
 		if includeTotals {
 			page.Derived = pastIndexDerivedTotals(index, entry)
@@ -796,10 +1054,24 @@ func pastIndexDerivedTotals(index pastTranscriptView, entry hubcore.PastEntry) *
 // pastEntryPageItems reads the page before the request's cursor, or before
 // its Before boundary with no cursor (appitempaging.Boundary), or the latest
 // window when it names neither. A cursor from another incarnation is stale:
-// the client re-reads the latest window.
+// the client re-reads the latest window. Outline pages read through the
+// outline projection, which applies the transcript RPC soft budget.
 func pastEntryPageItems(ctx context.Context, entry hubcore.PastEntry, params appwire.ThreadTurnsListParams, limit int) (pastItemPage, error) {
 	if params.Cursor == "" && params.Before == nil {
-		return pastEntryLatestItems(ctx, entry, limit, nil, false)
+		if params.ItemsView != appwire.ItemsViewOutline {
+			return pastEntryLatestItems(ctx, entry, params.ItemsView, limit, nil, false, params.Ref)
+		}
+		var page pastItemPage
+		err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
+			window, err := index.Outline(limit, transcriptRPCResultSoftLimit)
+			if err != nil {
+				return err
+			}
+			page = pastItemPageFromWindow(entry, window, params.Ref)
+			page.AsOf = asOf
+			return nil
+		})
+		return page, err
 	}
 	var page pastItemPage
 	err := withPastServingView(ctx, entry, func(index pastTranscriptView, asOf string) error {
@@ -807,11 +1079,16 @@ func pastEntryPageItems(ctx context.Context, entry hubcore.PastEntry, params app
 		if err != nil {
 			return err
 		}
-		before, err := appitempaging.Boundary(params, pastCursorIdentity(entry, incarnation))
+		before, err := appitempaging.Boundary(params, pastCursorIdentity(entry, incarnation, params.Ref))
 		if err != nil {
 			return err
 		}
-		window, err := index.Before(before, limit)
+		var window transcriptindex.Window
+		if params.ItemsView == appwire.ItemsViewOutline {
+			window, err = index.OutlineBefore(before, limit, transcriptRPCResultSoftLimit)
+		} else {
+			window, err = index.BeforeForView(before, limit, params.ItemsView)
+		}
 		if err != nil {
 			return err
 		}
@@ -819,7 +1096,7 @@ func pastEntryPageItems(ctx context.Context, entry hubcore.PastEntry, params app
 		if window.Incarnation != incarnation {
 			return appwire.TranscriptItemCursorStale()
 		}
-		page = pastItemPageFromWindow(entry, window)
+		page = pastItemPageFromWindow(entry, window, params.Ref)
 		page.AsOf = asOf
 		return nil
 	})
@@ -886,18 +1163,25 @@ func pastEntryForRead(cfg hubcore.WebConfig, params appwire.ThreadReadParams) (h
 	return cfg.Past.Find(threadID)
 }
 
+// localPastThreadID names the session whose persisted journal answers a saved
+// read, and whether this hub's own index answers at all. An explicit ThreadID
+// names that session, because a ref can outlive the session it was minted for:
+// Clear keeps the client's workspace ref while the replacement session gets a
+// new ID, so the ref's own thread ID is then the pre-Clear session. The ref
+// still decides whether this hub's saved index answers at all — a remote ref
+// leaves that to its owning hub, and an unparseable one leaves it to ordinary
+// source routing — and it names the session when no ThreadID is given.
 func localPastThreadID(params appwire.ThreadReadParams) (string, bool) {
+	threadID := strings.TrimSpace(params.ThreadID)
 	if params.Ref != "" {
 		ref, err := appwire.ParseRef(params.Ref)
-		if err != nil {
+		if err != nil || ref.SourceID != appwire.LocalSourceID {
 			return "", false
 		}
-		if ref.SourceID != appwire.LocalSourceID {
-			return "", false
+		if threadID == "" {
+			threadID = ref.ThreadID
 		}
-		return ref.ThreadID, true
 	}
-	threadID := strings.TrimSpace(params.ThreadID)
 	if threadID == "" {
 		return "", false
 	}
@@ -979,6 +1263,10 @@ func mergePastThreadForRead(ctx context.Context, cfg hubcore.WebConfig, params a
 	}
 	if live.CWD == "" {
 		live.CWD = past.CWD
+	}
+	// A daemon can move to another worktree before its next metadata save.
+	if live.GitInfo == nil && live.CWD == past.CWD {
+		live.GitInfo = past.GitInfo
 	}
 	if live.Source == "" {
 		live.Source = past.Source
@@ -1200,8 +1488,14 @@ func applyHubCapabilities(cfg hubcore.WebConfig, thread appwire.Thread) appwire.
 	thread = stampHubThreadKind(cfg, thread)
 	thread.Evener.Capabilities.PageBefore = hubPagesBefore(cfg, thread.Evener.Ref)
 	thread.Evener.Capabilities.VoiceArm = hubVoiceArm(cfg, thread)
-	thread.Evener.ArtifactsDir = hubArtifactsDir(cfg, thread.Evener.Ref)
-	thread.Evener.ScratchDir = hubScratchDir(cfg, thread.Evener.Ref)
+	// The roots of a remote thread live on the host that serves it, so this
+	// hub cannot resolve them. Keep the owning source's answer when the thread's
+	// own source is the ref's host; any other value names no path this hub can
+	// stand behind and stays empty.
+	if ref, err := appwire.ParseRef(thread.Evener.Ref); err != nil || ref.SourceID == appwire.LocalSourceID || ref.SourceID != thread.Source {
+		thread.Evener.ArtifactsDir = hubArtifactsDir(cfg, thread.Evener.Ref)
+		thread.Evener.ScratchDir = hubScratchDir(cfg, thread.Evener.Ref)
+	}
 	return thread
 }
 
@@ -1482,6 +1776,16 @@ func readablePastCapabilities() appwire.ThreadCapabilities {
 	return appwire.ThreadCapabilities{SharedNotes: true, PageBefore: true}
 }
 
+// listOwnershipError marks a saved roster row whose daemon ancestry no
+// longer resolves, for example a delegate whose parent session was deleted.
+// The roster projection keeps such a row read-only; strict reads still report
+// the wrapped error.
+type listOwnershipError struct{ err error }
+
+func (e listOwnershipError) Error() string { return e.err.Error() }
+
+func (e listOwnershipError) Unwrap() error { return e.err }
+
 func pastEntryThreadForList(ctx context.Context, cfg hubcore.WebConfig, entry hubcore.PastEntry) (appwire.Thread, error) {
 	if err := ctx.Err(); err != nil {
 		return appwire.Thread{}, err
@@ -1605,7 +1909,9 @@ func pastEntryThreadForList(ctx context.Context, cfg hubcore.WebConfig, entry hu
 	thread = applyThreadResumeRequirement(ctx, cfg, ref, entry.Meta.ID, thread)
 	if _, required, ownershipErr := restartRequiredDaemon(ctx, cfg, ref, entry.Meta.ID); ownershipErr != nil {
 		if !isDaemonDiscoveryError(ownershipErr) {
-			return appwire.Thread{}, ownershipErr
+			// The filled row rides beside the error so the roster projection can
+			// answer it read-only; every strict read returns the error.
+			return thread, listOwnershipError{err: ownershipErr}
 		}
 		thread.Evener.Capabilities = readablePastCapabilities()
 	} else if required {
@@ -1661,6 +1967,10 @@ func projectPastEntryThread(ctx context.Context, cfg hubcore.WebConfig, entry hu
 	thread, err := pastEntryThreadForList(ctx, cfg, entry)
 	if err != nil {
 		return appwire.Thread{}, err
+	}
+	branch, origin := entry.Meta.EnvInfo.GitBranch, sanitizeGitRemote(entry.Meta.EnvInfo.GitOriginURL)
+	if branch != "" || origin != "" {
+		thread.GitInfo = &appwire.GitInfo{Branch: branch, OriginURL: origin}
 	}
 	if projection.tasks {
 		thread.Evener.Tasks = persistedTaskAggregate(entry.StateDir, entry.Meta.ID)
@@ -1976,6 +2286,9 @@ func enrichThreadFileBackedOutputImages(thread appwire.Thread) appwire.Thread {
 			if item.CallID != "" && item.ArgumentsJSON != "" {
 				argsByCallID[item.CallID] = item.ArgumentsJSON
 			}
+			if clearNonProducingOutlineImagePaths(&item) {
+				thread.Turns[ti].Items[ii] = item
+			}
 			if item.Status != appwire.TurnStatusCompleted {
 				continue
 			}
@@ -1983,7 +2296,7 @@ func enrichThreadFileBackedOutputImages(thread appwire.Thread) appwire.Thread {
 			if argsJSON == "" && item.CallID != "" {
 				argsJSON = argsByCallID[item.CallID]
 			}
-			fileBacked := outputImagesForToolCall(sessionID, cwd, item.ToolName, argsJSON, item.Output)
+			fileBacked := outputImagesForOutlineItem(sessionID, cwd, item.ToolName, argsJSON, item.Output, item.OutlineMeta)
 			if len(fileBacked) == 0 {
 				continue
 			}

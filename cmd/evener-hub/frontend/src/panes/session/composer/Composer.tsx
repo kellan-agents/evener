@@ -84,7 +84,7 @@ import { useAskDockPending } from "./askDockPending";
 import { AttachControl } from "./attachments/AttachControl";
 import { filesFromClipboard } from "./attachments/clipboard";
 import { ImagePickerInput } from "./attachments/ImagePickerInput";
-import { type TextEditor, useAttachments } from "./attachments/useAttachments";
+import { stagedIdsOf, type TextEditor, useAttachments } from "./attachments/useAttachments";
 import { CurrentWork } from "./CurrentWork";
 import styles from "./composer.module.css";
 import { consumeComposerFocus, requestComposerFocus, useComposerFocusRequest } from "./composerFocus";
@@ -307,11 +307,6 @@ function ComposerWithSubmission({
     tellIPhoneHost({ type: "sharePlaced", id, path });
     setShareWriteFailure((pending) => (pending?.id === id ? null : pending));
   }
-  useIPhoneShare(focused && !activeRecoveryId ? sharePath : null, (id, text) => {
-    if (!sharePath) return;
-    if (source.placeShare(id, text)) acknowledgeShare(id, sharePath);
-    else setShareWriteFailure({ id, text, path: sharePath, ownerId: compositionOwnerId });
-  });
   function retryShareWrite(): void {
     if (!shareFailureIsCurrent || !shareWriteFailure || !sharePath) return;
     const { id, text, path } = shareWriteFailure;
@@ -589,10 +584,11 @@ function ComposerWithSubmission({
         return { text: textRef.current, cursor, selection };
       },
       write: (nextText, cursor, editSource, splice, restoredMentions) => {
-        // Background cleanup changes this editor without claiming a shared
-        // draft that another composer has edited in the meantime. Ownership is
-        // the persisted revision identity, not a tab-local counter: two tabs
-        // share one draft, and the counter cannot see the other tab's write.
+        // A background edit (cleanup, or the raster-to-file rewrite) changes
+        // this editor without claiming a shared draft that another composer has
+        // edited in the meantime. Ownership is the persisted revision identity,
+        // not a tab-local counter: two tabs share one draft, and the counter
+        // cannot see the other tab's write.
         const mayPersist = editSource === undefined || editSource === "edit" || source.ownsDraftRevision();
         writeDraft(nextText, mayPersist, editSource, splice, restoredMentions);
         scheduleCursorRestore(cursor);
@@ -659,6 +655,27 @@ function ComposerWithSubmission({
   const attachments = useAttachments(source.editor, source.attachments);
   const attachmentItemsRef = useRef(attachments.items);
   attachmentItemsRef.current = attachments.items;
+  // A text-only share is acknowledged as soon as its draft record saves. A
+  // share carrying files is not: its bytes are staged only in this page's
+  // memory until the turn commits to the durable outbox, and acknowledging
+  // early would let iOS delete the App Group copy the person has not sent yet.
+  useIPhoneShare(focused && !activeRecoveryId ? sharePath : null, (id, text, files) => {
+    if (!sharePath) return;
+    if (files.length === 0) {
+      if (source.placeShare(id, text)) acknowledgeShare(id, sharePath);
+      else setShareWriteFailure({ id, text, path: sharePath, ownerId: compositionOwnerId });
+      return;
+    }
+    if (source.hasAcceptedFileShare(id)) return;
+    if (text.trim()) editText(mergeDraftText(textRef.current, text));
+    const stagedIds = () => new Set(stagedIdsOf(source.attachments.getState().items));
+    const before = stagedIds();
+    attachments.ingestFiles(files, (message) => toasts.push("error", message, "attachment-rejected"), {
+      insertAt: "end",
+    });
+    const ids = new Set([...stagedIds()].filter((stagedId) => !before.has(stagedId)));
+    source.acceptFileShare(id, sharePath, ids, files.length);
+  });
 
   const replaceComposerWithGoalDraft = (objective: string): void => {
     // Invalidate queued recovery work before clearing ownership. Any operation

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -120,7 +121,7 @@ type relaySessionLease struct {
 	id      uint64
 	once    sync.Once
 	// subscribedRefs records the params of every read that asked the daemon
-	// to subscribe this ref. Recovery re-subscribes the canonical feed only
+	// to subscribe one delivery target. Recovery re-subscribes the canonical feed only
 	// while some live lease holds demand, and releasing the last demanding
 	// lease withdraws the subscription: a binding-retention lease that never
 	// asked must not keep the daemon counting a consumer that either left
@@ -128,7 +129,24 @@ type relaySessionLease struct {
 	// recovery must re-issue each demanded read; the last reader's params
 	// alone cannot rebuild a subscription a later snapshot read overwrote.
 	// Guarded by session.mu.
-	subscribedRefs map[string]appwire.ThreadReadParams
+	subscribedRefs map[string]relaySubscriptionDemand
+}
+
+// relaySubscriptionDemand is one live lease's subscription to one canonical
+// delivery target. WireRef is the exact ref the daemon was asked to subscribe,
+// retained for withdrawal because an alias and the canonical root can name the
+// same subscription. Params is the replayable read, canonicalized on success.
+type relaySubscriptionDemand struct {
+	Key     string
+	WireRef string
+	Params  appwire.ThreadReadParams
+}
+
+func (d relaySubscriptionDemand) unsubscribeParams() appwire.ThreadUnsubscribeParams {
+	if d.WireRef != "" {
+		return appwire.ThreadUnsubscribeParams{Ref: d.WireRef}
+	}
+	return appwire.ThreadUnsubscribeParams{ThreadID: d.Params.ThreadID}
 }
 
 type relayHandoff struct {
@@ -284,6 +302,124 @@ func (s *relaySession) read(ctx context.Context, lease *relaySessionLease, param
 	return s.readWithRoutePublication(ctx, lease, params, nil)
 }
 
+type relayDemandRollback struct {
+	lease             *relaySessionLease
+	provisionalKey    string
+	provisional       relaySubscriptionDemand
+	provisionalBefore relaySubscriptionDemand
+	hadProvisional    bool
+	canonicalKey      string
+	canonicalBefore   relaySubscriptionDemand
+	hadCanonical      bool
+	recorded          bool
+}
+
+// runDemandRollback restores exactly the subscription state the failed read
+// displaced. A demand another live lease also holds is never withdrawn.
+func (s *relaySession) runDemandRollback(rollback relayDemandRollback) {
+	if rollback.lease == nil || rollback.provisionalKey == "" {
+		return
+	}
+	s.mu.Lock()
+	if rollback.recorded && rollback.canonicalKey != rollback.provisionalKey {
+		if rollback.hadCanonical {
+			rollback.lease.subscribedRefs[rollback.canonicalKey] = rollback.canonicalBefore
+		} else {
+			delete(rollback.lease.subscribedRefs, rollback.canonicalKey)
+		}
+	}
+	if rollback.hadProvisional {
+		rollback.lease.subscribedRefs[rollback.provisionalKey] = rollback.provisionalBefore
+	} else {
+		delete(rollback.lease.subscribedRefs, rollback.provisionalKey)
+	}
+	withdraw := !rollback.hadProvisional &&
+		(!rollback.recorded || rollback.canonicalKey == rollback.provisionalKey || !rollback.hadCanonical)
+	if withdraw {
+		if s.refDemandedLocked(rollback.provisional.Key) ||
+			s.wireDemandedLocked(rollback.provisional.WireRef, rollback.provisional.Params.ThreadID) {
+			withdraw = false
+		}
+	}
+	if withdraw {
+		for _, other := range s.leases {
+			if other != rollback.lease && len(other.subscribedRefs) != 0 {
+				// Relay leases in one session address the same root thread
+				// family; an alias withdrawal could drop the root family's
+				// subscription another lease still holds.
+				withdraw = false
+				break
+			}
+		}
+	}
+	demand := rollback.provisional
+	s.mu.Unlock()
+	if withdraw {
+		go s.dropOrphanedSubscriptions([]relaySubscriptionDemand{demand})
+	}
+}
+
+// relayWireRef is the exact ref selector sent to the daemon. An empty value
+// means the read addressed the target by ThreadID.
+func relayWireRef(params appwire.ThreadReadParams) string {
+	return strings.TrimSpace(params.Ref)
+}
+
+// relayDemandKey is the provisional delivery key before a response names the
+// canonical target: the wire ref, else the bare thread id.
+func relayDemandKey(params appwire.ThreadReadParams) string {
+	if ref := strings.TrimSpace(params.Ref); ref != "" {
+		return ref
+	}
+	if threadID := strings.TrimSpace(params.ThreadID); threadID != "" {
+		return "thread:" + threadID
+	}
+	return ""
+}
+
+// relayCanonicalDeliveryKey resolves the target a subscription actually
+// covers. A root read is delivered by its stable workspace ref, whatever
+// alias addressed it; a descendant is delivered by its bare instance id and
+// must keep the wire ref recovery used.
+func relayCanonicalDeliveryKey(params appwire.ThreadReadParams, response appwire.ThreadReadResponse) (string, appwire.ThreadReadParams) {
+	replay := params
+	thread := response.Thread
+	if thread.Evener.Kind == "subagent" {
+		key := strings.TrimSpace(thread.ID)
+		if key == "" {
+			key = strings.TrimSpace(params.ThreadID)
+		}
+		if key == "" && params.Ref != "" {
+			if ref, err := appwire.ParseRef(params.Ref); err == nil {
+				key = ref.ThreadID
+			}
+		}
+		return key, replay
+	}
+	if ref := strings.TrimSpace(thread.Evener.Ref); ref != "" {
+		replay.Ref = ref
+		replay.ThreadID = ""
+		return ref, replay
+	}
+	return relayDemandKey(params), replay
+}
+
+// relayMetadataReadParams builds the metadata-only read recovery issues for one
+// target: its selector and subscribe decision, with every content selector left
+// zero, so recovery re-establishes a subscription without replaying a window.
+func relayMetadataReadParams(params appwire.ThreadReadParams) appwire.ThreadReadParams {
+	return appwire.ThreadReadParams{
+		Ref:       params.Ref,
+		ThreadID:  params.ThreadID,
+		Subscribe: params.Subscribe,
+	}
+}
+
+func sameRelayTarget(a, b appwire.ThreadReadParams) bool {
+	return strings.TrimSpace(a.Ref) == strings.TrimSpace(b.Ref) &&
+		strings.TrimSpace(a.ThreadID) == strings.TrimSpace(b.ThreadID)
+}
+
 func (s *relaySession) readWithRoutePublication(
 	ctx context.Context,
 	lease *relaySessionLease,
@@ -311,31 +447,66 @@ func (s *relaySession) readWithRoutePublication(
 	s.commandOwners++
 	if lease == nil && params.Subscribe {
 		// A recovery read re-subscribes on behalf of the leases that demanded
-		// the ref when the recovery plan was built. A demanding lease can
+		// the target when the recovery plan was built. A demanding lease can
 		// release while an earlier plan read holds the command gate: the
 		// release queues an orphaned-subscription withdrawal on this gate, but
 		// replaying the plan's stale Subscribe would re-create the
 		// subscription after the withdrawal ran, and nothing would withdraw it
-		// again — the daemon would count a consumer that left forever.
-		// Recompute demand here, under the gate, so a released ref is read
+		// again: the daemon would count a consumer that left forever.
+		// Recompute demand here, under the gate, so a released target is read
 		// without re-subscribing it; a lease that releases after this point
 		// queues a withdrawal behind this read that still covers it.
-		params.Subscribe = s.refDemandedLocked(params.Ref)
-	}
-	s.readParams = params
-	if lease != nil && params.Subscribe {
-		if lease.subscribedRefs == nil {
-			lease.subscribedRefs = map[string]appwire.ThreadReadParams{}
-		}
-		lease.subscribedRefs[params.Ref] = params
+		params.Subscribe = s.recoveryRefDemandedLocked(params.Ref, params.ThreadID)
 	}
 	s.mu.Unlock()
 
 	connection, err := s.ensureConnection(ctx)
 	if err != nil {
+		// The read failed with no connection to describe, so nothing has
+		// recorded the target recovery must resume: a dial that failed and a
+		// connection revoked before it was installed both land here, and
+		// without this record recovery plans nothing and never redials.
+		s.mu.Lock()
+		spawn := s.recordRecoveryTargetLocked(params)
+		s.mu.Unlock()
 		s.releaseCommand()
+		if spawn {
+			go s.recoverCanonicalFeed()
+		}
 		return RelayReadResult{}, err
 	}
+	features := connection.client.Features()
+	if outlineUnsupportedForPeer(features, params.ItemsView) {
+		s.releaseCommand()
+		return RelayReadResult{}, appwire.OutlineUnsupported()
+	}
+	params.ItemLimit = clampLegacyItemLimit(features, params.ItemLimit)
+
+	rollback := relayDemandRollback{lease: lease}
+	s.mu.Lock()
+	if s.closed || s.connection != connection || (lease != nil && s.leases[lease.id] != lease) {
+		// The connection is already gone, before an accepted read could record
+		// its target: keep the target so recovery redials it.
+		spawn := s.recordRecoveryTargetLocked(params)
+		s.mu.Unlock()
+		s.releaseCommand()
+		if spawn {
+			go s.recoverCanonicalFeed()
+		}
+		return RelayReadResult{}, appwire.SessionUnavailable("relay session is closed")
+	}
+	if lease != nil && params.Subscribe {
+		rollback.provisionalKey = relayDemandKey(params)
+		rollback.provisional = relaySubscriptionDemand{Key: rollback.provisionalKey, WireRef: relayWireRef(params), Params: params}
+		if lease.subscribedRefs == nil {
+			lease.subscribedRefs = map[string]relaySubscriptionDemand{}
+		}
+		rollback.provisionalBefore, rollback.hadProvisional = lease.subscribedRefs[rollback.provisionalKey]
+		lease.subscribedRefs[rollback.provisionalKey] = rollback.provisional
+	}
+	s.readParams = params
+	s.mu.Unlock()
+
 	s.publishPendingResync(params)
 
 	s.mu.Lock()
@@ -366,12 +537,32 @@ func (s *relaySession) readWithRoutePublication(
 	// derives its own demand from the leases rather than these params.
 	response, err := readThreadWindowTransfer(ctx, connection.client, params)
 	if err != nil {
+		s.runDemandRollback(rollback)
 		s.cancelCapture(capture)
 		if callerErr := ctx.Err(); callerErr != nil {
 			return RelayReadResult{}, callerErr
 		}
 		return RelayReadResult{}, localDaemonSubscribeReadError(err)
 	}
+	canonical, replay := relayCanonicalDeliveryKey(params, response)
+	s.mu.Lock()
+	if s.closed || s.connection != connection || (lease != nil && s.leases[lease.id] != lease) {
+		s.mu.Unlock()
+		s.runDemandRollback(rollback)
+		s.cancelCapture(capture)
+		return RelayReadResult{}, appwire.RetryableSessionUnavailable("relay connection ended before route publication")
+	}
+	if lease != nil && params.Subscribe {
+		if canonical != rollback.provisionalKey {
+			delete(lease.subscribedRefs, rollback.provisionalKey)
+		}
+		rollback.canonicalKey = canonical
+		rollback.canonicalBefore, rollback.hadCanonical = lease.subscribedRefs[canonical]
+		lease.subscribedRefs[canonical] = relaySubscriptionDemand{Key: canonical, WireRef: relayWireRef(params), Params: replay}
+		rollback.recorded = true
+	}
+	s.readParams = replay
+	s.mu.Unlock()
 	if routes != nil && routes.Publish != nil {
 		s.mu.Lock()
 		valid := !s.closed && s.capture == capture && s.connection == connection && capture.cutSeen
@@ -384,11 +575,13 @@ func (s *relaySession) readWithRoutePublication(
 		}
 		s.mu.Unlock()
 		if !valid {
+			s.runDemandRollback(rollback)
 			s.cancelCapture(capture)
 			return RelayReadResult{}, appwire.RetryableSessionUnavailable("relay connection ended before route publication")
 		}
 		publicationErr := routes.Publish(ctx, response.Thread)
 		if publicationErr != nil {
+			s.runDemandRollback(rollback)
 			s.cancelCapture(capture)
 			return RelayReadResult{}, publicationErr
 		}
@@ -397,9 +590,11 @@ func (s *relaySession) readWithRoutePublication(
 	select {
 	case <-capture.flushed:
 	case <-ctx.Done():
+		s.runDemandRollback(rollback)
 		s.cancelCapture(capture)
 		return RelayReadResult{}, ctx.Err()
 	case <-s.ctx.Done():
+		s.runDemandRollback(rollback)
 		s.cancelCapture(capture)
 		return RelayReadResult{}, appwire.SessionUnavailable("relay session is closed")
 	}
@@ -408,6 +603,7 @@ func (s *relaySession) readWithRoutePublication(
 	valid := !s.closed && s.capture == capture && s.connection == connection && capture.cutSeen
 	s.mu.Unlock()
 	if !valid {
+		s.runDemandRollback(rollback)
 		s.cancelCapture(capture)
 		return RelayReadResult{}, appwire.RetryableSessionUnavailable("relay connection ended during thread rejoin")
 	}
@@ -547,10 +743,7 @@ func (s *relaySession) disconnect(epoch uint64) {
 			s.commandGate <- struct{}{}
 		})
 	}
-	startRecovery := len(s.listeners) > 0 && !s.recovering
-	if startRecovery {
-		s.recovering = true
-	}
+	startRecovery := len(s.listeners) > 0 && s.claimRecoveryLocked()
 	s.mu.Unlock()
 	_ = connection.transport.Close()
 	s.maybeIdle()
@@ -656,6 +849,45 @@ func (s *relaySession) queueResyncLocked(params appwire.ThreadReadParams) {
 	s.queuePublishLocked(s.epoch, []appwire.Notification{resync}, nil)
 }
 
+// claimRecoveryLocked gives the caller the session's single recovery pass and
+// reports whether it must run it. Guarded by s.mu.
+func (s *relaySession) claimRecoveryLocked() bool {
+	if s.recovering {
+		return false
+	}
+	s.recovering = true
+	return true
+}
+
+// planRecoveryLocked returns the reads this pass must issue, and retires the
+// claim in the same critical section that finds nothing to plan. The plan
+// covers every target recorded up to this lock, so a failed read that records
+// one after it sees the claim retired and starts a pass of its own instead of
+// trusting a pass that has already planned. Guarded by s.mu.
+func (s *relaySession) planRecoveryLocked() (plan []appwire.ThreadReadParams, retiring bool) {
+	plan = s.recoveryReadPlanLocked()
+	if len(plan) == 0 {
+		s.recovering = false
+		return nil, true
+	}
+	return plan, false
+}
+
+// recordRecoveryTargetLocked keeps the target of a read that failed before its
+// connection existed, and claims the pass that redials it when none is running.
+// Recording and claiming are one step, so no interleaving leaves a recorded
+// target with no pass to resume it. It reports whether the caller must run
+// recoverCanonicalFeed. Guarded by s.mu.
+func (s *relaySession) recordRecoveryTargetLocked(params appwire.ThreadReadParams) bool {
+	if s.readParams.Ref == "" && s.readParams.ThreadID == "" {
+		s.readParams = params
+	}
+	if s.closed || len(s.listeners) == 0 {
+		return false
+	}
+	return s.claimRecoveryLocked()
+}
+
 func (s *relaySession) recoverCanonicalFeed() {
 	// Recovery uses the same serialized atomic read as a downstream rejoin.
 	// Only after the replacement connection has a live subscribed continuation
@@ -670,8 +902,11 @@ func (s *relaySession) recoverCanonicalFeed() {
 			s.mu.Unlock()
 			return
 		}
-		plan := s.recoveryReadPlanLocked()
+		plan, retiring := s.planRecoveryLocked()
 		s.mu.Unlock()
+		if retiring {
+			return
+		}
 
 		backoff := false
 		recovered := true
@@ -738,50 +973,82 @@ func (s *relaySession) recoverCanonicalFeed() {
 }
 
 // recoveryReadPlanLocked returns the reads recovery must issue, in order:
-// the last reader's ref first, then every other ref a live lease still
-// demands. The stored params are the LAST reader's, so their Subscribe flag
-// can misstate current demand in both directions: a retention read stores
-// false while a consumer is live, and a departed consumer leaves a stale
-// true behind. Ask the live leases instead — and keep every demanded ref in
-// the plan, because a later snapshot read of some other ref overwrites
-// readParams, and recovery that only re-read the last ref would leave the
-// overwritten subscription unrestored and its listeners never told to
-// re-read. Guarded by s.mu.
+// the last reader's target first, then every other canonical delivery target
+// a live lease still demands. The stored params are the LAST reader's, so
+// their Subscribe flag can misstate current demand in both directions: a
+// retention read stores false while a consumer is live, and a departed
+// consumer leaves a stale true behind. Ask the live leases instead. Every
+// plan read is metadata-only: recovery restores a feed, never a transcript
+// window. It returns nil when no target was ever stored and no lease demands
+// one, so recovery exits without reading. Guarded by s.mu.
 func (s *relaySession) recoveryReadPlanLocked() []appwire.ThreadReadParams {
-	params := s.readParams
-	// Fetch is a one-shot byte read, not a feed shape. A disconnect recovers
-	// the live subscription demand without replaying that cursor.
-	params.FetchCursor = ""
-	params.Subscribe = s.refDemandedLocked(params.Ref)
-	plan := []appwire.ThreadReadParams{params}
+	plan := make([]appwire.ThreadReadParams, 0, 4)
+	metadata := relayMetadataReadParams(s.readParams)
+	if metadata.Ref != "" || metadata.ThreadID != "" {
+		metadata.Subscribe = s.recoveryRefDemandedLocked(metadata.Ref, metadata.ThreadID)
+		plan = append(plan, metadata)
+	}
 
-	refs := make([]string, 0, 4)
-	demanded := make(map[string]appwire.ThreadReadParams, 4)
+	keys := make([]string, 0, 4)
+	demanded := make(map[string]relaySubscriptionDemand, 4)
 	for _, lease := range s.leases {
-		for ref, readParams := range lease.subscribedRefs {
-			if ref != params.Ref {
-				demanded[ref] = readParams
+		for key, demand := range lease.subscribedRefs {
+			if _, seen := demanded[key]; !seen {
+				demanded[key] = demand
+				keys = append(keys, key)
 			}
 		}
 	}
-	for ref := range demanded {
-		refs = append(refs, ref)
+	sort.Strings(keys)
+	for _, key := range keys {
+		params := relayMetadataReadParams(demanded[key].Params)
+		params.Subscribe = true
+		if len(plan) != 0 && sameRelayTarget(plan[0], params) {
+			continue
+		}
+		plan = append(plan, params)
 	}
-	sort.Strings(refs)
-	for _, ref := range refs {
-		readParams := demanded[ref]
-		readParams.Subscribe = true
-		plan = append(plan, readParams)
+	if len(plan) == 0 {
+		return nil
 	}
 	return plan
 }
 
-// refDemandedLocked reports whether any live lease still asks the daemon for
-// this ref's subscription. Guarded by s.mu.
+// refDemandedLocked reports whether any live lease still demands this
+// canonical delivery key. Guarded by s.mu.
 func (s *relaySession) refDemandedLocked(ref string) bool {
 	for _, lease := range s.leases {
 		if _, ok := lease.subscribedRefs[ref]; ok {
 			return true
+		}
+	}
+	return false
+}
+
+// recoveryRefDemandedLocked reports whether a stored target is still demanded
+// either by its canonical key or by the wire selector a descendant read used.
+// Guarded by s.mu.
+func (s *relaySession) recoveryRefDemandedLocked(ref, threadID string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref != "" && s.refDemandedLocked(ref) {
+		return true
+	}
+	return s.wireDemandedLocked(ref, threadID)
+}
+
+// wireDemandedLocked reports whether a live lease still holds a subscription
+// asked for with this exact wire selector. Guarded by s.mu.
+func (s *relaySession) wireDemandedLocked(wireRef, threadID string) bool {
+	wireRef = strings.TrimSpace(wireRef)
+	threadID = strings.TrimSpace(threadID)
+	for _, lease := range s.leases {
+		for _, demand := range lease.subscribedRefs {
+			if wireRef != "" && demand.WireRef == wireRef {
+				return true
+			}
+			if wireRef == "" && threadID != "" && strings.TrimSpace(demand.Params.ThreadID) == threadID {
+				return true
+			}
 		}
 	}
 	return false
@@ -880,10 +1147,7 @@ func (s *relaySession) finishHandoff(epoch, generation uint64) bool {
 	if s.connection != nil && s.connection.epoch == epoch && s.connection.disconnected {
 		s.connection = nil
 		s.advanceEpochLocked()
-		startRecovery = len(s.listeners) > 0 && !s.recovering
-		if startRecovery {
-			s.recovering = true
-		}
+		startRecovery = len(s.listeners) > 0 && s.claimRecoveryLocked()
 	}
 	s.mu.Unlock()
 	if startRecovery {
@@ -1139,11 +1403,11 @@ func (s *relaySession) releaseLease(id uint64) {
 	// keep the daemon counting a consumer that left (an unwatched session's
 	// approval cards would block with nobody to answer them). The last lease
 	// needs no withdrawal: maybeIdle below closes the connection itself.
-	var orphaned []string
+	var orphaned []relaySubscriptionDemand
 	if len(lease.subscribedRefs) != 0 && len(s.leases) != 0 && !s.closed {
-		for ref := range lease.subscribedRefs {
-			if !s.refDemandedLocked(ref) {
-				orphaned = append(orphaned, ref)
+		for key, demand := range lease.subscribedRefs {
+			if !s.refDemandedLocked(key) && !s.wireDemandedLocked(demand.WireRef, demand.Params.ThreadID) {
+				orphaned = append(orphaned, demand)
 			}
 		}
 	}
@@ -1164,7 +1428,7 @@ const relayUnsubscribeTimeout = 2 * time.Second
 // subscription: a read that subscribed after the orphan check either holds
 // the gate (this waits for it) or already marked its lease (the recheck skips
 // its ref).
-func (s *relaySession) dropOrphanedSubscriptions(refs []string) {
+func (s *relaySession) dropOrphanedSubscriptions(demands []relaySubscriptionDemand) {
 	select {
 	case <-s.ctx.Done():
 		return
@@ -1173,19 +1437,19 @@ func (s *relaySession) dropOrphanedSubscriptions(refs []string) {
 	s.mu.Lock()
 	s.commandOwners++
 	connection := s.connection
-	keep := refs[:0]
+	keep := demands[:0]
 	if !s.closed && connection != nil && !connection.disconnected {
-		for _, ref := range refs {
-			if !s.refDemandedLocked(ref) {
-				keep = append(keep, ref)
+		for _, demand := range demands {
+			if !s.refDemandedLocked(demand.Key) && !s.wireDemandedLocked(demand.WireRef, demand.Params.ThreadID) {
+				keep = append(keep, demand)
 			}
 		}
 	}
 	s.mu.Unlock()
 	defer s.releaseCommand()
-	for _, ref := range keep {
+	for _, demand := range keep {
 		ctx, cancel := context.WithTimeout(s.ctx, relayUnsubscribeTimeout)
-		_, _ = connection.client.ThreadUnsubscribe(ctx, appwire.ThreadUnsubscribeParams{Ref: ref})
+		_, _ = connection.client.ThreadUnsubscribe(ctx, demand.unsubscribeParams())
 		cancel()
 	}
 }

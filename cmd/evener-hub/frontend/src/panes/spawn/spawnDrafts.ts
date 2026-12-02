@@ -9,20 +9,31 @@ import type {
   PluginSelectionError,
   PluginSelectionState,
 } from "@evener/appwire-client";
-import { mergeDraftText, sharedPrefixLength, sharedSuffixLength } from "@evener/appwire-client";
+import {
+  checkAttachmentCaps,
+  markerText,
+  mergeDraftText,
+  sharedPrefixLength,
+  sharedSuffixLength,
+} from "@evener/appwire-client";
 import { type Dispatch, type SetStateAction, useCallback } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { createAttachmentStore } from "../session/composer/attachments/useAttachments";
+import {
+  createAttachmentStore,
+  type PendingAttachment,
+  removeAttachmentsByStagedId,
+} from "../session/composer/attachments/useAttachments";
 import { patchSelectionText, type SkillEditorValue } from "../session/composer/skillDocument";
 import { resolveInitialDefaults } from "./spawnDefaults";
 import { readUrlPrefill } from "./urlPrefill";
 
 interface DraftFields {
   prompt: string;
-  shareId: string | null;
-  shareText: string | null;
-  shareStart: number | null;
+  /** Every unstarted iPhone share this draft holds. A draft can hold several at
+   * once: each share owns its own App Group copy until its own `sharePlaced`
+   * lands, so a second share must not take over the first one's receipt. */
+  pendingShares: readonly PendingShare[];
   skillNames: string[];
   commandNames: string[];
   mentions?: ComposerMention[];
@@ -83,6 +94,34 @@ interface DraftFields {
   pendingStart: { clientMutationId: string; fingerprint: string } | null;
 }
 
+/** One unstarted iPhone share. Its staged tiles' bytes live only in this
+ * page's attachment store until the launch commits, so the launch must carry
+ * them and acknowledge the share only after `thread/start` succeeds. */
+export interface PendingShare {
+  id: string;
+  /** The caption this share placed in the prompt and its offset there, or null
+   * when it brought none or the person has since deleted it. */
+  text: string | null;
+  start: number | null;
+  /** Every staged tile identity this share brought. A launch acknowledges the
+   * share only when every one of them still rides it: a tile removed since
+   * leaves its id here, so the share stays pending instead of claiming a
+   * placement it no longer has. A marker number cannot stand in for this: the
+   * counter restarts at 1 once a launch clears the draft, so a later tile takes
+   * a number an unsent share's tile once held. */
+  stagedIds: readonly string[];
+  /** Whether every file this share brought is still with it. Ingest failures
+   * and a carry that could not move a file leave it false; ids alone say the
+   * rest, because removing a tile leaves its id in `stagedIds`. */
+  complete: boolean;
+}
+
+/** The caption when the prompt still shows it, else null. */
+function captionAt(prompt: string, start: number | null, text: string | null): string | null {
+  if (start === null || text === null) return null;
+  return prompt.slice(start, start + text.length) === text ? text : null;
+}
+
 function createDraft(cwd: string) {
   const defaults = resolveInitialDefaults({ serverPrefillDir: cwd });
   const savedModel = defaults.model ?? "";
@@ -90,9 +129,7 @@ function createDraft(cwd: string) {
     cwd,
     fields: createStore<DraftFields>(() => ({
       prompt: "",
-      shareId: null,
-      shareText: null,
-      shareStart: null,
+      pendingShares: [],
       skillNames: [],
       commandNames: [],
       promptRevision: 0,
@@ -128,14 +165,14 @@ export type SpawnDraft = ReturnType<typeof createDraft>;
 export const spawnDraftsStore = createStore(() => ({
   drafts: new Map<string, SpawnDraft>(),
   current: null as SpawnDraft | null,
-  detachedShare: null as { id: string; cwd: string; url: string } | null,
+  detachedShares: null as { ids: readonly string[]; cwd: string; url: string } | null,
   lastPrefillURL: null as string | null,
   prefillRevision: 0,
 }));
 
 export function selectSpawnDirectory(cwd: string): SpawnDraft {
   const state = spawnDraftsStore.getState();
-  if (state.current?.cwd !== cwd && state.detachedShare) spawnDraftsStore.setState({ detachedShare: null });
+  if (state.current?.cwd !== cwd && state.detachedShares) spawnDraftsStore.setState({ detachedShares: null });
   let draft = state.drafts.get(cwd);
   const drafts = new Map(state.drafts);
   // Composing before choosing the first folder is supported: selecting it
@@ -170,64 +207,326 @@ export function updateSpawnPrompt(
           prompt,
         )
       : value;
-  let shareStart = fields.shareStart;
-  let shareText = fields.shareText;
-  let shareId = fields.shareId;
-  if (shareStart !== null && fields.shareText !== null) {
-    const prefix = replacedRange?.start ?? sharedPrefixLength(fields.prompt, prompt);
-    const oldEnd = replacedRange?.end ?? fields.prompt.length - sharedSuffixLength(fields.prompt, prompt, prefix);
-    const shareEnd = shareStart + fields.shareText.length;
-    if (oldEnd <= shareStart) shareStart += prompt.length - fields.prompt.length;
-    else if (prefix < shareEnd) {
-      const removedWholeShare = prefix <= shareStart && oldEnd >= shareEnd;
-      const newEnd = oldEnd + prompt.length - fields.prompt.length;
-      shareStart = Math.min(prefix, shareStart);
-      shareText = prompt.slice(
-        shareStart,
-        oldEnd >= shareEnd ? newEnd : shareEnd + prompt.length - fields.prompt.length,
-      );
-      if (removedWholeShare || shareText === "") {
-        if (shareId) {
-          spawnDraftsStore.setState({ detachedShare: { id: shareId, cwd: draft.cwd, url: window.location.href } });
-        }
-        shareId = null;
-        shareText = null;
-        shareStart = null;
-      }
-    }
-  }
+  const pendingShares = trackShareCaptions(fields, prompt, replacedRange, draft.cwd);
   draft.fields.setState({
     prompt,
     skillNames: selections.skillNames,
     commandNames: selections.commandNames ?? [],
     mentions: selections.mentions,
     promptRevision: fields.promptRevision + 1,
-    shareId,
-    shareText,
-    shareStart,
+    pendingShares,
   });
 }
 
-/** Moves an unstarted iPhone share with a user-selected launch project while
- * keeping each project's independent prompt selections. */
-export function carryPendingShare(from: SpawnDraft, to: SpawnDraft): void {
-  if (from === to || from.fields === to.fields || from.busyRef.current) return;
-  const source = from.fields.getState();
-  if (!source.shareId || !source.shareText || source.shareStart === null) return;
-  const destination = to.fields.getState();
-  if (destination.shareId !== null && destination.shareId !== source.shareId) return;
+/** Records shares whose caption the person deleted, so a redelivery cannot
+ * stage them again. Ids accumulate: two shares deleted in separate edits both
+ * need their receipt, and one must not overwrite the other. */
+function recordDetachedShares(ids: readonly string[], cwd: string): void {
+  const current = spawnDraftsStore.getState().detachedShares;
+  const samePage = current !== null && current.cwd === cwd && current.url === window.location.href;
+  spawnDraftsStore.setState({
+    detachedShares: {
+      ids: [...new Set([...(samePage ? current.ids : []), ...ids])],
+      cwd,
+      url: window.location.href,
+    },
+  });
+}
 
-  const { shareStart, shareText } = source;
-  if (source.prompt.slice(shareStart, shareStart + shareText.length) !== shareText) return;
+/** Re-anchors (or retires) every pending share's caption around an edit. A
+ * caption the edit removed keeps its share - and the files staged for it - but
+ * loses its range; a caption-only share whose text is gone is detached so a
+ * redelivery cannot stage it twice. */
+function trackShareCaptions(
+  fields: DraftFields,
+  prompt: string,
+  replacedRange: { start: number; end: number } | undefined,
+  cwd: string,
+): readonly PendingShare[] {
+  if (!fields.pendingShares.some((share) => share.start !== null && share.text !== null)) return fields.pendingShares;
+  const prefix = replacedRange?.start ?? sharedPrefixLength(fields.prompt, prompt);
+  const oldEnd = replacedRange?.end ?? fields.prompt.length - sharedSuffixLength(fields.prompt, prompt, prefix);
+  const delta = prompt.length - fields.prompt.length;
+  const detached: string[] = [];
+  const pendingShares = fields.pendingShares.flatMap((share) => {
+    if (share.start === null || share.text === null) return [share];
+    const shareEnd = share.start + share.text.length;
+    if (oldEnd <= share.start) return [{ ...share, start: share.start + delta }];
+    if (prefix >= shareEnd) return [share];
+    const removedWholeShare = prefix <= share.start && oldEnd >= shareEnd;
+    const start = Math.min(prefix, share.start);
+    const text = prompt.slice(start, oldEnd >= shareEnd ? oldEnd + delta : shareEnd + delta);
+    if (!removedWholeShare && text !== "") return [{ ...share, text, start }];
+    // The caption is gone, but files this share still rides keep the share
+    // pending: a partial app-group copy is not a placement.
+    if (shareRidesFiles(share)) return [{ ...share, text: null, start: null }];
+    detached.push(share.id);
+    return [];
+  });
+  if (detached.length > 0) recordDetachedShares(detached, cwd);
+  return pendingShares;
+}
+
+export type ShareCarryOutcome = "moved" | "not-needed" | "pending" | "destination-full";
+
+/** The prompt after appending `addition` through mergeDraftText, and where the
+ * block begins there. The prompt's trailing whitespace becomes the separator,
+ * so every caption that covered it keeps only the text that stays in place. */
+export function prepareShareAppend(draft: SpawnDraft, addition: string): { prompt: string; start: number } {
+  const fields = draft.fields.getState();
+  const kept = fields.prompt.replace(/\s+$/, "").length;
+  if (kept < fields.prompt.length) draft.fields.setState({ pendingShares: shortenCaptions(fields, kept, draft.cwd) });
+  const prompt = mergeDraftText(fields.prompt, addition);
+  return { prompt, start: prompt.length - addition.length };
+}
+
+/** Keeps each caption only up to `kept`, the point an appended separator
+ * replaced the prompt's trailing whitespace at. */
+function shortenCaptions(fields: DraftFields, kept: number, cwd: string): PendingShare[] {
+  const detached: string[] = [];
+  const shares = fields.pendingShares.flatMap((share) => {
+    if (share.start === null || share.text === null) return [share];
+    if (share.start + share.text.length <= kept) return [share];
+    if (share.start >= kept) {
+      // The caption lived only in the whitespace the separator replaced.
+      if (shareRidesFiles(share)) return [{ ...share, text: null, start: null }];
+      detached.push(share.id);
+      return [];
+    }
+    return [{ ...share, text: share.text.slice(0, kept - share.start) }];
+  });
+  if (detached.length > 0) recordDetachedShares(detached, cwd);
+  return shares;
+}
+
+/** The prompt with a pending share's caption cut out, or null when the caption
+ * it names no longer survives in that prompt. The blank line that separated
+ * the caption from the person's own text goes with it. */
+function exciseShareCaption(prompt: string, shareStart: number | null, shareText: string | null): string | null {
+  const shown = captionAt(prompt, shareStart, shareText);
+  if (shown === null || shareStart === null) return null;
   const removeStart =
-    shareStart >= 2 && source.prompt.slice(shareStart - 2, shareStart) === "\n\n" ? shareStart - 2 : shareStart;
-  updateSpawnPrompt(from, source.prompt.slice(0, removeStart) + source.prompt.slice(shareStart + shareText.length));
-  from.fields.setState({ shareId: null, shareText: null, shareStart: null });
-  if (destination.shareId === source.shareId) return;
+    shareStart >= 2 && prompt.slice(shareStart - 2, shareStart) === "\n\n" ? shareStart - 2 : shareStart;
+  return prompt.slice(0, removeStart) + prompt.slice(shareStart + shown.length);
+}
 
-  const withShare = mergeDraftText(destination.prompt, shareText);
-  updateSpawnPrompt(to, withShare);
-  to.fields.setState({ shareId: source.shareId, shareText, shareStart: withShare.length - shareText.length });
+type CaptionedShare = PendingShare & { text: string; start: number };
+
+/** The shares whose caption is still placed in the source prompt, ordered so an
+ * excision leaves every earlier offset valid. */
+function captionedShares(shares: readonly PendingShare[]): CaptionedShare[] {
+  return shares
+    .filter((share): share is CaptionedShare => share.text !== null && share.start !== null)
+    .sort((left, right) => right.start - left.start);
+}
+
+/** Cuts each share's caption out of `prompt`, from the end backwards. A caption
+ * the person already deleted maps to null; its share still travels without one. */
+function exciseShareCaptions(
+  prompt: string,
+  shares: readonly CaptionedShare[],
+): { prompt: string; captions: Map<string, string | null> } {
+  const captions = new Map<string, string | null>();
+  let remaining = prompt;
+  for (const share of shares) {
+    const excised = exciseShareCaption(remaining, share.start, share.text);
+    captions.set(share.id, excised === null ? null : share.text);
+    if (excised !== null) remaining = excised;
+  }
+  return { prompt: remaining, captions };
+}
+
+/** One carried share's contribution to the destination prompt. */
+interface CarriedShareBlock {
+  share: PendingShare;
+  text: string | null;
+  addition: string;
+  stagedIds: readonly string[];
+  complete: boolean;
+}
+
+/** Appends a block to the destination prompt one at a time, the way a received
+ * share arrives, and re-anchors each carried share at where it landed. */
+function appendCarriedShares(to: SpawnDraft, blocks: readonly CarriedShareBlock[]): void {
+  for (const entry of blocks) {
+    const blockStart = entry.addition === "" ? null : appendShareBlock(to, entry.addition);
+    to.fields.setState({
+      pendingShares: [
+        ...to.fields.getState().pendingShares,
+        {
+          id: entry.share.id,
+          text: entry.text,
+          start: entry.text === null ? null : blockStart,
+          stagedIds: entry.stagedIds,
+          complete: entry.complete,
+        },
+      ],
+    });
+  }
+  to.fields.setState({ selectionRestoreRevision: to.fields.getState().selectionRestoreRevision + 1 });
+}
+
+/** Appends `addition` to a draft prompt and returns where it begins. */
+function appendShareBlock(to: SpawnDraft, addition: string): number {
+  const { prompt, start } = prepareShareAppend(to, addition);
+  updateSpawnPrompt(to, prompt);
+  return start;
+}
+
+/** Moves every unstarted iPhone share the destination does not already hold
+ * with a user-selected launch project while keeping each project's independent
+ * prompt selections. */
+export function carryPendingShare(from: SpawnDraft, to: SpawnDraft): ShareCarryOutcome {
+  if (from === to || from.fields === to.fields || from.busyRef.current) return "not-needed";
+  const source = from.fields.getState();
+  const held = new Set(to.fields.getState().pendingShares.map((share) => share.id));
+  const moving = source.pendingShares.filter((share) => !held.has(share.id));
+  if (moving.length === 0) return "not-needed";
+  return moving.some(shareRidesFiles)
+    ? carryFileShares(from, to, source, moving)
+    : carryTextShares(from, to, source, moving);
+}
+
+/** The shares a launch has not acknowledged yet. Acknowledging a share retires
+ * its App Group copy, so an id the launch placed must leave the draft. */
+export function withoutPlacedShares(
+  shares: readonly PendingShare[],
+  placedIds: readonly string[],
+): readonly PendingShare[] {
+  if (placedIds.length === 0) return shares;
+  const placed = new Set(placedIds);
+  return shares.filter((share) => !placed.has(share.id));
+}
+
+/** Whether a share's receipt rides the files it brought rather than only its
+ * caption. An incomplete share counts: something it brought is missing, so no
+ * caption can stand for it. */
+function shareRidesFiles(share: PendingShare): boolean {
+  return !share.complete || share.stagedIds.length > 0;
+}
+
+/** Moves caption-only shares: each caption leaves the source prompt and is
+ * appended to the destination's, which keeps its own pending shares. */
+function carryTextShares(
+  from: SpawnDraft,
+  to: SpawnDraft,
+  source: DraftFields,
+  moving: readonly PendingShare[],
+): ShareCarryOutcome {
+  const { prompt, captions } = exciseShareCaptions(source.prompt, captionedShares(moving));
+  const blocks: CarriedShareBlock[] = [];
+  for (const share of moving) {
+    const text = captions.get(share.id);
+    if (text == null) continue;
+    blocks.push({ share, text, addition: text, stagedIds: share.stagedIds, complete: share.complete });
+  }
+  if (blocks.length === 0) return "not-needed";
+  const carried = new Set(blocks.map((entry) => entry.share.id));
+  from.fields.setState({ pendingShares: source.pendingShares.filter((share) => !carried.has(share.id)) });
+  updateSpawnPrompt(from, prompt);
+  appendCarriedShares(to, blocks);
+  return "moved";
+}
+
+/** Moves file-bearing shares to the launch project the person chose. The staged
+ * tiles live only in this page's memory, so they travel with the shares rather
+ * than being stranded on the draft that was left. */
+function carryFileShares(
+  from: SpawnDraft,
+  to: SpawnDraft,
+  source: DraftFields,
+  moving: readonly PendingShare[],
+): ShareCarryOutcome {
+  // Only the shares' own tiles travel: anything staged on the draft for other
+  // work stays with it, and the destination keeps its own attachments.
+  const sharedIds = new Set(moving.flatMap((share) => share.stagedIds));
+  const fromItems = from.attachments.getState().items;
+  const sharedItems = fromItems.filter(
+    (item): item is PendingAttachment & { stagedId: string } =>
+      item.stagedId !== undefined && sharedIds.has(item.stagedId),
+  );
+  // No tile survived to move (every one was removed, or ingest kept none): the
+  // file-bearing shares stay where they are, but the captions still travel.
+  if (sharedItems.length === 0)
+    return carryTextShares(
+      from,
+      to,
+      source,
+      moving.filter((share) => !shareRidesFiles(share)),
+    );
+  const toItems = to.attachments.getState().items;
+  // An in-flight encode's continuation still points at its own store; moving
+  // the tile now would settle it into a draft the person has left.
+  // A caption-only share waits for nothing, so a blocked file share never
+  // strands one on the draft the person left.
+  const captionOnly = moving.filter((share) => !shareRidesFiles(share));
+  if (sharedItems.some((item) => item.pending) || toItems.some((item) => item.pending)) {
+    carryTextShares(from, to, source, captionOnly);
+    return "pending";
+  }
+  const combined = [...toItems, ...sharedItems].map((item) => ({
+    kind: item.kind ?? "image",
+    size: item.size ?? item.blob?.size ?? 0,
+  }));
+  if (checkAttachmentCaps(combined) !== undefined) {
+    carryTextShares(from, to, source, captionOnly);
+    return "destination-full";
+  }
+  // The shares' numbers are renumbered against the destination's own, so a
+  // moved tile can never overwrite (or be paired with) an attachment already
+  // staged there.
+  const renumbered = new Map<string, { marker: number; kind: (typeof sharedItems)[number]["kind"] }>();
+  let nextMarker = Math.max(
+    to.attachments.getState().nextMarkerRef.current,
+    toItems.reduce((highest, item) => Math.max(highest, item.marker), 0),
+  );
+  const movedItems = sharedItems.map((item) => {
+    nextMarker += 1;
+    renumbered.set(item.stagedId, { marker: nextMarker, kind: item.kind });
+    return { ...item, marker: nextMarker };
+  });
+  // A caption the person already deleted simply has none.
+  const { prompt: excisedPrompt, captions } = exciseShareCaptions(source.prompt, captionedShares(moving));
+  let prompt = excisedPrompt;
+  for (const item of sharedItems) prompt = prompt.replace(markerText(item.marker, item.kind), "");
+  // Clear these before the prompt update so its own share-text tracking reads
+  // shares that are moving, not ones the person deleted.
+  from.fields.setState({ pendingShares: source.pendingShares.filter((share) => !moving.includes(share)) });
+  updateSpawnPrompt(from, prompt);
+  const remaining = fromItems.filter((item) => item.stagedId === undefined || !sharedIds.has(item.stagedId));
+  from.attachments.setState({ items: remaining });
+  if (remaining.length === 0) from.attachments.getState().nextMarkerRef.current = 0;
+
+  const blocks = moving.map((share) => {
+    const moved = share.stagedIds.flatMap((stagedId) => renumbered.get(stagedId) ?? []);
+    const text = captions.get(share.id) ?? null;
+    const addition = [text, ...moved.map((target) => markerText(target.marker, target.kind))]
+      .filter((part): part is string => part !== null && part !== "")
+      .join("\n\n");
+    return {
+      share,
+      text,
+      addition,
+      stagedIds: share.stagedIds.filter((stagedId) => renumbered.has(stagedId)),
+      // A share that lost a tile keeps its receipt pending: the launch cannot
+      // place a file the share brought but the draft no longer carries.
+      complete: share.complete && moved.length === share.stagedIds.length,
+    };
+  });
+  appendCarriedShares(to, blocks);
+  to.attachments.setState({ items: [...toItems, ...movedItems] });
+  to.attachments.getState().nextMarkerRef.current = nextMarker;
+  return "moved";
+}
+
+/** Whether a launch of `prompt` carrying `submittedStagedIds` places `share`. A
+ * share that brought files is placed only when every one of them still rides
+ * the launch - `complete` carries the ones a carry could not move; a
+ * caption-only share is placed when its caption survives. */
+export function shareIsPlaced(share: PendingShare, prompt: string, submittedStagedIds: ReadonlySet<string>): boolean {
+  if (shareRidesFiles(share))
+    return share.complete && share.stagedIds.every((stagedId) => submittedStagedIds.has(stagedId));
+  return captionAt(prompt, share.start, share.text) !== null;
 }
 
 /** The controller's own default working directory: the ?dir= prefill when this
@@ -272,12 +571,16 @@ export function applySpawnURL(onNavigation = false): void {
   if (applyPrefill) {
     if (prefill.prompt) {
       const current = draft.fields.getState();
-      spawnDraftsStore.setState({ detachedShare: null });
-      if (current.shareId) {
-        spawnDraftsStore.setState({
-          detachedShare: { id: current.shareId, cwd: draft.cwd, url: window.location.href },
-        });
-        draft.fields.setState({ shareId: null, shareText: null, shareStart: null });
+      spawnDraftsStore.setState({ detachedShares: null });
+      if (current.pendingShares.length > 0) {
+        recordDetachedShares(
+          current.pendingShares.map((share) => share.id),
+          draft.cwd,
+        );
+        // The shares' own tiles go with them; unrelated attachments stay.
+        const stagedIds = current.pendingShares.flatMap((share) => share.stagedIds);
+        if (stagedIds.length > 0) removeAttachmentsByStagedId(draft.attachments, new Set(stagedIds));
+        draft.fields.setState({ pendingShares: [] });
       }
       setDraftField(draft, "prompt", prefill.prompt);
       draft.fields.setState({ skillNames: [], commandNames: [], mentions: undefined });
@@ -300,12 +603,12 @@ if (typeof window !== "undefined") {
   window.addEventListener("popstate", () => {
     const state = spawnDraftsStore.getState();
     if (window.location.pathname === "/new") {
-      if (state.detachedShare && state.detachedShare.url !== window.location.href)
-        spawnDraftsStore.setState({ detachedShare: null });
+      if (state.detachedShares && state.detachedShares.url !== window.location.href)
+        spawnDraftsStore.setState({ detachedShares: null });
       return;
     }
-    if (state.lastPrefillURL !== null || state.detachedShare)
-      spawnDraftsStore.setState({ lastPrefillURL: null, detachedShare: null });
+    if (state.lastPrefillURL !== null || state.detachedShares)
+      spawnDraftsStore.setState({ lastPrefillURL: null, detachedShares: null });
   });
 }
 
@@ -346,7 +649,7 @@ export function resetSpawnDraftsForTests(): void {
   spawnDraftsStore.setState({
     drafts: new Map(),
     current: null,
-    detachedShare: null,
+    detachedShares: null,
     lastPrefillURL: null,
     prefillRevision: 0,
   });

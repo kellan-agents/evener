@@ -16,6 +16,7 @@ import (
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostreg"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
 	"primeradiant.com/evener/cmd/evener-hub/internal/sshconn"
+	"primeradiant.com/evener/internal/hubendpoint"
 	"primeradiant.com/evener/internal/selfupdate"
 )
 
@@ -193,9 +194,17 @@ type hostManagerConfig struct {
 	// worker with the refusal the missing seam means.
 	deployHost  func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight, restart bool, beforeMutation func() error, journal *sshconn.DeploymentJournal) (string, sshconn.Preflight, error)
 	restartHost func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight, beforeMutation func() error) (string, error)
-	// deployHostWithSpec narrows deploy to the plan's confirmed target and
-	// owner-probe decision. Nil falls back to deployHost for tests/embedders.
-	deployHostWithSpec func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight, restart bool, beforeMutation func() error, journal *sshconn.DeploymentJournal, spec sshconn.DeployTargetSpec) (string, sshconn.Preflight, error)
+	// deployHostWithSpec and restartLegacyHostWithResult are the strategy-aware
+	// execution seams: the deploy step narrowed to the plan's confirmed target,
+	// and the legacy-predecessor-aware restart step.
+	deployHostWithSpec          func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight, restart bool, beforeMutation func() error, journal *sshconn.DeploymentJournal, spec sshconn.DeployTargetSpec) (string, sshconn.Preflight, error)
+	restartLegacyHostWithResult func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight, beforeMutation func() error) (sshconn.RestartResult, error)
+	// discoverLegacyTarget resolves a pre-endpoint host's running or PATH
+	// executable when its registration names no evener_path; "" means not discovered.
+	discoverLegacyTarget func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight) string
+	// legacyPreflight is the channel-free SSH preflight the legacy upgrade
+	// path runs under the held gate. Nil makes the legacy arm unavailable.
+	legacyPreflight func(ctx context.Context, host hostreg.Host) (sshconn.Preflight, error)
 	// checkInstalledProtocol verifies the on-disk remote executable's launch
 	// contract before a standalone in-place Restart replaces a compatible
 	// running process, returning its staged build version. Nil skips the
@@ -235,6 +244,16 @@ type hostManagerConfig struct {
 	checkChannelTip func(ctx context.Context, channel string) (string, error)
 	// deployDisabled reports whether deploying is turned off (--no-deploy).
 	deployDisabled func() bool
+	// pushesOwnExecutable reports whether direct pushes deploy this controller's
+	// own running binary (whose on-disk drift blocks push plans).
+	pushesOwnExecutable func() bool
+	// hasExplicitSource reports whether an operator pinned -deploy-binary or
+	// -build-source, so a target mismatch refuses terminally instead of falling
+	// back to a published channel.
+	hasExplicitSource func() bool
+	// controllerRestartPending reports whether this controller's executable
+	// changed on disk since startup. Nil disables the plan-time drift check.
+	controllerRestartPending func() bool
 	// restartDropTimeout bounds both the evener/hub/restart RPC and waiting for
 	// the attached channel to drop afterwards; zero uses hubRestartDropTimeout.
 	restartDropTimeout time.Duration
@@ -376,6 +395,10 @@ func newHubHostManager(sources *appsource.Registry, manager *sshconn.Manager, cf
 		m.cfg.planFacts = func(ctx context.Context, host hostreg.Host) (hubcore.HostPlanFacts, error) {
 			preflight, err := manager.Preflight(ctx, host)
 			if err != nil {
+				if preflight.HubEndpointSchema > hubendpoint.SchemaVersion {
+					return hubcore.HostPlanFacts{}, fmt.Errorf("%w: host %q's installed executable reports hub endpoint schema %d, newer than this controller's schema %d; update this controller instead of downgrading the host",
+						sshconn.ErrHostProtocolNewer, host.Name, preflight.HubEndpointSchema, hubendpoint.SchemaVersion)
+				}
 				return hubcore.HostPlanFacts{}, err
 			}
 			if preflight.Host != host.Name {
@@ -416,10 +439,23 @@ func newHubHostManager(sources *appsource.Registry, manager *sshconn.Manager, cf
 		m.cfg.deployHost = manager.DeployForOperation
 		m.cfg.restartHost = manager.RestartForOperation
 		m.cfg.deployHostWithSpec = manager.DeployForOperationWithSpec
+		m.cfg.restartLegacyHostWithResult = manager.RestartLegacyWithResultForOperation
+		m.cfg.discoverLegacyTarget = func(ctx context.Context, host hostreg.Host, facts sshconn.Preflight) string {
+			discoverCtx, cancel := context.WithTimeout(ctx, hostProbeTimeoutFor(m.cfg.probeTimeout))
+			defer cancel()
+			if running := manager.DiscoverLegacyRunningTarget(discoverCtx, host, facts); running != "" {
+				return running
+			}
+			if discoverCtx.Err() != nil {
+				return ""
+			}
+			return manager.DiscoverInstalledPathTarget(discoverCtx, host)
+		}
+		m.cfg.legacyPreflight = manager.Preflight
 		m.cfg.checkInstalledProtocol = manager.CheckInstalledProtocol
 		m.cfg.validateEndpointConfig = manager.ValidateEndpointConfig
 		m.cfg.isServiceManaged = manager.HostServiceManaged
-		m.cfg.willPush = manager.WillPush
+		m.cfg.willPush = manager.CanPushTarget
 		m.cfg.resolveRemotePath = manager.ResolveRemotePath
 		m.cfg.markInPlaceDispatched = manager.MarkInPlaceRestartDispatched
 		m.cfg.clearPendingRestart = manager.ClearPendingRestartForOperation
@@ -448,17 +484,28 @@ func newHubHostManager(sources *appsource.Registry, manager *sshconn.Manager, cf
 		// restart's probe source. PreflightIfAttached never dials.
 		m.cfg.attachedFacts = manager.PreflightIfAttached
 		m.cfg.deployDisabled = manager.DeployDisabled
+		m.cfg.pushesOwnExecutable = manager.PushesOwnExecutable
+		m.cfg.hasExplicitSource = manager.HasExplicitDeploySource
+		m.cfg.controllerRestartPending = manager.OwnExecutableDrifted
+	} else {
+		m.cfg.controllerRestartPending = controllerLaunchDrift
 	}
-	m.cfg.checkChannelTip = func(ctx context.Context, channel string) (string, error) {
-		result, err := selfupdate.Check(ctx, selfupdate.CheckOptions{Channel: channel, CurrentSHA: buildinfo.GitSHA})
-		if err != nil {
-			return "", err
-		}
-		return result.LatestCommit, nil
-	}
+	m.cfg.checkChannelTip = checkPublishedChannelTip
 	m.cfg.restartHub = hubRestartWireRequest
 	m.bootRecords()
 	return m
+}
+
+// checkPublishedChannelTip resolves a published channel's current tip commit on
+// this controller. It is the one implementation behind both the host planner's
+// channel-relative target and sshconn's Ensure installer fallback, so a moved
+// channel is verified the same way whichever path asks.
+func checkPublishedChannelTip(ctx context.Context, channel string) (string, error) {
+	result, err := selfupdate.Check(ctx, selfupdate.CheckOptions{Channel: channel, CurrentSHA: buildinfo.GitSHA})
+	if err != nil {
+		return "", err
+	}
+	return result.LatestCommit, nil
 }
 
 func hubRestartWireRequest(ctx context.Context, client *appwire.Client) (appwire.HubRestartResponse, error) {

@@ -10,6 +10,7 @@ import {
   notificationTouchesTranscript,
   resolvePendingEscalation,
 } from "./reducer";
+import { isHighSurrogate } from "./surrogates";
 import { itemAt, turnAt } from "./testing/modelAccessors";
 import {
   applyHistory,
@@ -286,13 +287,14 @@ test("a fixture whose records lack a method, or whose first line is not a header
   expect(() => parseFixture("probe", "")).toThrow(/fixture probe is empty/);
 });
 
-test("hydrate carries the thread's location facts (cwd, git branch, project path)", () => {
+test("hydrate carries the thread's location facts (cwd, git origin and branch, project path)", () => {
   const model = testHydrate({
     projectPath: "/home/u/proj",
-    gitInfo: { branch: "main" },
+    gitInfo: { branch: "main", originUrl: "git@github.com:owner/repo.git" },
   });
   expect(model.cwd).toBe("/tmp/project");
   expect(model.gitBranch).toBe("main");
+  expect(model.gitOriginUrl).toBe("git@github.com:owner/repo.git");
   expect(model.projectPath).toBe("/home/u/proj");
 });
 
@@ -1973,7 +1975,7 @@ test("an oversized warning frame's fallback text never splits a surrogate pair a
   // RAW_WARNING_FRAME_MAX_CHARS, which is exactly what must happen instead of splitting it.
   expect(Array.from(item.text).length).toBeLessThanOrEqual(RAW_WARNING_FRAME_MAX_CHARS);
   const lastUnit = item.text.charCodeAt(item.text.length - 1);
-  expect(lastUnit >= 0xd800 && lastUnit <= 0xdbff).toBe(false);
+  expect(isHighSurrogate(lastUnit)).toBe(false);
 });
 
 // prunedForStringify truncates a field's own string value with its own
@@ -5002,4 +5004,48 @@ test("delegate/updated carries a subagent hold and clears it by hold sequence", 
   result = applyNotification(result, delegateNotification("ref_t", held), 4000);
   expect(result.delegates?.[0]?.drainHeldBySubagents ?? false).toBe(false);
   expect(result.delegates?.[0]?.holdSequence).toBe(9);
+});
+
+test("a history update that advances the snapshot drops the prior live flush row", () => {
+  const held = testHydrateV6();
+  const withFlush = applyHistory(
+    held,
+    {
+      snapshot: { incarnation: "inc-1", length: 1 },
+      items: [
+        {
+          id: "flushed",
+          turnId: "turn_1",
+          type: "commandExecution",
+          toolName: "communicate",
+          status: "inProgress",
+          ephemeralFlush: true,
+          position: { entry: 1, item: 0 },
+          version: 1,
+        },
+      ],
+    },
+    1001,
+  );
+  expect(withFlush.history?.turns.flatMap((turn) => turn.items.map((item) => item.id))).toContain("flushed");
+  const advanced = applyHistory(
+    withFlush,
+    {
+      snapshot: { incarnation: "inc-1", length: 2 },
+      items: [
+        {
+          id: "later",
+          turnId: "turn_1",
+          type: "agentMessage",
+          text: "later",
+          position: { entry: 2, item: 0 },
+          version: 2,
+        },
+      ],
+    },
+    1002,
+  );
+  const ids = advanced.history?.turns.flatMap((turn) => turn.items.map((item) => item.id)) ?? [];
+  expect(ids).not.toContain("flushed");
+  expect(ids).toContain("later");
 });

@@ -19,7 +19,6 @@ import {
   hostRequest,
   isLocalHost,
   matchBuiltinInvocation,
-  mergeDraftText,
   mergeSlashCommands,
   type PathValidation,
   type PluginSelectionState,
@@ -89,7 +88,12 @@ import { AttachmentTile } from "../session/composer/AttachmentTile";
 import { AttachControl } from "../session/composer/attachments/AttachControl";
 import { filesFromClipboard } from "../session/composer/attachments/clipboard";
 import { ImagePickerInput } from "../session/composer/attachments/ImagePickerInput";
-import { type TextEditor, useAttachments } from "../session/composer/attachments/useAttachments";
+import {
+  carriesBytes,
+  stagedIdsOf,
+  type TextEditor,
+  useAttachments,
+} from "../session/composer/attachments/useAttachments";
 import { FileCompletionMenu } from "../session/composer/FileCompletionMenu";
 import { SkillEditor, type SkillEditorHandle, type SkillEditorValue } from "../session/composer/SkillEditor";
 import { SlashCompletionMenu } from "../session/composer/SlashCompletionMenu";
@@ -125,12 +129,15 @@ import {
   carryPendingShare,
   controllerDefaultDirectory,
   markModelChoice,
+  prepareShareAppend,
   reseedSpawnDirectory,
   type SpawnDraft,
   selectSpawnDirectory,
+  shareIsPlaced,
   spawnDraftsStore,
   updateSpawnPrompt,
   useDraftField,
+  withoutPlacedShares,
 } from "./spawnDrafts";
 import {
   catalogEffortLevels,
@@ -749,23 +756,46 @@ function SpawnForm({
     return cancel;
   }, [client, draft, submittedSource]);
   const [busy, setBusy] = useDraftField(draft, "busy");
-  useIPhoneShare(focused && !busy ? "/new" : null, (id, text) => {
+  useIPhoneShare(focused && !busy ? "/new" : null, (id, text, files) => {
     if (draft.busyRef.current) return;
-    const detachedShare = spawnDraftsStore.getState().detachedShare;
-    if (detachedShare?.id === id && detachedShare.cwd === draft.cwd && detachedShare.url === window.location.href)
-      return;
+    const detached = spawnDraftsStore.getState().detachedShares;
+    if (detached?.ids.includes(id) && detached.cwd === draft.cwd && detached.url === window.location.href) return;
     // Every project launcher shares the /new destination. A redelivery
     // belongs to the draft that already accepted it, even while another is open.
     for (const retained of spawnDraftsStore.getState().drafts.values()) {
-      if (retained.fields.getState().shareId === id) return;
+      if (retained.fields.getState().pendingShares.some((share) => share.id === id)) return;
     }
     const current = draft.fields.getState();
-    const prompt = mergeDraftText(current.prompt, text);
-    updatePrompt(prompt);
+    if (files.length === 0) {
+      const { prompt, start } = prepareShareAppend(draft, text);
+      updatePrompt(prompt);
+      draft.fields.setState({
+        pendingShares: [...draft.fields.getState().pendingShares, { id, text, start, stagedIds: [], complete: true }],
+        selectionRestoreRevision: current.selectionRestoreRevision + 1,
+      });
+      return;
+    }
+    const hasText = text.trim() !== "";
+    const beforeIds = new Set(stagedIdsOf(draft.attachments.getState().items));
+    attachments.ingestFiles(files, (message) => toasts.push("error", message, "attachment-rejected"), {
+      insertAt: "end",
+    });
+    const shareStagedIds = stagedIdsOf(draft.attachments.getState().items).filter(
+      (stagedId) => !beforeIds.has(stagedId),
+    );
+    const caption = hasText ? prepareShareAppend(draft, text) : null;
+    if (caption !== null) updatePrompt(caption.prompt);
     draft.fields.setState({
-      shareId: id,
-      shareText: text,
-      shareStart: prompt.length - text.length,
+      pendingShares: [
+        ...draft.fields.getState().pendingShares,
+        {
+          id,
+          text: hasText ? text : null,
+          start: caption?.start ?? null,
+          stagedIds: shareStagedIds,
+          complete: shareStagedIds.length === files.length,
+        },
+      ],
       selectionRestoreRevision: current.selectionRestoreRevision + 1,
     });
   });
@@ -2106,7 +2136,16 @@ function SpawnForm({
   // and its note read the same resolution, so each is derived once.
   const cwdText = cwd === "" ? "Choose a folder" : cwd;
   function changeWorkingDirectory(path: string): void {
-    carryPendingShare(draft, setCwd(path));
+    const outcome = carryPendingShare(draft, setCwd(path));
+    if (outcome === "pending") {
+      toasts.push("info", "Shared files stayed on the previous project while images finish preparing.", "share-carry");
+    } else if (outcome === "destination-full") {
+      toasts.push(
+        "info",
+        "Shared files stayed on the previous project because this draft is at the attachment limit.",
+        "share-carry",
+      );
+    }
   }
   const accessValue =
     resolveStatus === "ready"
@@ -2340,19 +2379,20 @@ function SpawnForm({
       : null;
 
   function captureLaunchPrompt() {
-    const { promptRevision, shareId, shareText, shareStart } = draft.fields.getState();
-    const containsShare =
-      shareText !== null &&
-      shareStart !== null &&
-      prompt.slice(shareStart, shareStart + shareText.length) === shareText;
+    const { promptRevision, pendingShares } = draft.fields.getState();
     // Snapshot settled attachments and their tile keys together with the prompt
     // before directory preflight or creation awaits, so anything staged during
     // the wait stays in the draft rather than riding the earlier launch.
     const submittedAttachments = attachments.toInputAttachments();
+    // The identities of exactly the tiles `toInputAttachments` carries: a tile
+    // still encoding has no bytes on the launch and cannot place its share.
+    const submittedStagedIds = new Set(stagedIdsOf(attachments.items.filter(carriesBytes)));
     const submittedMarkers = new Set(submittedAttachments.map((item) => attachmentMarkerKey(item.kind, item.marker)));
     return {
       revision: promptRevision,
-      shareId: containsShare ? shareId : null,
+      shareIds: pendingShares
+        .filter((share) => shareIsPlaced(share, prompt, submittedStagedIds))
+        .map((share) => share.id),
       attachments: submittedAttachments,
       submittedMarkers,
     };
@@ -2496,14 +2536,13 @@ function SpawnForm({
     }
     // A launch draft lives only in this document. Its App Group file protects
     // the prompt until the person starts the session and the hub accepts it.
-    const submittedShareId = builtinMatch ? null : submission.shareId;
-    if (submittedShareId) tellIPhoneHost({ type: "sharePlaced", path: "/new", id: submittedShareId });
-    const completed = draft.fields.getState();
+    // Every share the launch placed is acknowledged on its own: each owns a
+    // separate App Group copy, so one share's receipt never stands for another's.
+    const placedShareIds = builtinMatch ? [] : submission.shareIds;
+    for (const id of placedShareIds) tellIPhoneHost({ type: "sharePlaced", path: "/new", id });
     draft.fields.setState({
       pendingStart: null,
-      ...(submittedShareId && completed.shareId === submittedShareId
-        ? { shareId: null, shareText: null, shareStart: null }
-        : {}),
+      pendingShares: withoutPlacedShares(draft.fields.getState().pendingShares, placedShareIds),
     });
     if (builtinMatch && builtinMatch.command.id === "goal") {
       // Post-start application runs AFTER navigation below: awaiting goal/set
@@ -3042,7 +3081,11 @@ function SpawnForm({
               <AttachmentTile
                 key={item.marker}
                 item={item}
-                onRemove={() => attachments.removeItem(item.marker, item.kind)}
+                onRemove={() => {
+                  // The share keeps the tile's id, which the launch no longer
+                  // carries, so a removed tile can never claim a placement.
+                  attachments.removeItem(item.marker, item.kind);
+                }}
               />
             ))}
           </div>
@@ -3125,8 +3168,6 @@ function SpawnForm({
             onAccessChange={setAccessMode}
             pluginPreview={pluginPreview.state}
             pluginSelection={pluginSelection}
-            pluginClient={client}
-            pluginHost={submittedSource}
             pluginsSupported={pluginSelectionSupported}
             onPluginSelectionChange={handlePluginSelectionChange}
             onPluginRetry={pluginPreview.retry}
@@ -3339,8 +3380,6 @@ function SpawnForm({
                   <PluginSelectionPanel
                     preview={previewResponse}
                     selection={pluginSelection}
-                    client={client}
-                    host={submittedSource}
                     removeOnly={pluginPreview.state.status === "error"}
                     onSelectionChange={handlePluginSelectionChange}
                     onRetry={pluginPreview.retry}

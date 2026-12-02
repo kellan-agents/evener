@@ -43,6 +43,13 @@ The controller forwards `model/list` to the owning hub and addresses
 hub's cached list. If its catalog cannot be loaded, Retry asks the same hub;
 the chooser never substitutes the controller's models.
 
+While the owning host is unreachable, the chooser reports that hub as offline
+and withholds the rows it cached from it, because a pick cannot land there.
+The host's return re-reads the catalog from that hub and the rows come back
+without reopening the picker or reloading the page. Only that hub's rows are
+affected; another hub's cached list and the controller's own models keep their
+cache behavior.
+
 ## Sending to a shut-down remote session
 
 A remote session with no running daemon reports `notLoaded`. When its host
@@ -51,6 +58,25 @@ resumes the session on its own host, the same as a local shut-down session.
 The host's hub owns that lifecycle; the controller does not spawn a daemon on
 the remote machine.
 
+## Documents and downloads
+
+A remote session's document pane is read from the hub that owns the session.
+The preview stays capped at 512 KiB; Download is a separate whole-file
+transfer. The controller asks the owning hub for the file's size and version,
+then streams the bytes the browser reads as bounded chunks of at most 512 KiB,
+so a file larger than the preview cap arrives whole and an explicit download
+never fetches it just to enable the action.
+
+Each chunk reports its offset, the file's size and a version built from the
+file object's identity, change time, size and nanosecond modification time.
+The controller refuses a chunk that is short, misaligned or from another
+version, and the download ends as an incomplete transfer rather than a
+complete-looking file. Filename, media type, `HEAD` and `Range` behave as they
+do for a local download: a download is named for the file the pane shows (an
+upload keeps the name it was attached with), while the stored path supplies its
+bytes and media type. A remote download never reads the controller's own
+filesystem.
+
 ## Recovery
 
 The host's hub owns session recovery. The controller reports the host
@@ -58,6 +84,10 @@ unavailable when the SSH channel is gone and re-reads the session after
 reconnection. A forwarded mutation whose response is lost is reported as
 outcome unknown rather than retried blindly, because the controller cannot tell
 whether the host applied it.
+
+A page the controller has already read in full is served from its retained
+window, so continuing that page keeps working while the host is detached; only
+a page outside the retained window needs the connection back.
 
 ## Related
 

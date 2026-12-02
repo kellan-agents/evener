@@ -1258,7 +1258,8 @@ var (
 		"strategy", "targetRevision", "restartFollows", "channel"}
 	attestationKeys = []string{"operator", "statement", "recordId", "boundaryRef", "observedAt", "unattributed"}
 	resultKeys      = []string{"ok", "message", "diagnostic"}
-	diagnosticKeys  = []string{"code", "summary", "detail"}
+	diagnosticKeys  = []string{"code", "summary", "detail", "heal"}
+	healKeys        = []string{"kind", "targetPath"}
 	progressKeys    = []string{"ts", "message"}
 )
 
@@ -1272,6 +1273,11 @@ var (
 // the names stay here so a prior-build file still loads, while the decode-only
 // fields that read them are never mapped into the domain model and every
 // rewrite drops them.
+var (
+	provisionKeys     = keysOf("added", "updated", "unchanged", "skipped", "failed", "actionNeeded", "items", "itemsTruncated")
+	provisionItemKeys = keysOf("id", "category", "label", "action", "reason", "instanceName")
+)
+
 var ownedObjectKeys = map[string]map[string]struct{}{
 	"": keysOf("version", "sequence", "allocatorHighWaterMark", "records", "boundaries",
 		"tokens", "probeEpochs", "probeEpochSeq", "guardEpoch", "wallClockHighWaterMark",
@@ -1279,22 +1285,28 @@ var ownedObjectKeys = map[string]map[string]struct{}{
 		"pendingCompensation", "fencingQuarantines", "hostRecords"),
 	"records[]": keysOf("id", "clientOperationId", "host", "kind", "state", "generation",
 		"incarnationId", "fencingEpoch", "orphanBoundary", "orphanResolved", "attestation",
-		"progress", "result", "pendingSpawns", "createdAt", "updatedAt", "hostRemoved", "sequence"),
+		"progress", "result", "provision", "pendingSpawns", "createdAt", "updatedAt", "hostRemoved", "sequence"),
 	// A prior-build record's pending-spawn intents and attestation stay decodable
 	// so their key spellings are judged rather than silently rewritten.
-	"records[].pendingSpawns[]":   keysOf("nonce", "platform", "cgroupId", "pgid", "sessionId", "pid", "startTime"),
-	"records[].attestation":       keysOf(attestationKeys...),
-	"records[].result":            keysOf(resultKeys...),
-	"records[].result.diagnostic": keysOf(diagnosticKeys...),
-	"records[].progress[]":        keysOf(progressKeys...),
+	"records[].pendingSpawns[]":        keysOf("nonce", "platform", "cgroupId", "pgid", "sessionId", "pid", "startTime"),
+	"records[].attestation":            keysOf(attestationKeys...),
+	"records[].result":                 keysOf(resultKeys...),
+	"records[].result.diagnostic":      keysOf(diagnosticKeys...),
+	"records[].result.diagnostic.heal": keysOf(healKeys...),
+	"records[].progress[]":             keysOf(progressKeys...),
+	"records[].provision":              provisionKeys,
+	"records[].provision.items[]":      provisionItemKeys,
 	"tombstones[]": keysOf("id", "clientOperationId", "host", "kind", "state", "generation",
 		"incarnationId", "orphanResolved", "attestation", "progress", "result", "createdAt", "updatedAt",
-		"hostRemoved", "compactedAt", "compactedSeq"),
-	"tombstones[].attestation":       keysOf(attestationKeys...),
-	"tombstones[].result":            keysOf(resultKeys...),
-	"tombstones[].result.diagnostic": keysOf(diagnosticKeys...),
-	"tombstones[].progress[]":        keysOf(progressKeys...),
-	"compactionMarks[]":              keysOf("seq", "hosts"),
+		"provision", "hostRemoved", "compactedAt", "compactedSeq"),
+	"tombstones[].attestation":            keysOf(attestationKeys...),
+	"tombstones[].result":                 keysOf(resultKeys...),
+	"tombstones[].result.diagnostic":      keysOf(diagnosticKeys...),
+	"tombstones[].result.diagnostic.heal": keysOf(healKeys...),
+	"tombstones[].progress[]":             keysOf(progressKeys...),
+	"tombstones[].provision":              provisionKeys,
+	"tombstones[].provision.items[]":      provisionItemKeys,
+	"compactionMarks[]":                   keysOf("seq", "hosts"),
 	// The per-name removal markers are objects this store decodes, so their
 	// keys are canonical too: a case variant (Go matches JSON field names
 	// case-insensitively) would be silently rewritten on the next save.

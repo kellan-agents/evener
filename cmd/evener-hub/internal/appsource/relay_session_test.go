@@ -151,6 +151,22 @@ func relaySnapshot(threadID, text string) appwire.ThreadReadResponse {
 	}}
 }
 
+// startRecoveryForTest claims the session's recovery pass and starts it, the way
+// disconnect and the failed-read paths do, so the pass a test drives is the
+// session's only one. A call without the claim lets the first dial error start a
+// second worker beside this one.
+func startRecoveryForTest(session *relaySession) <-chan struct{} {
+	session.mu.Lock()
+	session.recovering = true
+	session.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		session.recoverCanonicalFeed()
+		close(done)
+	}()
+	return done
+}
+
 // relaySessionFor reaches the single live actor a test source owns. Frames can
 // then be handed to its ordered observer directly, which is the only way to
 // know a notification has actually landed in the open capture: the scripted
@@ -165,6 +181,28 @@ func relaySessionFor(t *testing.T, source *LocalDaemonSource) *relaySession {
 	}
 	t.Fatal("no relay session")
 	return nil
+}
+
+// waitForRelayCommandsIdle waits for a failed read's queued subscription
+// withdrawal to return the command gate. A post-capture failure removes the
+// demand the read added and queues an idempotent withdrawal, so the gate is
+// briefly held after Read returns.
+func waitForRelayCommandsIdle(t *testing.T, session *relaySession) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		session.mu.Lock()
+		owners := session.commandOwners
+		available := len(session.commandGate)
+		session.mu.Unlock()
+		if owners == 0 && available > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay command gate did not settle: commandOwners=%d available=%d", owners, available)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // observeRelayFrame delivers a notification through the actor's ordered frame
@@ -607,12 +645,17 @@ func TestRelaySessionRoutePublicationErrorReleasesCapture(t *testing.T) {
 	if err := <-result; !errors.Is(err, publicationErr) {
 		t.Fatalf("route publication error = %v, want %v", err, publicationErr)
 	}
+	select {
+	case <-daemon.unsubscribes:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed read did not queue the subscription withdrawal")
+	}
+	waitForRelayCommandsIdle(t, lease.session)
 	lease.session.mu.Lock()
-	owners := lease.session.commandOwners
 	captureLive := lease.session.capture != nil
 	lease.session.mu.Unlock()
-	if owners != 0 || captureLive {
-		t.Fatalf("route callback error leaked session command/capture state: commandOwners=%d captureLive=%v", owners, captureLive)
+	if captureLive {
+		t.Fatal("route callback error leaked the session capture")
 	}
 	second := readRelayAsync(t.Context(), lease, params)
 	secondCall := <-daemon.reads
@@ -1768,10 +1811,7 @@ func TestRelaySessionDisconnectRevokesBlockedPublicationBeforeRecovery(t *testin
 	<-barrier.listener.out
 	<-barrier.listener.out
 
-	session.mu.Lock()
-	session.recovering = false
-	session.mu.Unlock()
-	go session.recoverCanonicalFeed()
+	_ = startRecoveryForTest(session)
 	recoveryCall := <-daemon.reads
 	recoveryCall.transport.recv <- appwire.ResponseMessage(
 		recoveryCall.request.ID,
@@ -1837,10 +1877,7 @@ func TestRelaySessionPreparedHandoffDisconnectRevokesBlockedPublicationBeforeRec
 	<-barrier.listener.out
 	<-barrier.listener.out
 
-	session.mu.Lock()
-	session.recovering = false
-	session.mu.Unlock()
-	go session.recoverCanonicalFeed()
+	_ = startRecoveryForTest(session)
 	recoveryCall := <-daemon.reads
 	recoveryCall.transport.recv <- appwire.ResponseMessage(
 		recoveryCall.request.ID,

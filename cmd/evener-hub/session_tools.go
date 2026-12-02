@@ -116,7 +116,7 @@ func (o *sessionOperations) retainCanonicalWindowOptions(options *transcriptWind
 		if options.fetchTokens == nil {
 			return nil
 		}
-		return store.putItem(token, fetchEntryTriple(options.fetchTokens.identity, candidate), candidate.Item)
+		return store.putItem(token, fetchEntryTriple(options.fetchTokens.identity, candidate), candidate.Item, options.JournalTarget)
 	}
 	options.RetainCanonicalItem = func(candidate appitempaging.TranscriptItemCandidate) (appitempaging.TranscriptItemCandidate, error) {
 		if options.fetchTokens == nil || candidate.Item.Version == 0 {
@@ -136,10 +136,16 @@ func (o *sessionOperations) retainCanonicalWindowOptions(options *transcriptWind
 	}
 }
 
+// retainRemoteWindowItems retains the owning hub's encoding of each item a
+// forwarded window truncated, re-minting its fetch cursor against this hub's
+// store. namedThread is the threadId the request itself named; the fetch names
+// it to the owning hub, and none keeps the fetch ref-only so that hub resolves
+// its own stable ref.
 func (o *sessionOperations) retainRemoteWindowItems(
 	ctx context.Context,
 	remote *appsource.RemoteHubSource,
 	ref string,
+	namedThread string,
 	window appwire.Thread,
 ) error {
 	hasFetchCursor := false
@@ -188,7 +194,7 @@ func (o *sessionOperations) retainRemoteWindowItems(
 			// The cursor carries the controller's own token instead, and the
 			// fetch forwards the recorded remote token for the remote hop.
 			store.retainRemoteToken(key, cursor.Token)
-			if err := store.putItem(key, triple, item); err != nil {
+			if err := store.putItem(key, triple, item, namedThread); err != nil {
 				return err
 			}
 			cursor.Token = key
@@ -491,6 +497,11 @@ func (o *sessionOperations) Invoke(ctx context.Context, caller appwire.ManagerVi
 		for _, thread := range discovery.Threads.Data {
 			response.FollowUps = append(response.FollowUps, statusFollowUp(thread.Evener.Ref))
 		}
+		if request.Discover.Limit <= 0 {
+			if err := fitDiscoveryResponse(&response); err != nil {
+				return response, err
+			}
+		}
 	} else if request.Read != nil {
 		read, err := o.read(appwire.WithHistoryServingFacts(ctx), *request.Read, false)
 		if err != nil {
@@ -706,11 +717,13 @@ func (o *sessionOperations) fetch(ctx context.Context, request appwire.SessionFe
 		if !ok {
 			return appwire.SessionFetchResponse{}, appwire.TranscriptItemCursorStale()
 		}
-		if _, err := remote.FetchTranscriptItem(ctx, request.Ref, identity, cursor); err != nil {
+		journal := o.canonicalItemStore().journalTarget(requestedCursor.Token)
+		if _, err := remote.FetchTranscriptItem(ctx, request.Ref, journal, identity, cursor); err != nil {
 			return appwire.SessionFetchResponse{}, err
 		}
 	case appitempaging.FetchCursorOriginSavedIndex:
-		if _, err := fetchSavedTranscriptItem(ctx, o.cfg, request.Ref, identity, cursor); err != nil {
+		journal := o.canonicalItemStore().journalTarget(requestedCursor.Token)
+		if _, err := fetchSavedTranscriptItem(ctx, o.cfg, request.Ref, journal, identity, cursor); err != nil {
 			return appwire.SessionFetchResponse{}, err
 		}
 	case appitempaging.FetchCursorOriginHubCompat:
@@ -833,10 +846,15 @@ func fetchSavedTranscriptItem(
 	ctx context.Context,
 	cfg hubcore.WebConfig,
 	ref string,
+	journal string,
 	identity appitempaging.CursorIdentity,
 	cursor appitempaging.FetchCursor,
 ) (appwire.SessionFetchResponse, error) {
-	entry, ok := pastEntryForRead(cfg, appwire.ThreadReadParams{Ref: ref})
+	// The cursor binds the ref the client requested, but that ref can outlive
+	// the session it was minted for. journal is the session that answered the
+	// read which minted this cursor, so the fetch opens it; the ref still
+	// decides whether this hub's saved index answers at all.
+	entry, ok := pastEntryForRead(cfg, appwire.ThreadReadParams{Ref: ref, ThreadID: journal})
 	if !ok {
 		return appwire.SessionFetchResponse{}, appwire.TranscriptItemCursorStale()
 	}
@@ -858,6 +876,42 @@ func fetchSavedTranscriptItem(
 		return err
 	})
 	return response, err
+}
+
+// fitDiscoveryResponse drops trailing discovery rows, and their status
+// follow-ups, until the Manager response fits the bounded result. Creation
+// order and the row-count default already bound the page; fitting here counts
+// the envelope, the actor, and one follow-up per row. Only a page whose first
+// row alone overruns refuses, so a caller never gets an empty page it cannot
+// advance from.
+func fitDiscoveryResponse(response *appwire.SessionOperationResponse) error {
+	if response.Discover == nil {
+		return nil
+	}
+	page := response.Discover.Threads.Data
+	if len(page) == 0 {
+		return nil
+	}
+	more := response.Discover.Threads.NextCursor != ""
+	followUps := response.FollowUps
+	for keep := len(page); keep >= 1; keep-- {
+		discovery := *response.Discover
+		discovery.Threads.Data = page[:keep]
+		discovery.Threads.NextCursor = ""
+		if more || keep < len(page) {
+			discovery.Threads.NextCursor = encodeDiscoveryCursor(page[keep-1])
+		}
+		response.Discover = &discovery
+		response.FollowUps = followUps[:keep]
+		raw, err := json.Marshal(response)
+		if err != nil {
+			return err
+		}
+		if len(raw) <= managerReadMaxJSONBytes {
+			return nil
+		}
+	}
+	return appwire.InvalidRequest("Manager read exceeds bounded result; no data returned")
 }
 
 func statusFollowUp(ref string) appwire.SessionStatusFollowUp {
@@ -954,6 +1008,60 @@ func liveThreadRead(
 func liveReadDaemonless(read appwire.ThreadReadResponse) bool {
 	return read.BootGeneration == appwire.DaemonlessBootGeneration ||
 		(!read.Thread.Evener.MutationStateAuthoritative && read.Thread.Evener.Manager)
+}
+
+// savedFallbackReadParams is the request copy a saved-index fallback uses on a
+// live-read failure or an empty live page: no held snapshot, a full-body window,
+// and the legacy 40-item bound. Both branches use the same shape so a fallback
+// page is always bounded and additive.
+func savedFallbackReadParams(params appwire.ThreadReadParams) appwire.ThreadReadParams {
+	fallback := params
+	fallback.HeldSnapshot = nil
+	fallback.ItemsView = string(appwire.TurnItemsViewFull)
+	// Capped at 40, not forced to it: a caller's default or smaller page stays
+	// as requested so the window view fence it mints still matches the
+	// continuation request, which carries the original limit.
+	if fallback.ItemLimit > appwire.TranscriptItemPageLimit {
+		fallback.ItemLimit = appwire.TranscriptItemPageLimit
+	}
+	return fallback
+}
+
+// needsOwnSavedReadShape reports whether the fallback request copy would change
+// the page the caller asked for. A request the copy already leaves equivalent
+// (full view, legacy item bound, no held snapshot) is a bounded additive page,
+// so a successful saved answer needs no ownership check to keep its shape.
+func needsOwnSavedReadShape(params appwire.ThreadReadParams) bool {
+	view := params.ItemsView
+	if view == "" {
+		view = string(appwire.TurnItemsViewFull)
+	}
+	return view != string(appwire.TurnItemsViewFull) ||
+		params.ItemLimit > appwire.TranscriptItemPageLimit ||
+		params.HeldSnapshot != nil
+}
+
+// withoutHeldHistoryFlags clears the outline delta markers a saved fallback
+// must never carry: a fallback page is a full-body window, so it neither
+// answers a held snapshot nor replaces one.
+func withoutHeldHistoryFlags(response appwire.ThreadReadResponse) appwire.ThreadReadResponse {
+	response.DeltaOnly = false
+	response.ReplacedHeldHistory = false
+	return response
+}
+
+// enrichChangedItems runs the source's image passes over the items an outline
+// delta reports. A remote source has its hub-relative routes stripped; a local
+// source gets the sha route and the file-backed outline metadata resolved.
+func enrichChangedItems(source appsource.Source, thread appwire.Thread, changes *appwire.HistoryChanges) *appwire.HistoryChanges {
+	if changes == nil || len(changes.Items) == 0 {
+		return changes
+	}
+	carrier := thread
+	carrier.Turns = []appwire.Turn{{Items: changes.Items}}
+	carrier = enrichSourcedThreadImages(source, carrier)
+	changes.Items = carrier.Turns[0].Items
+	return changes
 }
 
 // liveReplyOwner reports the identity a successful LIVE reply established for a
@@ -1230,7 +1338,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	if err := appwire.ValidateThreadReadParams(params); err != nil {
 		return appwire.ThreadReadResponse{}, err
 	}
-	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit)
+	itemLimit, err := normalizeTranscriptWindowItemLimit(params.TurnWindow, params.ItemLimit, params.ItemsView)
 	if err != nil {
 		return appwire.ThreadReadResponse{}, err
 	}
@@ -1481,14 +1589,26 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		// Keep the first attempt's saved-history eligibility if the
 		// discovered owner disappears before the retry lands.
 		if !recovered && allowPast {
-			saved, ok, pastErr := unavailableThreadReadResponseOwned(ctx, cfg, sources, params, savedHistoryStampFor(ctx, cfg, params, err), func(options *transcriptWindowPackOptions) {
+			// A dead local route with the roster establishing absence is an
+			// archived session, not a live read that failed: serve its saved
+			// index with the request's own view, limits and held snapshot
+			// instead of answering with the live-failure full-body fallback.
+			archived := needsOwnSavedReadShape(params) && rosterEstablishesAbsence(ctx, cfg, params)
+			savedParams := savedFallbackReadParams(params)
+			if archived {
+				savedParams = params
+			}
+			saved, ok, pastErr := unavailableThreadReadResponseOwned(ctx, cfg, sources, savedParams, savedHistoryStampFor(ctx, cfg, params, err), func(options *transcriptWindowPackOptions) {
 				o.retainCanonicalWindowOptions(options)
 			})
 			if pastErr != nil {
 				return appwire.ThreadReadResponse{}, pastErr
 			}
 			if ok {
-				return fallbackServingFacts(saved, "live-read-failed"), nil
+				if archived {
+					return saved, nil
+				}
+				return fallbackServingFacts(withoutHeldHistoryFlags(saved), "live-read-failed"), nil
 			}
 		}
 		if !recovered {
@@ -1521,7 +1641,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		compatibilityCandidates = &loaded.Result
 	}
 	liveItemCandidatesEmpty := false
-	if params.IncludeTurns {
+	if params.IncludeTurns && !resp.DeltaOnly {
 		if candidates, candidateErr := itemCandidateResultFromReadResponse(resp); candidateErr == nil {
 			liveItemCandidatesEmpty = len(candidates.Candidates.Candidates) == 0
 		}
@@ -1535,8 +1655,9 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	// making every click on a long session pay for a projection it
 	// discarded in the same request.
 	var pastPage *appwire.ThreadReadResponse
-	if !params.LiveOnly && params.IncludeTurns && liveItemCandidatesEmpty {
-		past, ok, pastErr := pastThreadItemReadResponseOwned(ctx, cfg, params, func(options *transcriptWindowPackOptions) {
+	if !params.LiveOnly && params.IncludeTurns && liveItemCandidatesEmpty && !resp.DeltaOnly {
+		fallbackParams := savedFallbackReadParams(params)
+		past, ok, pastErr := pastThreadItemReadResponseOwned(ctx, cfg, fallbackParams, func(options *transcriptWindowPackOptions) {
 			o.retainCanonicalWindowOptions(options)
 		})
 		if pastErr != nil {
@@ -1564,7 +1685,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	// The merge still supplies past turns when the item page could not (a
 	// live source with candidates but no turns, or no past entry at all),
 	// preserving the old includePastTurns decision exactly.
-	wantPastTurns := !params.LiveOnly && params.IncludeTurns && pastPage == nil && len(resp.Thread.Turns) == 0
+	wantPastTurns := !params.LiveOnly && params.IncludeTurns && !resp.DeltaOnly && pastPage == nil && len(resp.Thread.Turns) == 0
 	resp.Thread, err = mergePastThreadForRead(ctx, cfg, params, resp.Thread, wantPastTurns)
 	resp.Thread = applyThreadResumeRequirement(ctx, cfg, params.Ref, params.ThreadID, resp.Thread)
 	resp.Thread = applyHubCapabilities(cfg, resp.Thread)
@@ -1572,13 +1693,17 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		read.finish(false)
 		return appwire.ThreadReadResponse{}, err
 	}
-	if params.IncludeTurns {
+	if params.IncludeTurns && resp.DeltaOnly {
+		resp.Changes = enrichChangedItems(source, resp.Thread, resp.Changes)
+		resp.Thread.Turns = nil
+	} else if params.IncludeTurns {
 		if pastPage != nil {
 			resp.Thread.Turns = pastPage.Thread.Turns
 			resp.OlderCursor = pastPage.OlderCursor
 			resp.Window = pastPage.Window
 			resp.LatestExecutionTurnID = pastPage.LatestExecutionTurnID
 			resp = withReadHistoryIdentity(resp, fallbackHistoryIdentity(read.response, *pastPage))
+			resp = withoutHeldHistoryFlags(resp)
 			resp.ServingFacts = fallbackServingFacts(*pastPage, "live-read-empty").ServingFacts
 			if params.TurnWindow == nil {
 				resp.Thread = enrichSourcedThreadImages(source, resp.Thread)
@@ -1592,7 +1717,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 				// Packing its bounded page again loses continuation metadata and can
 				// preserve an inner fetch cursor the controller cannot resolve.
 				resp.Thread = enrichSourcedThreadImages(source, resp.Thread)
-				if err := o.retainRemoteWindowItems(ctx, remote, params.Ref, resp.Thread); err != nil {
+				if err := o.retainRemoteWindowItems(ctx, remote, params.Ref, strings.TrimSpace(params.ThreadID), resp.Thread); err != nil {
 					read.finish(false)
 					return appwire.ThreadReadResponse{}, err
 				}
@@ -1632,13 +1757,16 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 						configureTranscriptWindowResponseFit(&options, transcriptTurnsListParamsFromRead(params))
 						return packThreadReadWindowItemCandidates(candidates, enrich, options)
 					}
-					return packThreadReadItemCandidates(candidates, enrich, itemLimit)
+					return packThreadReadItemCandidatesWithOptions(candidates, enrich, packItemCandidatesOptions{
+						requestedLimit: itemLimit,
+						itemsView:      params.ItemsView,
+						canonicalizeCandidates: func(window []appitempaging.TranscriptItemCandidate) ([]appitempaging.TranscriptItemCandidate, error) {
+							return canonicalizeTranscriptItemCandidates(source, resp.Thread, window)
+						},
+					})
 				}
 				packed, packErr := pack(candidates, func(response appwire.ThreadReadResponse) (appwire.ThreadReadResponse, error) {
 					response.Thread = threadWithPackedTurns(resp.Thread, response.Thread.Turns)
-					if params.TurnWindow == nil {
-						response.Thread = enrichSourcedThreadImages(source, response.Thread)
-					}
 					return response, nil
 				})
 				if packErr != nil {

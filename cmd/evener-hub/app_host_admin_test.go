@@ -583,6 +583,7 @@ func TestHostAdminAllowListMatchesCatalog(t *testing.T) {
 		"evener/session-pin/unpin":                false,
 		"evener/session/delete":                   false,
 		"evener/session/document":                 false,
+		"evener/session/documentDownloadChunk":    false, // the dedicated document route serves chunked downloads; never the generic proxy
 		"evener/session/image":                    false,
 		"evener/session/seen/set":                 false, // controller-owned: every source's seen marks live in the controller's own store
 		"evener/settings/agentsDoc/get":           true,
@@ -603,6 +604,7 @@ func TestHostAdminAllowListMatchesCatalog(t *testing.T) {
 		"evener/thread/forceStop":                 false,
 		"evener/thread/history/read":              false,
 		"evener/thread/history/turns/list":        false,
+		"evener/thread/history/items/fetch":       false,
 		"evener/thread/jobs/list":                 false,
 		"evener/thread/name/set":                  false,
 		"evener/thread/transcripts/list":          false,

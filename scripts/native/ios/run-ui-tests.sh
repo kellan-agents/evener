@@ -19,7 +19,10 @@
 # connection data from a mode-0600 private file, injects it into the generated
 # test-run configuration in place, runs the three journeys against the
 # downloaded Release app, and validates the xcresult: every intended test
-# identity executed, none skipped, zero failures. The private state never
+# identity executed, none skipped, zero failures. It then checks the installed
+# app created its transcript cache database under Library/Application
+# Support/EvenerTranscriptCache, the directory the native method excludes from
+# backup. The private state never
 # reaches the output directory or any uploaded artifact, with two deliberate
 # exceptions: this run's own daemon logs, whose round diagnostics (steers,
 # turn completions, the reason a round stopped) are copied out before the
@@ -435,6 +438,7 @@ set +e
 run_xcodebuild "$output/xcodebuild-test.log" \
 	xcodebuild test-without-building \
 	-xctestrun "$private_run" \
+	-only-testing:EvenerQualificationUITests \
 	-configuration Release \
 	-derivedDataPath "$derived_data" \
 	-destination "id=$sim_udid" \
@@ -452,43 +456,37 @@ capture_simulator_system_log "$output" "$sim_udid" "$run_start"
 
 # Validate the result bundle: every intended test identity must have
 # actually executed, none skipped, zero failures. An unreadable or partial
-# result fails; this never passes on absence.
-summary="$output/xcresult-summary.json"
-xcrun xcresulttool get test-results summary --path "$xcresult" >"$summary" 2>"$output/xcresulttool-summary.log"
-tests_json="$output/xcresult-tests.json"
-xcrun xcresulttool get test-results tests --path "$xcresult" >"$tests_json" 2>"$output/xcresulttool-tests.log"
-
-failures="$(jq -r '.testFailures | length' "$summary")"
-if [ "$failures" != "0" ]; then
-	echo "$SCRIPT_NAME: $failures test failure(s) recorded in the xcresult" >&2
-	cat "$summary" >&2
-	exit 1
-fi
-
-# The three intended identities, exactly; each must appear as an executed
-# test case with a passed result and no skipped outcome. The result bundle
-# names a test case with its method's parentheses ("testX()"), so the match
-# is on the bare method name as a prefix.
-for intended in \
+# result fails; this never passes on absence. The shared script is the same
+# check the share-extension unit run uses.
+bash "$repo_root/scripts/native/ios/qualification/verify-xcresult.sh" \
+	--xcresult "$xcresult" \
+	--summary-json "$output/xcresult-summary.json" \
+	--summary-log "$output/xcresulttool-summary.log" \
+	--tests-json "$output/xcresult-tests.json" \
+	--tests-log "$output/xcresulttool-tests.log" \
+	--label "$SCRIPT_NAME" \
+	-- \
 	testSavedHubMarkdownAndDraftRecovery \
 	testSheetGestureKeepsControlsUsable \
-	testWarmAndColdShareSchemeActivation; do
-	node="$(jq -r --arg id "$intended" '
-		[ .. | objects | select((.name? // "") | startswith($id)) ] | if length == 0 then "absent"
-		else (.[0].result? // "unknown") end' "$tests_json")"
-	if [ "$node" = "absent" ] || [ -z "$node" ]; then
-		echo "$SCRIPT_NAME: intended test $intended did not execute" >&2
-		exit 1
-	fi
-	if [ "$node" != "Passed" ]; then
-		echo "$SCRIPT_NAME: intended test $intended finished as $node" >&2
-		exit 1
-	fi
-	log "journey $intended passed"
-done
+	testWarmAndColdShareSchemeActivation
 
 if [ "$test_exit" != "0" ]; then
 	echo "$SCRIPT_NAME: xcodebuild exited $test_exit despite passing tests" >&2
 	exit "$test_exit"
 fi
 log "all three qualification journeys passed"
+
+# The last journey removes a saved hub and waits for its details page to close,
+# which follows the awaited cleanup. That cleanup opens the transcript cache
+# through the production native directory before deleting the hub's rows. The
+# database file must therefore exist under Application Support, not in another
+# container directory: that path is what the native method excludes from
+# backup and what the opener hands to SQLite.
+cache_container="$(xcrun simctl get_app_container "$sim_udid" "$bundle_id" data)"
+cache_directory="$cache_container/Library/Application Support/EvenerTranscriptCache"
+cache_database="$cache_directory/evener-transcript-cache.db"
+if [ ! -f "$cache_database" ]; then
+	echo "$SCRIPT_NAME: the app did not create its transcript cache at $cache_database" >&2
+	exit 1
+fi
+log "transcript cache database is at $cache_database"

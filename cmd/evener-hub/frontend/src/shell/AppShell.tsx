@@ -52,7 +52,12 @@ import { MobileOverlayPortalProvider } from "./mobileOverlayPortal";
 import { NeedsYouProvider, useNeedsYou } from "./NeedsYouProvider";
 import { NotFound } from "./NotFound";
 import { CommandPalette } from "./palette/CommandPalette";
-import { openPalette, paletteStore } from "./palette/paletteController";
+import {
+  openPalette,
+  openPaletteFromTrigger,
+  openSearchPaletteFromTrigger,
+  paletteStore,
+} from "./palette/paletteController";
 import { RailHost } from "./rail";
 import { liveCycleRefs } from "./rail/liveBands";
 import {
@@ -511,10 +516,8 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       const trigger = target?.closest("[data-search-trigger]");
       if (trigger) {
         event.preventDefault();
-        if (trigger instanceof HTMLElement && trigger.ownerDocument.activeElement !== trigger) {
-          trigger.focus({ preventScroll: true });
-        }
-        openPalette();
+        if (transcriptDisplayStore.getState().viewport === "mobile") openSearchPaletteFromTrigger(trigger);
+        else openPaletteFromTrigger(trigger);
       }
     }
     document.addEventListener("click", onClick);
@@ -674,7 +677,8 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
   }, [isMobile, viewportReady]);
   // Keeps --keyboard-inset current for the mobile .shell rule; see
   // useKeyboardInset.ts's header for the why.
-  useKeyboardInset();
+  const shellRef = useRef<HTMLDivElement>(null);
+  useKeyboardInset(isMobile ? shellRef : undefined);
   const pendingSessionRef = useRef<string | null>(null);
   // Single-pane mode (the /thread/{ref} share link): the shell strips its own
   // chrome - the rail (which carries the search/settings entry points, floor
@@ -947,6 +951,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
     <ClientProvider client={client}>
       <MotionProvider>
         <div
+          ref={shellRef}
           className={styles.shell}
           data-mobile={isMobile ? "" : undefined}
           data-desktop-workspace={isMobile ? undefined : ""}

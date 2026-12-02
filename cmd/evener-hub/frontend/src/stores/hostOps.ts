@@ -31,6 +31,7 @@ import {
   type HostRow,
   type HostTeardownAttestation,
   type HostTeardownRecoverResult,
+  hostEntryWithEvenerPath,
   latestOperationFromPage,
   lifecycleStateClass,
   lifecycleStateIsTerminal,
@@ -268,14 +269,18 @@ export function planRefusalAction(kind: HostOpRefusalKind): HostOpRecovery {
  * and never Connects, because a re-plan mints nothing while the remnant is
  * open (its teardown-retry affordance is S16); the terminal arms disable the
  * confirmation with no retry. */
-export function planNoTokenAction(reason: string, terminal: boolean): HostOpRecovery {
+export function planNoTokenAction(reason: string, terminal: boolean, attached = true): HostOpRecovery {
   if (terminal) return "none";
   switch (reason) {
     case "unattached":
       return "connect";
+    case "endpoint-migration":
+      return attached ? "replan" : "connect";
     case "refresh-failed":
     case "probe-failed":
     case "handler-absent":
+    case "target-path-mismatch":
+    case "controller-restart-required":
       return "replan";
     case "remnant-open":
       // Explicitly affordance-free: it never re-plans and never Connects (a
@@ -426,7 +431,13 @@ export type HostPlanPhase =
       notice: string | null;
       refusal: HostOpRefusal | null;
     }
-  | { phase: "no-token"; staleFacts: HostPlanStaleFacts; terminal: boolean; remnantId: string | null }
+  | {
+      phase: "no-token";
+      staleFacts: HostPlanStaleFacts;
+      terminal: boolean;
+      remnantId: string | null;
+      diagnostic: HostDiagnostic | null;
+    }
   | {
       phase: "error";
       refusal: HostOpRefusal;
@@ -582,6 +593,19 @@ function operationInFlightLabel(kind: string): string {
  * compacted-replay note, and the visible stopped-progress reason. */
 export function hostOperationView(ref: HostOperationRef): HostOperationView {
   const kind = operationKindLabel(ref.kind);
+  if (ref.gone === true) {
+    // The hub answers no record for this operation any more: its state is all
+    // this store still knows, and its retained outcome is no longer the host's
+    // current fact, so only the absence is stated.
+    return {
+      tone: "neutral",
+      label: kind,
+      line: null,
+      diagnostic: null,
+      replay: null,
+      unavailable: "The hub no longer retains this operation's record, so its outcome cannot be shown.",
+    };
+  }
   const lastEntry = ref.progress[ref.progress.length - 1];
   // A blank progress message is no line, exactly like an empty result message:
   // never an empty detail span.
@@ -633,12 +657,7 @@ export function hostOperationView(ref: HostOperationRef): HostOperationView {
       ref.compacted === true
         ? "This record was replayed from a compacted operation; the result shown is its retained terminal outcome."
         : null,
-    unavailable:
-      ref.readRefusal !== undefined
-        ? `Progress updates stopped: ${ref.readRefusal.message}`
-        : ref.gone === true
-          ? "The hub no longer retains this operation's record, so its outcome cannot be shown."
-          : null,
+    unavailable: ref.readRefusal !== undefined ? `Progress updates stopped: ${ref.readRefusal.message}` : null,
   };
 }
 
@@ -650,14 +669,23 @@ interface HostOpsStoreState {
    * teardown-recover submission and the arm/refusal it answered. */
   repairs: Record<string, HostRemnantRepair>;
   /** Opens the confirmation: calls `evener/host/plan` and publishes the arm it
-   * answers (§13). A `notice` is only ever set by an automatic re-plan. */
-  plan: (name: string, opts?: { notice?: string }) => Promise<void>;
+   * answers (§13). A `notice` is only ever set by an automatic re-plan;
+   * `allowLegacyUpgrade` admits the pre-endpoint upgrade path for this deploy
+   * session, including its automatic re-plans. */
+  plan: (name: string, opts?: { notice?: string; allowLegacyUpgrade?: boolean }) => Promise<void>;
+  /** The `evener-path-mismatch` heal: adopts the running hub's path as the
+   * host's `evener_path`, preserving every other entry field, against the live
+   * (generation, incarnation id) pair. Connects afterwards, and with `replan`
+   * re-mints the confirmation so the fresh plan is on screen. */
+  adoptRunningPath: (row: HostRow, targetPath: string, replan: boolean) => Promise<void>;
   /** Submits exactly the displayed plan's token plus the client operation ID.
    * Resolves with the state advanced (started, re-planned, or refused). */
   deploy: (name: string) => Promise<void>;
   /** The `unattached`/`host-detached` recovery: Connect, then re-plan. */
   connectAndPlan: (name: string) => Promise<void>;
   discardPlan: (name: string) => void;
+  /** Drops a host's legacy-upgrade admission when the dialog unmounts. */
+  clearLegacyUpgrade: (name: string) => void;
   beginRestart: (name: string, pair: HostMutationPair) => void;
   restart: (name: string) => Promise<void>;
   /** The `host-detached` restart recovery: Connect, then re-seed the
@@ -727,6 +755,11 @@ const operationPublishedRequestSeqs = new Map<string, number>();
 // finally, or wholesale by stopOperationPoll on unmount; a released token can
 // no longer release a newer read's entry.
 const operationReadsPending = new Map<string, Map<string, Set<object>>>();
+
+// Hosts whose current deploy session admitted the legacy upgrade path: a
+// re-plan (a stale token or the operator's retry) preserves the admission
+// until the dialog closes or discards the plan.
+const legacyUpgradeHosts = new Set<string>();
 function planSequence(name: string): number {
   return planSequences.get(name) ?? 0;
 }
@@ -999,13 +1032,20 @@ function publishOperationReadFailure(set: OperationSet, name: string, id: string
 }
 
 /** markOperationGone records that the hub retains no record for this id: the
- * outcome cannot be shown now, and no further read can change that, so the
- * loop stops. */
+ * retained outcome stops rendering as the host's current fact, and no further
+ * read can bring it back, so the loop stops. The state and progress this store
+ * observed stay put: they are what was seen, and the row reports the record's
+ * absence beside them. */
 function markOperationGone(set: OperationSet, name: string, id: string): void {
   set((previous) => {
     const current = previous.operations[name];
     if (current === undefined || current.id !== id) return previous;
-    return { operations: { ...previous.operations, [name]: { ...current, readRefusal: undefined, gone: true } } };
+    return {
+      operations: {
+        ...previous.operations,
+        [name]: { ...current, readRefusal: undefined, gone: true, result: undefined },
+      },
+    };
   });
 }
 
@@ -1085,9 +1125,12 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
     }
     const sequence = planSequence(name) + 1;
     planSequences.set(name, sequence);
+    const allowLegacyUpgrade = opts?.allowLegacyUpgrade === true || legacyUpgradeHosts.has(name);
+    if (opts?.allowLegacyUpgrade === true) legacyUpgradeHosts.add(name);
     set((previous) => ({ plans: { ...previous.plans, [name]: { phase: "planning" } } }));
     try {
-      const result = await client.request("evener/host/plan", { name }, { timeoutMs: HOST_GATE_TIMEOUT_MS });
+      const params = allowLegacyUpgrade ? { name, allowLegacyUpgrade: true } : { name };
+      const result = await client.request("evener/host/plan", params, { timeoutMs: HOST_GATE_TIMEOUT_MS });
       if (planSequenceSuperseded(name, sequence)) return;
       if (connectionStore.getState().client !== client) {
         set((previous) => ({ plans: { ...previous.plans, [name]: planConnectionChangedArm() } }));
@@ -1116,6 +1159,7 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
               staleFacts: result.staleFacts,
               terminal: result.terminal,
               remnantId: result.remnantId ?? null,
+              diagnostic: result.diagnostic ?? null,
             },
           },
         }));
@@ -1211,6 +1255,7 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
         // re-renders the confirmation from the new response BEFORE any retry.
         await get().plan(name, {
           notice: `${refusal.message} A fresh plan is shown below; review it and deploy again.`,
+          allowLegacyUpgrade: state.plan.strategy === "legacy-ssh-upgrade",
         });
         return;
       }
@@ -1264,13 +1309,28 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
     await get().plan(name);
   },
 
+  adoptRunningPath: async (row, targetPath, replan) => {
+    await hostsStore.getState().update({
+      name: row.name,
+      entry: hostEntryWithEvenerPath(row, targetPath),
+      expected: { generation: row.generation, incarnationId: row.incarnationId },
+    });
+    await hostsStore.getState().connect(row.name);
+    if (replan) await get().plan(row.name);
+  },
+
   discardPlan: (name) => {
     planSequences.set(name, planSequence(name) + 1);
+    legacyUpgradeHosts.delete(name);
     set((previous) => {
       const plans = { ...previous.plans };
       delete plans[name];
       return { plans };
     });
+  },
+
+  clearLegacyUpgrade: (name) => {
+    legacyUpgradeHosts.delete(name);
   },
 
   beginRestart: (name, pair) => {
@@ -1591,7 +1651,10 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
       ref !== undefined &&
       operationShownOnHost(ref, row) &&
       lifecycleStateClass("hostOperation", ref.state) === "active";
-    if (trackedInFlight(get().operations[row.name])) return;
+    // The ref this hydrate speaks for, captured before the read: one published
+    // while the read is out owns the name, and the read predates it.
+    const held = get().operations[row.name];
+    if (trackedInFlight(held)) return;
     const client = connectionStore.getState().client;
     if (client === null) return;
     try {
@@ -1604,7 +1667,25 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
       const record = latestOperationFromPage(
         response.operations.filter((operation) => operationShownInIncarnation(operation, row)),
       );
-      if (record === undefined) return;
+      if (record === undefined) {
+        // A listing is record-only, so journal retention compacts the cached
+        // record out of this page while its tombstone still answers a detail
+        // lookup by id. Read the id once — the same read the poll makes — so a
+        // retained outcome replays honestly and only a record the hub answers
+        // for nowhere gets cleared. A settled ref owes no read of its own
+        // (operationNeedsRead), so nothing else would ever ask. A gone ref is
+        // the one exception: nothing remains to learn, and the replay already
+        // held would be re-fetched on every opening.
+        if (held === undefined || !operationShownOnHost(held, row) || held.gone === true) return;
+        const replay = await readOperationRecord(client, row.name, held.id);
+        if (connectionStore.getState().client !== client) return;
+        if (replay !== undefined) {
+          publishOperationRecord(set, get, row.name, held.id, replay);
+        } else {
+          markOperationGone(set, row.name, held.id);
+        }
+        return;
+      }
       set((previous) => {
         const current = previous.operations[row.name];
         if (trackedInFlight(current)) return previous;
@@ -1791,6 +1872,7 @@ export const hostOpsStore = create<HostOpsStoreState>((set, get) => ({
     operationPublishedRequestSeqs.clear();
     repairSequences.clear();
     operationReadsPending.clear();
+    legacyUpgradeHosts.clear();
     set({ plans: {}, restarts: {}, operations: {}, repairs: {} });
   },
 }));

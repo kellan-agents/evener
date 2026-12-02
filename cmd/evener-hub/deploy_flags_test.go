@@ -28,16 +28,18 @@ func TestOwnExecutableDetectsDiskDrift(t *testing.T) {
 		t.Fatalf("read the artifact's build info: %v", err)
 	}
 	rev := buildSetting(info, "vcs.revision")
+	// The artifact is this controller's own build, so its revision is the one
+	// the drift guard compares against.
+	withRunningRevision(t, rev)
 	runningDigest, err := launchBinaryDigest(artifact)
 	if err != nil {
 		t.Fatalf("hash the artifact: %v", err)
 	}
-	withLaunchState := func(t *testing.T, sha, git string) string {
+	requireRevisionLen := func(t *testing.T, n int) {
 		t.Helper()
-		origSHA, origGit := hubLaunchBinarySHA256, buildinfo.GitSHA
-		t.Cleanup(func() { hubLaunchBinarySHA256, buildinfo.GitSHA = origSHA, origGit })
-		hubLaunchBinarySHA256, buildinfo.GitSHA = sha, git
-		return filepath.Join(t.TempDir(), "evener")
+		if len(rev) < n {
+			t.Skipf("the test build's vcs.revision is only %d chars, shorter than the %d-char stamp under test", len(rev), n)
+		}
 	}
 
 	t.Run("the running binary's digest changed", func(t *testing.T) {
@@ -66,18 +68,177 @@ func TestOwnExecutableDetectsDiskDrift(t *testing.T) {
 		}
 	})
 
-	t.Run("a short running GitSHA prefix matching the on-disk vcs.revision succeeds", func(t *testing.T) {
-		if len(rev) < 7 {
-			t.Skip("the test build carries no full vcs.revision, so short-SHA matching cannot be exercised here")
+	// A short stamp names the build exactly, whatever the checkout's
+	// core.abbrev produced: 7 characters by default, 6 in a checkout configured
+	// that way. Git never abbreviates below 4. These artifacts live under the
+	// test root, outside any checkout, so the short cases here name the running
+	// revision, which this test sets to the artifact's own; the near-miss is
+	// TestShortBuildStampNamesOneCommit's.
+	for _, tc := range []struct {
+		name string
+		n    int
+	}{
+		{"a 7-char running GitSHA prefix matching the on-disk vcs.revision succeeds", 7},
+		{"a 6-char running GitSHA prefix matching the on-disk vcs.revision succeeds", 6},
+		{"a 4-char running GitSHA prefix, git's minimum abbreviation, matches the on-disk vcs.revision", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRevisionLen(t, tc.n)
+			out := withLaunchState(t, runningDigest, rev[:tc.n])
+			if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
+				t.Fatalf("ownExecutableBuild with matching %d-char GitSHA %q against vcs.revision %q failed: %v", tc.n, buildinfo.GitSHA, rev, err)
+			}
+			if _, statErr := os.Stat(out); statErr != nil {
+				t.Fatalf("expected staged artifact at %q: %v", out, statErr)
+			}
+		})
+	}
+
+	t.Run("an uppercase running GitSHA prefix matches the on-disk vcs.revision", func(t *testing.T) {
+		requireRevisionLen(t, 6)
+		upper := strings.ToUpper(rev[:6])
+		if upper == rev[:6] {
+			t.Skip("the first six revision characters are digits, so uppercasing cannot exercise case folding")
 		}
-		out := withLaunchState(t, runningDigest, rev[:7])
+		out := withLaunchState(t, runningDigest, upper)
 		if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
-			t.Fatalf("ownExecutableBuild with matching 7-char GitSHA %q against vcs.revision %q failed: %v", buildinfo.GitSHA, rev, err)
+			t.Fatalf("ownExecutableBuild with matching uppercase 6-char GitSHA %q against vcs.revision %q failed: %v", buildinfo.GitSHA, rev, err)
 		}
 		if _, statErr := os.Stat(out); statErr != nil {
 			t.Fatalf("expected staged artifact at %q: %v", out, statErr)
 		}
 	})
+
+	t.Run("a running GitSHA shorter than git's 4-char minimum is refused", func(t *testing.T) {
+		requireRevisionLen(t, 3)
+		out := withLaunchState(t, runningDigest, rev[:3])
+		err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out)
+		if !errors.Is(err, sshconn.ErrControllerRestartRequired) {
+			t.Fatalf("ownExecutableBuild with a 3-char GitSHA %q = %v, want ErrControllerRestartRequired", rev[:3], err)
+		}
+	})
+
+	t.Run("a 6-char running GitSHA prefix that differs from the on-disk revision is refused", func(t *testing.T) {
+		requireRevisionLen(t, 6)
+		wrong := "0" + rev[1:6]
+		if rev[:1] == "0" {
+			wrong = "1" + rev[1:6]
+		}
+		out := withLaunchState(t, runningDigest, wrong)
+		err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out)
+		if !errors.Is(err, sshconn.ErrControllerRestartRequired) {
+			t.Fatalf("ownExecutableBuild with mismatched 6-char GitSHA %q against vcs.revision %q = %v, want ErrControllerRestartRequired", wrong, rev, err)
+		}
+		if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+			t.Fatalf("a commit-drifted artifact was staged at %q", out)
+		}
+	})
+
+	t.Run("an empty running GitSHA stamp relies on the digest check alone", func(t *testing.T) {
+		out := withLaunchState(t, runningDigest, "")
+		if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
+			t.Fatalf("ownExecutableBuild with an empty GitSHA and a matching running digest failed: %v", err)
+		}
+	})
+}
+
+// withLaunchState replaces the controller's launch state for one test: the
+// pinned digest and the linker-stamped commit the drift check compares against,
+// restored when the test ends. It returns the staging path a deploy writes.
+func withLaunchState(t *testing.T, sha, git string) string {
+	t.Helper()
+	origSHA, origGit := hubLaunchBinarySHA256, buildinfo.GitSHA
+	t.Cleanup(func() { hubLaunchBinarySHA256, buildinfo.GitSHA = origSHA, origGit })
+	hubLaunchBinarySHA256, buildinfo.GitSHA = sha, git
+	return filepath.Join(t.TempDir(), "evener")
+}
+
+// TestShortBuildStampNamesOneCommit pins the own-executable drift guard's
+// reading of a short linker stamp (#8141). Below the release channel's
+// seven-character floor, a stamp proves identity only while it names the
+// revision this controller runs: another revision sharing the prefix is drift,
+// not a match. A stamp naming the running revision still deploys, and a build
+// that embedded no revision keeps the prefix rule.
+func TestShortBuildStampNamesOneCommit(t *testing.T) {
+	artifact := evenerArtifact(t)
+	info, err := stdbuildinfo.ReadFile(artifact)
+	if err != nil {
+		t.Fatalf("read the artifact's build info: %v", err)
+	}
+	revision := buildSetting(info, "vcs.revision")
+	if len(revision) <= minStampLen {
+		t.Skipf("the test build's vcs.revision is %q, too short for a %d-character near-miss", revision, minStampLen)
+	}
+	stamp := revision[:minStampLen]
+
+	t.Run("a four-character stamp another revision shares is drift", func(t *testing.T) {
+		out := withLaunchState(t, "", stamp)
+		withRunningRevision(t, nearMissRevision(revision))
+		err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out)
+		if !errors.Is(err, sshconn.ErrControllerRestartRequired) {
+			t.Fatalf("ownExecutableBuild with the %d-character stamp %q for an artifact built from another revision sharing it = %v, want ErrControllerRestartRequired", minStampLen, stamp, err)
+		}
+		if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+			t.Fatalf("a near-miss artifact was staged at %q", out)
+		}
+	})
+
+	t.Run("a four-character stamp naming the running revision deploys", func(t *testing.T) {
+		out := withLaunchState(t, "", stamp)
+		// The artifact sits outside any checkout, so this is also the build whose
+		// checkout has since moved: the embedded revisions still agree.
+		withRunningRevision(t, revision)
+		if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
+			t.Fatalf("ownExecutableBuild with the %d-character stamp %q naming the running revision failed: %v", minStampLen, stamp, err)
+		}
+	})
+
+	t.Run("a short stamp deploys when its digest is the startup pin", func(t *testing.T) {
+		out := withLaunchState(t, artifactDigest(t, artifact), stamp)
+		// The pin attests the bytes, so a foreign running revision sharing the
+		// stamp cannot refuse them.
+		withRunningRevision(t, nearMissRevision(revision))
+		if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
+			t.Fatalf("ownExecutableBuild with the %d-character stamp %q and a matching startup pin failed: %v", minStampLen, stamp, err)
+		}
+	})
+
+	t.Run("a build that embedded no revision keeps the prefix rule", func(t *testing.T) {
+		out := withLaunchState(t, "", stamp)
+		withRunningRevision(t, "")
+		if err := ownExecutableBuild(artifact)(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
+			t.Fatalf("ownExecutableBuild with the %d-character stamp %q and no running revision failed: %v", minStampLen, stamp, err)
+		}
+	})
+}
+
+// withRunningRevision replaces the controller's own build revision for one test,
+// restored when it ends.
+func withRunningRevision(t *testing.T, revision string) {
+	t.Helper()
+	orig := hubBuildRevision
+	t.Cleanup(func() { hubBuildRevision = orig })
+	hubBuildRevision = revision
+}
+
+// artifactDigest returns the digest the startup pin records for artifact.
+func artifactDigest(t *testing.T, artifact string) string {
+	t.Helper()
+	digest, err := launchBinaryDigest(artifact)
+	if err != nil {
+		t.Fatalf("hash the artifact: %v", err)
+	}
+	return digest
+}
+
+// nearMissRevision returns a revision sharing revision's first four characters
+// but differing later: the foreign build a short stamp cannot tell apart.
+func nearMissRevision(revision string) string {
+	next := "0"
+	if revision[minStampLen] == '0' {
+		next = "1"
+	}
+	return revision[:minStampLen] + next + revision[minStampLen+1:]
 }
 
 // TestParseHubOptionsRejectsMissingDeployBinary pins that a bad -deploy-binary
@@ -491,6 +652,96 @@ func TestDeployWiringPrefersDeployBinary(t *testing.T) {
 	if err := dw.buildBinary(t.Context(), runtime.GOOS, runtime.GOARCH, out); err != nil {
 		t.Fatalf("constructed BuildBinary: %v", err)
 	}
+	// artifactTarget reads the current file on disk rather than freezing
+	// startup GOOS/GOARCH, so replacing --deploy-binary updates Plan live.
+	swappable := filepath.Join(t.TempDir(), "evener")
+	if err := os.WriteFile(swappable, []byte("not-a-go-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	swapDW := hubOptions{deployBinary: swappable}.deployWiring()
+	if swapDW.artifactTarget == nil {
+		t.Fatal("deployWiring left artifactTarget nil for explicit -deploy-binary")
+	}
+	if gotOS, gotArch := swapDW.artifactTarget(); gotOS != "" || gotArch != "" {
+		t.Fatalf("artifactTarget(before swap) = (%q, %q), want empty", gotOS, gotArch)
+	}
+	realBytes, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swappable, realBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if gotOS, gotArch := swapDW.artifactTarget(); gotOS != runtime.GOOS || gotArch != runtime.GOARCH {
+		t.Fatalf("artifactTarget(after swap) = (%q, %q), want (%q, %q)", gotOS, gotArch, runtime.GOOS, runtime.GOARCH)
+	}
+}
+
+func TestOwnExecutableDriftChecksStagedArtifactNotRepointedLaunchSymlink(t *testing.T) {
+	dir := t.TempDir()
+	origBytes, err := os.ReadFile(evenerArtifact(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBin := filepath.Join(dir, "evener-v1")
+	if err := os.WriteFile(origBin, origBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stagedBin := filepath.Join(dir, "evener-v2")
+	if err := os.WriteFile(stagedBin, append(append([]byte(nil), origBytes...), []byte("\n# staged")...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	launchLink := filepath.Join(dir, "evener")
+	if err := os.Symlink(origBin, launchLink); err != nil {
+		t.Fatal(err)
+	}
+
+	origEntrypoint := hubLaunchEntrypoint
+	origDigest := hubLaunchBinarySHA256
+	t.Cleanup(func() {
+		hubLaunchEntrypoint = origEntrypoint
+		hubLaunchBinarySHA256 = origDigest
+	})
+	hubLaunchEntrypoint = launchLink
+	digest, err := launchBinaryDigest(launchLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubLaunchBinarySHA256 = digest
+
+	// defaultDeployBinary resolves the canonical artifact path at startup.
+	canonicalOrig, err := filepath.EvalSymlinks(launchLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dw := hubOptions{deployBinary: canonicalOrig, deployDefault: true}.deployWiring()
+	if dw.ownExecutableDrifted == nil {
+		t.Fatal("deployWiring left ownExecutableDrifted nil for own-executable default")
+	}
+
+	// Repoint launch symlink to stagedBin while retaining origBin untouched:
+	// launch-entrypoint drift is true (for restart diagnostics), while the
+	// canonical push artifact has not drifted and can still be staged safely.
+	if err := os.Remove(launchLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(stagedBin, launchLink); err != nil {
+		t.Fatal(err)
+	}
+	if !controllerLaunchDrift() {
+		t.Fatal("controllerLaunchDrift() = false after repointing launch symlink, want true for restart diagnostics")
+	}
+	if dw.ownExecutableDrifted() {
+		t.Fatal("ownExecutableDrifted() = true after repointing launch symlink while canonical push artifact stayed intact, want false")
+	}
+
+	// Overwriting the canonical push artifact itself flips ownExecutableDrifted to true.
+	if err := os.WriteFile(canonicalOrig, append(append([]byte(nil), origBytes...), []byte("\n# replaced")...), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !dw.ownExecutableDrifted() {
+		t.Fatal("ownExecutableDrifted() = false after overwriting canonical push artifact, want true")
+	}
 }
 
 // TestDeployWiringUsesBuildSourceWhenNoBinary pins the fallback leg: with only
@@ -712,6 +963,28 @@ func otherTarget(goos, goarch string) (string, string) {
 		return goos, "arm64"
 	}
 	return goos, "amd64"
+}
+
+// TestRunMainWiresCheckChannelTipToTheSSHManager pins the wiring Ensure's
+// installer fallback depends on: a snapshot-channel controller must be able to
+// verify the installed commit against the published channel's moved tip instead
+// of refusing it as unstamped. The manager is captured through the deps seam, so
+// this fails if main.go stops passing the checker even though the hub's own
+// planner still has it.
+func TestRunMainWiresCheckChannelTipToTheSSHManager(t *testing.T) {
+	_, cfg, deps := newTraceMainTestDeps(t)
+	var got sshconn.Options
+	deps.newSSHManager = func(reg *hostreg.Registry, opts sshconn.Options) *sshconn.Manager {
+		got = opts
+		return sshconn.New(reg, opts)
+	}
+	var stderr bytes.Buffer
+	if err := runMain([]string{"-addr", cfg.Addr, "-evener", "/bin/evener"}, &stderr, deps); err != nil {
+		t.Fatalf("runMain: %v, stderr=%s", err, stderr.String())
+	}
+	if got.CheckChannelTip == nil {
+		t.Fatal("sshconn.Options.CheckChannelTip is nil, so Ensure cannot verify a moved snapshot channel tip")
+	}
 }
 
 // TestRunMainLogsTheDeployPathItWasGiven pins acceptance criterion 10 as landed:
