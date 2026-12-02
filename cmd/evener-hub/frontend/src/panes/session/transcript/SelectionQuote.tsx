@@ -35,6 +35,7 @@ import { ACTIONS } from "@evener/appwire-client";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { keybindingsRegistry } from "../../../keybindings/appRegistry";
 import { installKeybindings } from "../../../shell/installKeybindings";
+import { hasFineHoverPointer } from "../../../shell/useIsMobile";
 import { Button } from "../../../widgets";
 import { requireClass } from "../../../widgets/internal/requireClass";
 import { usePresence } from "../../../widgets/internal/usePresence";
@@ -72,6 +73,13 @@ interface CapturedSelection {
 }
 
 export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
+  // Pointer-only, decided once per mount: on a primary-touch device the
+  // NATIVE selection callout (Copy/Look Up/…) owns the long-press gesture,
+  // and a second floating bar competing with it flickers and blocks native
+  // copy. Whole-message copying is the per-message copy button's job on
+  // touch. A missing matchMedia (jsdom, SSR) counts as capable, keeping the
+  // desktop default those environments render (useIsMobile's own rule).
+  const [pointerBarSupported] = useState(hasFineHoverPointer);
   const [selection, setSelection] = useState<CapturedSelection | null>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
@@ -158,6 +166,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
   }, [containerRef]);
 
   useEffect(() => {
+    if (!pointerBarSupported) return undefined;
     const container = containerRef.current;
     if (!container) return undefined;
 
@@ -193,7 +202,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("scroll", handleScroll, true);
     };
-  }, [containerRef, evaluate]);
+  }, [containerRef, evaluate, pointerBarSupported]);
 
   // Positions the bar above the selection, centered on it, clamped so it
   // never spills outside the pane's own container rect. Runs after the
@@ -222,7 +231,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
   }, [selection, containerRef]);
 
   const shown = shownRef.current;
-  if (!mounted || shown === null) return null;
+  if (!pointerBarSupported || !mounted || shown === null) return null;
   const closing = phase === "closing";
 
   return (

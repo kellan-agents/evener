@@ -3,7 +3,7 @@ import { FakeClient } from "@evener/appwire-client/testing/fakeClient";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { lazy } from "react";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { registerPaneForTests } from "../../../../shell/paneRegistry";
 import {
   documentPaneState,
@@ -32,6 +32,12 @@ import styles from "./usermessageitem.module.css";
 
 beforeAll(() => {
   installLocalStorage(new MemoryStorage());
+});
+
+// A clipboard spy must not leak its call history into the next test
+// (copybutton.test.tsx's own cleanup rule).
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 const turn: TurnModel = { id: "turn_1", status: "completed", items: [] };
@@ -180,13 +186,14 @@ test("the speaker header and message column keep their alignment across widths",
   // avatar + header row (typography-spacing-critique-2026-09-06 finding 2:
   // prose got 260px of a 375px screen). The avatar never leaves the header
   // line; the content column dissolves (display: contents) so its header and
-  // body are the grid's own items.
+  // body are the grid's own items. The second query is the touch rule that
+  // keeps the row's actions visible when the device cannot hover.
   const phone = /@media \(max-width: 699px\)\s*\{([\s\S]*)\}\s*$/.exec(css);
   expect(phone).not.toBeNull();
   expect(phone![1]).toMatch(/\.message\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\);/);
   expect(phone![1]).toMatch(/\.message > \.content\s*\{[^}]*display:\s*contents;/);
   expect(phone![1]).toMatch(/\.message \.body\s*\{[^}]*grid-column:\s*1 \/ -1;/);
-  expect(css.split("@media").length).toBe(2);
+  expect(css.split("@media").length).toBe(3);
 });
 
 test("the speaker avatar starts at the top of the user message row", () => {
@@ -841,4 +848,23 @@ test("a pathless pending file renders a non-interactive marker, not a button", (
   expect(marker.textContent).toContain("waiting.pdf");
   expect(marker.textContent).toContain(formatBytes(512));
   expect(screen.queryByTestId("file-attachment-button")).toBeNull();
+});
+
+// --- copy to clipboard -------------------------------------------------------
+// The standard chat affordance: the user's own message carries the same copy
+// control the agent side gets, so any message can be lifted as plain text -
+// the tap-to-copy path a phone needs, where hand-selecting a long prompt is
+// hopeless.
+
+test("carries a copy button that writes the message text to the clipboard", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText");
+  render(<UserMessageItem item={item({ text: "grab this" })} turn={turn} live={false} />);
+  await user.click(screen.getByRole("button", { name: "Copy message" }));
+  expect(writeText).toHaveBeenCalledExactlyOnceWith("grab this");
+});
+
+test("no copy button when the message has no text to copy", () => {
+  render(<UserMessageItem item={item({ text: "", files: [{ name: "waiting.pdf", size: 512 }] })} turn={turn} live={false} />);
+  expect(screen.queryByRole("button", { name: "Copy message" })).toBeNull();
 });

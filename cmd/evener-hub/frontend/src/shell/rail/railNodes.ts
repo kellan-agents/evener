@@ -630,7 +630,7 @@ function projectIsLoading(p: RailProject): boolean {
   return p.sessions.length === 0 && p.loaded !== true && (p.session_count ?? 0) > 0;
 }
 
-/** A project's active-tier session rows, newest-created first, each stamped
+/** A project's active-tier session rows, newest-activity first, each stamped
  * with its unread verdict. `hostId` narrows to one host's rows for the grouped
  * variants. */
 function activeSessionNodes(p: RailProject, unreadOf: RailUnreadOf, hostId?: string): SessionRailNode[] {

@@ -70,6 +70,22 @@ function message(markdown: string, live = false, snapshot: ThreadModel | null = 
   );
 }
 
+// The content-safety contract under test: the rendered message BODY must
+// contribute no interactive controls. AgentMessageItem also renders a
+// row-level copy affordance ("Copy message", the standard chat row action)
+// that lives OUTSIDE the bubble's data-message-body, so the assertion scopes
+// to the bubble - chrome is not content. Positive counts and clicks of a
+// content button scope the same way.
+function expectNoContentButtons() {
+  for (const bubble of screen.getAllByTestId("agent-bubble")) {
+    expect(within(bubble).queryByRole("button")).toBeNull();
+  }
+}
+
+function contentButtons(): HTMLElement[] {
+  return within(screen.getByTestId("agent-bubble")).queryAllByRole("button");
+}
+
 afterEach(() => {
   cleanup();
   resetWorkspaceStoreForTests();
@@ -111,7 +127,7 @@ test.each([["local:remote:034MXwo6BpPH0QQCgdICSf", false]] as const)(
     expect(screen.getByRole("link", { name: "image" }).getAttribute("href")).toBe("images/diagram.png");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
-    expect(screen.queryByRole("button")).toBeNull();
+    expectNoContentButtons();
     let prevented = true;
     document.addEventListener(
       "click",
@@ -163,12 +179,12 @@ test.each([
 
 test("switching to an invalid snapshot removes existing file actions", () => {
   const { rerender } = render(message(source));
-  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(contentButtons()).toHaveLength(1);
   rerender(message(source, false, { ...thread, ref: "local:remote:034MXwo6BpPH0QQCgdICSf" }));
   expect(screen.getByRole("link").getAttribute("href")).toBe(path);
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   rerender(message(source));
-  fireEvent.click(screen.getByRole("button"));
+  fireEvent.click(within(screen.getByTestId("agent-bubble")).getByRole("button"));
   expect(workspaceStore.getState().panes).toMatchObject([{ type: "doc", params: { session: thread.ref, path } }]);
 });
 
@@ -226,7 +242,7 @@ test.each([
   expect(link.getAttribute("href")).toBe(href);
   expect(link.getAttribute("target")).toBe("_blank");
   expect(link.getAttribute("rel")).toBe("noopener noreferrer");
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   expect(workspaceStore.getState().panes).toEqual([]);
 });
 
@@ -241,7 +257,7 @@ test("file enhancement leaves raw HTML and dangerous schemes neutralized", () =>
   expect(safe.searchParams.get("format")).toBe("raw");
   expect(safe.searchParams.get("path")).toBe("/workspace/project/docs/raw.md");
   expect(container.querySelector('a[href="docs/raw.md"]')).toBeNull();
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
 });
 
 test.each(["ctrlKey", "metaKey", "shiftKey", "altKey"])("%s clicks preserve browser navigation", (modifier) => {
@@ -259,33 +275,33 @@ test.each(["ctrlKey", "metaKey", "shiftKey", "altKey"])("%s clicks preserve brow
 
 test("stream updates and settlement keep one working affordance per file link", () => {
   const { rerender } = render(<StrictMode>{message(source, true)}</StrictMode>);
-  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(contentButtons()).toHaveLength(1);
   const next = `${source}\n\n[second](docs/second.md)`;
   rerender(<StrictMode>{message(next, true)}</StrictMode>);
-  expect(screen.getAllByRole("button")).toHaveLength(2);
+  expect(contentButtons()).toHaveLength(2);
   fireEvent.click(screen.getByRole("link", { name: "second" }));
   expect(workspaceStore.getState().panes).toMatchObject([{ type: "doc", params: { path: "docs/second.md" } }]);
   rerender(<StrictMode>{message(next)}</StrictMode>);
-  expect(screen.getAllByRole("button")).toHaveLength(2);
+  expect(contentButtons()).toHaveLength(2);
   fireEvent.click(screen.getByRole("button", { name: "Open beside: docs/second.md" }));
   expect(workspaceStore.getState().panes).toHaveLength(1);
   rerender(<StrictMode>{message("no links")}</StrictMode>);
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
 });
 
 test("missing context fails closed and hydrated snapshot changes rebind existing links", () => {
   const { rerender } = render(message(source, false, null));
   expect(screen.getByRole("link").getAttribute("href")).toBe(path);
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   rerender(message(source));
-  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(contentButtons()).toHaveLength(1);
   rerender(message(source, false, { ...thread, ref: "local:other", cwd: "/other/worktree" }));
   fireEvent.click(screen.getByRole("link"));
   expect(workspaceStore.getState().panes).toMatchObject([
     { type: "doc", params: { session: "local:other", path, kind: "file" } },
   ]);
   rerender(message(source, false, { ...thread, cwd: "" }));
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   expect(screen.getByRole("link").getAttribute("href")).toBe(path);
 });
 
@@ -308,7 +324,7 @@ test("streaming caret stays attached to the final prose block", () => {
 test("opening a file keeps the session in the main pane and places the document beside it", () => {
   workspaceStore.getState().openPane("session", { ref: thread.ref });
   render(message(source));
-  fireEvent.click(screen.getByRole("button"));
+  fireEvent.click(within(screen.getByTestId("agent-bubble")).getByRole("button"));
   expect(workspaceStore.getState().panes).toMatchObject([
     { type: "session", params: { ref: thread.ref }, slot: "main" },
     { type: "doc", params: { session: thread.ref, path, kind: "file" }, slot: "secondary" },
@@ -351,7 +367,7 @@ test.each([false, true])(
     workspaceStore.getState().openPane("session", { ref: "local:unrelated" });
     render(message(`Spec: ${examplePaths[0]}\nReview: ${examplePaths[1]}`, live, thread, owner));
     expect(fetch).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button")).toBeNull();
+    expectNoContentButtons();
     for (const filename of examplePaths) {
       const link = screen.getByRole("link", { name: filename });
       expect(fireEvent.click(link)).toBe(false);
@@ -377,7 +393,7 @@ test.each([
   const owner = workspaceStore.getState().openPane("session", { ref: thread.ref });
   render(message(markdown, false, thread, owner));
   const link = screen.getByRole("link");
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   if (markdown.startsWith("`")) expect(link.closest("code")).not.toBeNull();
   const href = new URL(link.getAttribute("href") ?? "", "https://hub.example");
   expect(href.searchParams.get("path")).toBe(`${thread.cwd}/${expectedPath}`);
@@ -419,7 +435,7 @@ test.each([
     expect(link.getAttribute("href")).toMatch(/^https:\/\//);
     expect(link.textContent).toMatch(/^https:\/\//);
   }
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
 });
 
 test("adjacent bracketed paths across formatting retain complete candidates", () => {
@@ -614,7 +630,7 @@ test.each(["", "local:", "local:bad:ref", "bad ref", "local:../bad"])(
   (ref) => {
     render(message("docs/a.md and `README.md`", false, { ...thread, ref }));
     expect(screen.queryByRole("link")).toBeNull();
-    expect(screen.queryByRole("button")).toBeNull();
+    expectNoContentButtons();
     expect(screen.getByTestId("agent-bubble").textContent?.trimEnd()).toBe("docs/a.md and README.md");
   },
 );
@@ -638,7 +654,7 @@ test("missing exact source-pane binding leaves generated text and authored links
   );
   expect(screen.getAllByRole("link")).toHaveLength(1);
   expect(screen.getByRole("link").getAttribute("href")).toBe("docs/b.md");
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
 });
 
 test("remote generated images retain source binding and the existing image href mode", () => {
@@ -707,7 +723,7 @@ test.each([
   render(message(`[report](file://${target})`, false, artifactsThread));
   const link = screen.getByRole("link", { name: "report" });
   expect(link.getAttribute("href")).toBe(`file://${target}`);
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   let prevented = true;
   document.addEventListener(
     "click",
@@ -740,7 +756,7 @@ test.each([
 ])("a malformed file URL %s never opens a document", (target) => {
   render(message(`[report](${target})`, false, artifactsThread));
   expect(screen.getByRole("link", { name: "report" })).toBeTruthy();
-  expect(screen.queryByRole("button")).toBeNull();
+  expectNoContentButtons();
   expect(workspaceStore.getState().panes).toEqual([]);
 });
 

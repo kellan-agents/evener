@@ -24,6 +24,7 @@ import {
   Button,
   Chip,
   CodeBlock,
+  CopyButton,
   Dialog,
   EmptyState,
   InlineNotice,
@@ -154,9 +155,30 @@ function DocFileView({ content, path, downloadURL, remote }: DocFileViewProps) {
           hint={`${filenameOf(path)} (${formatDocBytes(content.totalBytes ?? content.sizeBytes)})`}
         />
       ) : markdown && view === "rendered" ? (
-        <div className={CLASS.markdown}>
-          <Markdown source={content.text} />
-        </div>
+        <>
+          {/* Markdown files render through the Markdown widget, which carries
+              no copy control of its own (unlike the CodeBlock view every other
+              text file gets), so the pane body carries the copy for them. It
+              MUST live here rather than in the pane header: the header row is
+              display:none on mobile (panescaffold.module.css, decision 2 - the
+              title moved into StackHost's top bar), and the file view is read
+              from a phone as often as not. One tap puts the raw source on the
+              clipboard - hand-selecting a rendered file is hopeless there.
+              The Raw view's CodeBlock carries its own copy control. */}
+          <div className={CLASS.notice}>
+            <CopyButton
+              text={content.text}
+              label="Copy"
+              presentation="text"
+              variant="secondary"
+              size="sm"
+              data-testid="doc-copy-inline"
+            />
+          </div>
+          <div className={CLASS.markdown}>
+            <Markdown source={content.text} />
+          </div>
+        </>
       ) : (
         <CodeBlock text={content.text} fold={false} />
       )}
