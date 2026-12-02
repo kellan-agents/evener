@@ -176,8 +176,26 @@ suite runs on every push.
 
 Websnap renders pages you don't control, so the threat to model is **the
 pages being rendered**, not only the caller holding the token: a rendered
-page can try timed navigations, popups, auto-submitted forms, and redirect
-chains toward internal addresses. The defenses below are aimed at that.
+page can try timed navigations, popups, auto-submitted forms, WebSocket
+handshakes, and redirect chains toward internal addresses.
+
+**Safety comes from placement first; the in-app policy is defence in depth.**
+SSRF is only worth anything if there is something private to reach. Run
+websnap on a host whose loopback and private network hold nothing it must
+protect — a dedicated host or VM where nothing else listens and no private
+service is routable. websnap verifies the loopback part of that assumption
+instead of trusting it:
+
+- **Startup placement check:** at launch, websnap reads `/proc/net/tcp` and
+  `/proc/net/tcp6` and **refuses to start** if any socket other than its own
+  port is LISTENing on a loopback or wildcard address — exactly the
+  colocated services a rendered page could reach. The failure names the
+  offending address and port; `WEBSNAP_ALLOW_LOCAL_LISTENERS=1` accepts the
+  risk deliberately, with a warning. Non-Linux hosts log a warning and
+  continue. Startup also warns when `ALLOW_PRIVATE_ADDRESSES=true` is set.
+
+Everything below is defence in depth — aimed at a rendered page probing
+for something the placement already says is not there:
 
 - The token is required on every route; a missing `WEBSNAP_TOKEN` at launch
   means the process refuses to start, so it never runs open.
@@ -186,15 +204,20 @@ chains toward internal addresses. The defenses below are aimed at that.
   every redirect hop, popups, form posts, subresources — is fetched by the
   service itself, and only after its target URL passes the address policy.
   Blocked targets are never contacted, open versus closed ports on them are
-  indistinguishable (no internal port-scanning oracle), and the rendered URL
-  is re-checked before any bytes are returned. Redirect chains are followed
-  inside the proxy (capped at 10 hops, RFC 7231 method handling so POSTs
-  never double-fire). One browser-driven channel sits outside this: WebRTC
-  UDP, which never enters the HTTP layer — websnap launches Chromium with
-  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` so WebRTC
-  cannot send UDP at all (a regression test asserts a loopback STUN listener
-  receives zero packets). That is a launch flag, not the proxy; do not build
-  a stronger claim on it.
+  indistinguishable (no internal port-scanning oracle), and the
+  proxy-recorded landing URL — not the address bar, which `pushState` can
+  fake — is re-checked before any bytes are returned. Redirect chains are
+  followed inside the proxy (capped at 10 hops, RFC 7231 method handling so
+  POSTs never double-fire, headers replaced per hop so credentials never
+  cross origins). Every proxied fetch sends `accept-encoding: identity`, so
+  the 128 MiB response cap cannot be defeated by compression, hop bodies
+  are checked and disposed, and only main-frame navigations affect error
+  mapping and the landing check — a blocked iframe or popup cannot change
+  the job's answer.
+- **WebSocket handshakes are routed too:** `context.routeWebSocket`
+  policy-checks every `ws://` / `wss://` target before the handshake is
+  relayed; a refused one is closed locally (code 1008) and never reaches
+  its server.
 - **Loopback is never allowed for HTTP(S) egress, in any spelling.**
   `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `localhost` and every `*.localhost` /
   trailing-dot form (which Chromium itself resolves to loopback, RFC 6761),
@@ -204,22 +227,35 @@ chains toward internal addresses. The defenses below are aimed at that.
   lifts exactly the private LAN and link-local ranges — needed to screenshot
   internal dev servers — never loopback. **Read the allowPrivate warning
   under "What this is not" before enabling it.**
+- **WebRTC UDP is disabled by a launch flag** — the one browser channel that
+  never enters any HTTP layer: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`
+  (a regression test asserts a loopback STUN listener receives zero
+  packets). That is a flag, not the proxy; do not build a stronger claim on
+  it.
 - **The Chromium sandbox is on** (`chromiumSandbox: true`; Playwright's
-  default is an unsandboxed browser), popups are closed as they open, a dead
-  browser is relaunched automatically, and `timeout_ms` bounds the entire
-  job with a hard deadline that also cancels work when the client
-  disconnects. Render memory is capped by device-pixel and full-page
-  budgets. The Dockerfile pins the base image by digest and runs as a
-  non-root user.
+  default is an unsandboxed browser), popups are closed as they open, a
+  dead browser is relaunched automatically, and `timeout_ms` bounds the
+  entire job — context setup included — with a hard deadline that also
+  cancels work when the client disconnects, without leaking the browser or
+  context if it fires during setup. Render memory is bounded three ways:
+  the response cap above, device-pixel and full-page budgets (the document
+  width and height are measured and the capture is clipped to the measured
+  size, so a page that grows after the check cannot exceed the budget), and
+  an unhandled rejection logs and exits so the supervisor restarts cleanly.
+  The Dockerfile pins the base image by digest and runs as a non-root user.
 - **What this is not:** a hard network isolation guarantee. A DNS answer can
   still change between the proxy's policy check and its own fetch (both go
   through the host resolver, so the window is in-process and tiny, but not
   zero); CORS preflight OPTIONS requests never leave the browser while
   route interception is active (Playwright answers them locally), so
   non-simple cross-site requests — DELETEs, PUTs, JSON POSTs — reach servers
-  unpreflighted; responses with no declared `Content-Length` are not
-  size-capped; there is no auth rate limiting; and `/health` reports the
-  exact Chromium version to token holders.
+  unpreflighted; redirect chains followed inside the proxy are invisible to
+  Chromium, so a console-mode `final_url` reflects the address bar, not
+  necessarily the true landing page (the proxy-recorded landing URL is what
+  the policy re-checks); responses with no declared `Content-Length` are not
+  size-capped (an overload crashes and the supervisor restarts); there is no
+  auth rate limiting; and `/health` reports the exact Chromium version to
+  token holders.
 
   **If you set `ALLOW_PRIVATE_ADDRESSES=true`, assume any page you render
   can write to your LAN.** The flag lifts the refusal on private ranges, and
@@ -230,11 +266,25 @@ chains toward internal addresses. The defenses below are aimed at that.
   trusted to talk to every service, and never rely on preflight as your
   only protection there.
 
-  **For a hard guarantee, run websnap on a network where internal
-  addresses aren't routable, or behind a dedicated egress-filtering proxy
-  that resolves, checks, and connects to the checked IP** (Stripe's
-  Smokescreen is the reference design). Do not expose the service to an
-  untrusted network, and terminate TLS in front of it.
+  **On a host where private services ARE reachable, do not rely on the
+  in-app policy alone** — put a real egress filter under websnap. Either an
+  nftables ruleset matched to the websnap user (drop new outbound
+  connections from its uid to loopback, RFC 1918, CGNAT `100.64.0.0/10`,
+  link-local and ULA ranges, TCP and UDP alike — `skuid` matches in the
+  output chain), or an external egress proxy that resolves, checks, and
+  connects to the checked IP (Stripe's Smokescreen is the reference
+  design). Do not expose the service to an untrusted network, and
+  terminate TLS in front of it.
+
+### Sprite deployment notes
+
+The reference deployment is a dedicated sprite: websnap is alone on the
+machine (the startup check enforces it), the sprite service manager
+restarts it on any crash (~2 s to healthy), the bearer token lives in a
+mode-600 env file sourced by the service wrapper, and
+`ALLOW_PRIVATE_ADDRESSES` is unset — screenshots go to public URLs. If a
+development server ever needs capturing, use its public URL, not the
+private-address flag.
 
 ## License
 

@@ -3,15 +3,31 @@ import { loadConfig } from './config.js'
 import { createCore } from './core.js'
 import { createApp } from './server.js'
 import { assertAllowedHost } from './addresses.js'
+import { assertPlacement } from './selfcheck.js'
+import { installCrashOnUnhandledRejection } from './crash.js'
 
-// Backstop: a render gone wrong must degrade the request, not the service
-// (R2-1). The route handler guards its own calls; this catches anything else.
-process.on('unhandledRejection', (reason) => {
-  console.error(`unhandled rejection: ${String(reason?.stack ?? reason)}`)
-})
+// Backstop: an unhandled rejection is a service defect, so the process exits
+// and the supervisor restarts it (R3-8) — it never lingers in a half-broken
+// state with /health still saying ok. The route handler guards its own
+// calls; the byte budgets in core.js bound render memory before this fires.
+installCrashOnUnhandledRejection()
 
 try {
   const config = loadConfig(process.env)
+  // Publish bar §1: placement is verified, not assumed — refuse to run
+  // beside another loopback or wildcard listener (a rendered page could
+  // reach it) unless the operator explicitly accepted the risk.
+  assertPlacement({
+    port: config.port,
+    override: config.allowLocalListeners,
+    warn: (msg) => console.error(msg),
+  })
+  if (config.allowPrivateAddresses) {
+    console.error(
+      'websnap: WARNING: ALLOW_PRIVATE_ADDRESSES=true lifts the refusal of private LAN/link-local addresses — ' +
+        'a rendered page can reach (and, per the CORS-preflight residual, write to) private services. See the README.'
+    )
+  }
   // Request-level policy: every URL any page issues — navigations, redirect
   // hops, popups, form posts, subresources — is resolved and checked in the
   // core's route handler BEFORE it is fetched. This is the enforcement

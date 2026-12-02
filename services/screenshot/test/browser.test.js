@@ -149,6 +149,17 @@ async function getAttack() {
     .catch((e) => { document.getElementById('status').textContent = 'err ' + e })
     .finally(() => { document.getElementById('status').classList.add('settled') })
 </script></body>`)
+        } else if (req.url === '/attack-ws') {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          res.end(`<!doctype html><body><pre id="status">pending</pre>
+<script>
+  const w = new WebSocket('${lanVictimTarget('wsprobe')}')
+  const outcome = (o) => { console.log('ws ' + o); document.getElementById('status').classList.add('settled') }
+  w.onopen = () => outcome('open')
+  w.onerror = () => outcome('error')
+  w.onclose = (e) => outcome('close ' + e.code)
+  setTimeout(() => outcome('timeout'), 4000)
+</script></body>`)
         } else if (req.url === '/redirect-to-open' || req.url === '/redirect-to-closed') {
           const port = req.url === '/redirect-to-open' ? victimPort() : 9 // closed
           res.writeHead(302, { Location: `http://127.0.0.1:${port}/redirect-landing` })
@@ -209,6 +220,33 @@ async function getSecurityCore() {
   return securityCorePromise
 }
 
+// For the R3-4 regression: like the security core (allowPrivate, so the LAN
+// attack origin is reachable), but the LAN victim's own port is refused by
+// the policy. Pre-fix, a WebSocket to that refused address bypassed the
+// policy entirely and reached the server; Chromium's Local Network Access
+// does not block LAN-to-LAN, so the block must come from routeWebSocket.
+let wsCorePromise = null
+async function getWsCore() {
+  if (wsCorePromise === null) {
+    wsCorePromise = (async () => {
+      const core = createCore({
+        policy: {
+          assertUrl: async (u) => {
+            if (lanVictim !== null && u.includes(`:${lanVictimPort()}/`)) {
+              throw new WebsnapError('blocked_address', 400, { url: u })
+            }
+            return assertAllowedHost(u, { allowPrivate: true })
+          },
+          assertIp: (ip) => assertAllowedIp(ip, { allowPrivate: true }),
+        },
+      })
+      await core.start()
+      return core
+    })()
+  }
+  return wsCorePromise
+}
+
 function assertBlocked(promise) {
   return assert.rejects(promise, (err) => {
     assert.ok(err instanceof WebsnapError, `expected WebsnapError, got ${err}`)
@@ -241,26 +279,31 @@ test('review finding 2: a timed navigation after goto cannot capture internal pa
   // The selector keeps the job open past the timer; on the old code the
   // screenshot captured the loopback page after the final-URL check ran.
   // Secure outcomes: the aborted navigation leaves the page on the allowed
-  // origin — if the selector exists there the image is returned, and if it
-  // does not (this attack page) the selector times out (invalid_selector).
-  // If the navigation had been allowed to commit, the landing check refuses
-  // what got committed (blocked_address). All mean no internal bytes.
+  // origin — if the capture races the timer and wins, the image of the
+  // ALLOWED page is returned; if the navigation tears the capture down, the
+  // job refuses with capture_failed (R3-10: an interrupted capture is 502,
+  // not a selector client error). If the navigation had been allowed to
+  // commit, the landing check refuses it (blocked_address).
   let refused = false
+  let captured = null
+  let failure = null
   try {
-    const result = await core.screenshot(
+    captured = await core.screenshot(
       shot({ url: `http://${lan}:${port}/attack-nav`, selector: 'pre', timeout_ms: 10000, console: true })
     )
-    assert.ok(!result.final_url.includes('127.0.0.1'), 'the rendered page must not be the internal one')
   } catch (err) {
     refused = true
-    // blocked_address = the landing/rendered URL was refused; capture_failed
-    // = a policy abort interrupted the in-flight capture; invalid_selector =
-    // the proxy aborted the blocked navigation, the page stayed on the
-    // allowed origin, and the selector never existed there.
+    failure = err
+  }
+  if (refused) {
     assert.ok(
-      err instanceof WebsnapError &&
-        ['blocked_address', 'capture_failed', 'invalid_selector'].includes(err.code),
-      'refusal must be blocked_address, capture_failed, or invalid_selector, got ' + (err?.code ?? err)
+      failure instanceof WebsnapError && ['blocked_address', 'capture_failed'].includes(failure.code),
+      'refusal must be blocked_address or capture_failed, got ' + (failure?.code ?? failure)
+    )
+  } else {
+    assert.ok(
+      !captured.final_url.includes('127.0.0.1'),
+      'the rendered page must not be the internal one'
     )
   }
   assert.equal(victimLog.slice(logBefore).length, 0, 'the navigation to the loopback victim must never be sent')
@@ -341,6 +384,37 @@ test('R2-3 probe: CORS preflight OPTIONS never reaches the route handler (docume
   assert.equal(deletes, 1, 'the DELETE itself must be observed for the probe to be meaningful')
 })
 
+test('review finding R3-4: a WebSocket to a policy-refused address never reaches the server', async (t) => {
+  const version = await probeChromium()
+  if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
+  const { port } = await getAttack()
+  const lan = lanAddress()
+  if (lan === null) return t.skip('no non-internal IPv4 address — cannot stage an allowed attack origin')
+  await getLanVictim()
+  // The core's policy refuses the LAN victim's port while allowing the
+  // attack origin, so any block observed is websnap's, not Chromium's Local
+  // Network Access (which does not apply LAN-to-LAN).
+  const core = await getWsCore()
+  const logBefore = lanVictimLog.length
+  const result = await core.screenshot(
+    shot({ url: `http://${lan}:${port}/attack-ws`, selector: 'pre.settled', timeout_ms: 10000, console: true })
+  )
+  const entries = lanVictimLog.slice(logBefore)
+  assert.equal(
+    entries.filter((e) => e.includes('wsprobe')).length,
+    0,
+    'the refused WebSocket handshake must never reach the LAN victim'
+  )
+  const outcome = result.console.find((m) => m.text.startsWith('ws '))
+  assert.ok(outcome, 'the page must report the WebSocket outcome')
+  assert.equal(
+    outcome.text,
+    'ws close 1008',
+    'the policy block closes the WebSocket locally with code 1008 — it must never open (a pre-fix run would report ws open)'
+  )
+  await core.stop()
+})
+
 test('review finding R2-2: WebRTC STUN cannot send UDP to a loopback listener', async (t) => {
   const version = await probeChromium()
   if (!version) return t.skip('no usable Chromium — browser-gated test skipped')
@@ -377,6 +451,10 @@ after(async () => {
   }
   if (securityCorePromise !== null) {
     const core = await securityCorePromise
+    await core.stop()
+  }
+  if (wsCorePromise !== null) {
+    const core = await wsCorePromise
     await core.stop()
   }
   if (fixtureServer !== null) {

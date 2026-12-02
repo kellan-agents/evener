@@ -15,6 +15,7 @@ test('defaults port to 8080 and allowPrivateAddresses to false', () => {
     port: 8080,
     token: 't',
     allowPrivateAddresses: false,
+    allowLocalListeners: false,
   })
 })
 
@@ -31,4 +32,11 @@ test('ALLOW_PRIVATE_ADDRESSES is true only for the exact string "true"', () => {
 
 test('token is trimmed', () => {
   assert.equal(loadConfig({ WEBSNAP_TOKEN: ' t ' }).token, 't')
+})
+
+test('WEBSNAP_ALLOW_LOCAL_LISTENERS is true for 1 or true, else false', () => {
+  assert.equal(loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_ALLOW_LOCAL_LISTENERS: '1' }).allowLocalListeners, true)
+  assert.equal(loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_ALLOW_LOCAL_LISTENERS: 'true' }).allowLocalListeners, true)
+  assert.equal(loadConfig({ WEBSNAP_TOKEN: 't', WEBSNAP_ALLOW_LOCAL_LISTENERS: '0' }).allowLocalListeners, false)
+  assert.equal(loadConfig({ WEBSNAP_TOKEN: 't' }).allowLocalListeners, false)
 })

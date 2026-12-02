@@ -15,7 +15,9 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 // fulfilled — a huge subresource would balloon RSS (round-2 review R2-1).
 // Oversized responses (by content-length) are dropped instead; the page
 // renders without them. Length-unknown (chunked) bodies pass through — the
-// unhandledRejection backstop in main.js is the guard there.
+// documented residual; the guard there is the crash-exit backstop in
+// main.js plus the supervisor restart, with identity encoding (R3-1)
+// making the declared length honest for compressed responses.
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
 // Launch-and-close probe: returns the Chromium version, or null when no
@@ -43,12 +45,15 @@ export function probeChromium() {
   return probePromise
 }
 
-// policy (wired in main.js): { assertUrl(url), assertIp(ip) }, both async,
-// both throwing WebsnapError on refusal. Enforcement is request-level:
-// every request any page in the context issues — navigations, redirects,
-// popups, form posts, subresources — is resolved and checked in a
-// context.route handler BEFORE it is sent; blocked requests are aborted, so
-// the internal target never sees them.
+// policy (wired in main.js): { assertUrl(url) }, async, throwing
+// WebsnapError on refusal (an assertIp hook was removed with the
+// unimplementable serverAddr check — the policy is URL-level, and the
+// residual rebinding window is documented in the README). Enforcement is
+// request-level: every request any page in the context issues — navigations,
+// redirects, popups, form posts, subresources — is resolved and checked in
+// a context.route handler BEFORE it is sent (WebSocket handshakes in a
+// routeWebSocket handler); blocked requests are aborted, so the internal
+// target never sees them.
 export function createCore({ chromium, policy } = {}) {
   const engine = chromium ?? playwrightChromium
   const queue = createQueue({ capacity: 8 })
@@ -58,21 +63,39 @@ export function createCore({ chromium, policy } = {}) {
   // A browser that crashed or was killed must not take the service down
   // with it: the handle is dropped on disconnect and the next job relaunches
   // (the queue serializes jobs, so there is no concurrent relaunch).
+  // A launch is slow to repeat and races when a dead-lined job's late
+  // recovery overlaps the next job: concurrent callers share the in-flight
+  // launch promise instead of racing a second browser (R3-5).
+  let launchPromise = null
   async function ensureBrowser() {
     if (stopped) throw new WebsnapError('not_started', 500, null)
     if (browser !== null && browser.isConnected()) return
-    const b = await engine.launch({
-      chromiumSandbox: true,
-      // WebRTC is UDP and never enters the HTTP interception/proxy layer:
-      // without this flag a rendered page can STUN-probe internal UDP
-      // services (round-2 review R2-2). The policy disables all UDP that
-      // does not go through a proxy — and there is no UDP proxy here.
-      args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
-    })
-    b.on('disconnected', () => {
-      if (browser === b) browser = null
-    })
-    browser = b
+    if (launchPromise === null) {
+      launchPromise = engine
+        .launch({
+          chromiumSandbox: true,
+          // WebRTC is UDP and never enters the HTTP interception/proxy layer:
+          // without this flag a rendered page can STUN-probe internal UDP
+          // services (round-2 review R2-2). The policy disables all UDP that
+          // does not go through a proxy — and there is no UDP proxy here.
+          args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+        })
+        .then(async (b) => {
+          if (stopped) {
+            await b.close().catch(() => {})
+            throw new WebsnapError('not_started', 500, null)
+          }
+          b.on('disconnected', () => {
+            if (browser === b) browser = null
+          })
+          browser = b
+          return b
+        })
+        .finally(() => {
+          launchPromise = null
+        })
+    }
+    return launchPromise
   }
 
   return {
@@ -110,6 +133,7 @@ export function createCore({ chromium, policy } = {}) {
       throw new WebsnapError('not_started', 500, null)
     }
     const context = await browser.newContext(contextOptions)
+    let mainPage = null
     if (policy !== undefined) {
       // In-process egress proxy. Chromium follows server-side redirects
       // BELOW the interception layer (verified against Playwright 1.65 /
@@ -125,12 +149,32 @@ export function createCore({ chromium, policy } = {}) {
       // a job's error class.
       await context.route('**', async (route) => {
         const request = route.request()
-        const isNavigation = request.isNavigationRequest()
+        // R3-6: isNavigationRequest() is true for iframe and popup
+        // navigations too. Only the MAIN FRAME's navigations may map a
+        // refusal to blocked_address or update the landing URL — a blocked
+        // subframe must not change the job's error class, and a popup's
+        // URL must not replace the one the post-capture re-check validates.
+        // Frame identity comes from the REQUEST (route.frame() does not
+        // exist on Playwright's Route — verified against the pinned
+        // source and on the sprite); requests without a frame (service
+        // workers) are never the main frame.
+        let requestFrame = null
+        try {
+          requestFrame = request.frame()
+        } catch {
+          // Service-worker requests have no associated frame.
+        }
+        const isMainFrame = mainPage !== null && requestFrame === mainPage.mainFrame()
+        const isNavigation = request.isNavigationRequest() && isMainFrame
         const target = request.url()
-        let url = target
-        let method = request.method()
-        let headers = { ...request.headers() }
-        let postData = request.postDataBuffer() ?? undefined
+          let url = target
+          let method = request.method()
+          let headers = { ...request.headers() }
+          // R3-1: route.fetch buffers the DECODED body while content-length
+          // holds the compressed size, so a gzip bomb passed the 128 MiB cap.
+          // With identity encoding the declared length is the real one.
+          headers['accept-encoding'] = 'identity'
+          let postData = request.postDataBuffer() ?? undefined
         const safeAbort = async () => {
           try {
             await route.abort()
@@ -155,14 +199,33 @@ export function createCore({ chromium, policy } = {}) {
             const status = response.status()
             const location = REDIRECT_STATUSES.has(status) ? response.headers()['location'] : undefined
             if (location == null) {
-              const contentLength = Number(response.headers()['content-length'] ?? 0)
-              if (contentLength > MAX_RESPONSE_BYTES) {
+              // R3-3: only a valid finite integer length is knowable — a
+              // missing, garbage or negative content-length is an
+              // unknown-length body and passes (documented residual).
+              const declared = Number(response.headers()['content-length'])
+              if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
                 await safeAbort()
+                await response.dispose?.()
                 return
               }
               if (isNavigation) guards.landingUrl = url
               await route.fulfill({ response })
+              // route.fetch buffers the body in Node — free it once the
+              // fulfill has delivered it (R3-3).
+              await response.dispose?.()
               return
+            }
+            // A redirect response: only its status and Location are ever
+            // used, so its buffered body is freed immediately, and it is
+            // size-checked like any other response before the hop is
+            // followed (R3-2/R3-3).
+            await response.dispose?.()
+            {
+              const declared = Number(response.headers()['content-length'])
+              if (Number.isInteger(declared) && declared > MAX_RESPONSE_BYTES) {
+                await safeAbort()
+                return
+              }
             }
             if (hop >= 10) {
               // A chain longer than we will follow: refuse rather than let
@@ -204,8 +267,23 @@ export function createCore({ chromium, policy } = {}) {
           await safeAbort()
         }
       })
+      // R3-4: WebSocket handshakes never enter context.route — the one
+      // request class that bypassed the policy entirely. They get their own
+      // route: the target is policy-checked before the handshake is relayed,
+      // so a refused ws:// or wss:// address is closed locally (code 1008)
+      // and never reaches its server. Allowed targets relay transparently.
+      await context.routeWebSocket('**', async (ws) => {
+        try {
+          await policy.assertUrl(ws.url())
+        } catch {
+          await ws.close({ code: 1008, reason: 'blocked by address policy' })
+          return
+        }
+        await ws.connectToServer()
+      })
     }
     const page = await context.newPage()
+    mainPage = page
     // Popups make requests too (their context route covers them); closing
     // them immediately also keeps no orphan pages holding resources.
     page.on('popup', (p) => {
@@ -245,9 +323,10 @@ export function createCore({ chromium, policy } = {}) {
   // navigation_failed) wins the race. A client abort (its signal) cancels
   // the same way. Either way the context close in the caller's finally stops
   // in-flight page work.
-  async function runBounded(req, signal, work) {
+  async function runBounded(req, signal, workFactory) {
     let timer = null
     let onAbort = null
+    const state = { settled: false }
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
         reject(new WebsnapError('timeout', 504, { timeout_ms: req.timeout_ms }))
@@ -263,13 +342,14 @@ export function createCore({ chromium, policy } = {}) {
         signal.addEventListener('abort', onAbort, { once: true })
       }
     })
-    const running = work()
+    const running = workFactory(() => state.settled)
     // If the race is settled by the deadline or an abort, the abandoned
     // work promise still rejects later (context close) — keep it handled.
     running.catch(() => {})
     try {
       return await Promise.race([running, deadline, aborts])
     } finally {
+      state.settled = true
       clearTimeout(timer)
       if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     }
@@ -281,12 +361,20 @@ export function createCore({ chromium, policy } = {}) {
     const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
     // Context setup sits INSIDE the bounded window: a hung launch or context
     // creation is cut off by the same deadline as everything else (R2-10).
-    let context = null
-    try {
-      return await runBounded(req, signal, async () => {
+    // The work owns its context lifecycle: if the deadline settles first,
+    // the outer finally has already run, so anything the abandoned work
+    // resolves late must be torn down by the work itself (R3-5).
+    return await runBounded(req, signal, async (isSettled) => {
       const created = await newPage(plan.contextOptions, guards)
-      context = created.context
+      if (isSettled()) {
+        // The job already answered its caller (deadline or abort): close
+        // the late context and never touch the page again.
+        await created.context.close().catch(() => {})
+        throw new WebsnapError('cancelled', 499, null)
+      }
+      const context = created.context
       const { page } = created
+      try {
       let logs = null
       let pageErrors = null
       if (plan.captureConsole) {
@@ -299,17 +387,30 @@ export function createCore({ chromium, policy } = {}) {
       await assertLandingUrl(page, guards)
 
       if (plan.screenshotOptions.fullPage) {
-        // A full-page capture rasters width x document-height x DPR^2 device
-        // pixels and the page controls the height: measure before capture and
-        // refuse over-budget pages instead of letting them balloon memory.
-        const height = await page.evaluate(() => Math.max(
-          document.documentElement ? document.documentElement.scrollHeight : 0,
-          document.body ? document.body.scrollHeight : 0
-        ))
-        const { width } = plan.contextOptions.viewport
+        // A full-page capture rasters the document size x DPR^2 device
+        // pixels, and the page controls BOTH dimensions (round-2 R2-7: a
+        // 16000-wide document passed a viewport-width budget). Measure both,
+        // refuse over-budget pages, and pin the capture to the measured size
+        // with an explicit clip — a page that keeps growing after the check
+        // cannot raster more pixels than were budgeted (round-3 R3-7).
+        const measured = await page.evaluate(() => {
+          const doc = document.documentElement
+          const body = document.body
+          return {
+            width: Math.max(doc ? doc.scrollWidth : 0, body ? body.scrollWidth : 0),
+            height: Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0),
+          }
+        })
+        const width = Math.max(measured.width, plan.contextOptions.viewport.width)
+        const height = Math.max(measured.height, 1)
         const dpr = plan.contextOptions.deviceScaleFactor ?? 1
         if (width * height * dpr * dpr > MAX_DEVICE_PIXELS) {
           throw new WebsnapError('capture_too_large', 400, { max_device_pixels: MAX_DEVICE_PIXELS })
+        }
+        plan.screenshotOptions = {
+          ...plan.screenshotOptions,
+          fullPage: false,
+          clip: { x: 0, y: 0, width, height },
         }
       }
 
@@ -326,6 +427,13 @@ export function createCore({ chromium, policy } = {}) {
           // else about the selector (syntax, not attached) is a 400.
           if (err.name === 'TimeoutError') {
             throw new WebsnapError('selector_not_found', 404, { selector: plan.selector })
+          }
+          // A policy abort interrupted the in-flight capture — a mid-capture
+          // self-navigation to a blocked URL, aborted at the proxy, tears down
+          // the selector capture with a non-timeout error. The selector was
+          // fine; the capture was not. 502, not a client error (R3-10).
+          if (guards.blocked.length > 0) {
+            throw new WebsnapError('capture_failed', 502, null)
           }
           throw new WebsnapError('invalid_selector', 400, { selector: plan.selector })
         }
@@ -353,21 +461,26 @@ export function createCore({ chromium, policy } = {}) {
         final_url: page.url(),
         elapsed_ms: Date.now() - startedAt,
       }
-      })
-    } finally {
-      if (context !== null) await context.close().catch(() => {})
-    }
+      } finally {
+        await context.close().catch(() => {})
+      }
+    })
   }
 
   async function pdfJob(req, signal) {
     const plan = buildPdfPlan(req)
     const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
-    let context = null
-    try {
-      return await runBounded(req, signal, async () => {
+    // Same ownership rule as screenshotJob (R3-5): the work tears down its
+    // own context, including one that resolves after the job has answered.
+    return await runBounded(req, signal, async (isSettled) => {
       const created = await newPage(plan.contextOptions, guards)
-      context = created.context
+      if (isSettled()) {
+        await created.context.close().catch(() => {})
+        throw new WebsnapError('cancelled', 499, null)
+      }
+      const context = created.context
       const { page } = created
+      try {
         const response = await gotoOr502(page, req, plan.gotoOptions, guards)
         await assertLandingUrl(page, guards)
         let doc
@@ -379,9 +492,9 @@ export function createCore({ chromium, policy } = {}) {
         }
         await assertLandingUrl(page, guards)
         return doc
-      })
-    } finally {
-      if (context !== null) await context.close().catch(() => {})
-    }
+      } finally {
+        await context.close().catch(() => {})
+      }
+    })
   }
 }
