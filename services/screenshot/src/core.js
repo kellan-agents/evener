@@ -132,7 +132,11 @@ export function createCore({ chromium, policy } = {}) {
     if (browser === null) {
       throw new WebsnapError('not_started', 500, null)
     }
-    const context = await browser.newContext(contextOptions)
+    // serviceWorkers: 'block' — a service worker is a persistent,
+    // page-surviving execution context that neither context.route nor
+    // routeWebSocket intercepts; blocking it removes that whole class
+    // (round-4 R4-C).
+    const context = await browser.newContext({ ...contextOptions, serviceWorkers: 'block' })
     let mainPage = null
     if (policy !== undefined) {
       // In-process egress proxy. Chromium follows server-side redirects
@@ -148,33 +152,10 @@ export function createCore({ chromium, policy } = {}) {
       // recorded for error mapping, so a blocked subresource cannot change
       // a job's error class.
       await context.route('**', async (route) => {
-        const request = route.request()
-        // R3-6: isNavigationRequest() is true for iframe and popup
-        // navigations too. Only the MAIN FRAME's navigations may map a
-        // refusal to blocked_address or update the landing URL — a blocked
-        // subframe must not change the job's error class, and a popup's
-        // URL must not replace the one the post-capture re-check validates.
-        // Frame identity comes from the REQUEST (route.frame() does not
-        // exist on Playwright's Route — verified against the pinned
-        // source and on the sprite); requests without a frame (service
-        // workers) are never the main frame.
-        let requestFrame = null
-        try {
-          requestFrame = request.frame()
-        } catch {
-          // Service-worker requests have no associated frame.
-        }
-        const isMainFrame = mainPage !== null && requestFrame === mainPage.mainFrame()
-        const isNavigation = request.isNavigationRequest() && isMainFrame
-        const target = request.url()
-          let url = target
-          let method = request.method()
-          let headers = { ...request.headers() }
-          // R3-1: route.fetch buffers the DECODED body while content-length
-          // holds the compressed size, so a gzip bomb passed the 128 MiB cap.
-          // With identity encoding the declared length is the real one.
-          headers['accept-encoding'] = 'identity'
-          let postData = request.postDataBuffer() ?? undefined
+        // The handler must NEVER throw: with the crash-exit backstop (R3-8)
+        // an exception escaping a per-request handler is a whole-service
+        // crash. Any error — even from Playwright's own objects — degrades
+        // to aborting this one request (round-4).
         const safeAbort = async () => {
           try {
             await route.abort()
@@ -183,9 +164,37 @@ export function createCore({ chromium, policy } = {}) {
             // never let a double-handle rejection escape the handler.
           }
         }
-        const recordBlocked = (blockedUrl) => {
-          if (isNavigation) guards.blocked.push(blockedUrl)
-        }
+        try {
+          const request = route.request()
+          // R3-6: isNavigationRequest() is true for iframe and popup
+          // navigations too. Only the MAIN FRAME's navigations may map a
+          // refusal to blocked_address or update the landing URL — a blocked
+          // subframe must not change the job's error class, and a popup's
+          // URL must not replace the one the post-capture re-check validates.
+          // Frame identity comes from the REQUEST (route.frame() does not
+          // exist on Playwright's Route — verified against the pinned
+          // source and on the sprite); requests without a frame (service
+          // workers) are never the main frame.
+          let requestFrame = null
+          try {
+            requestFrame = request.frame()
+          } catch {
+            // Service-worker requests have no associated frame.
+          }
+          const isMainFrame = mainPage !== null && requestFrame === mainPage.mainFrame()
+          const isNavigation = request.isNavigationRequest() && isMainFrame
+          const recordBlocked = (blockedUrl) => {
+            if (isNavigation) guards.blocked.push(blockedUrl)
+          }
+          const target = request.url()
+          let url = target
+          let method = request.method()
+          let headers = { ...request.headers() }
+          // R3-1: route.fetch buffers the DECODED body while content-length
+          // holds the compressed size, so a gzip bomb passed the 128 MiB cap.
+          // With identity encoding the declared length is the real one.
+          headers['accept-encoding'] = 'identity'
+          let postData = request.postDataBuffer() ?? undefined
         try {
           try {
             await policy.assertUrl(url)
@@ -199,6 +208,16 @@ export function createCore({ chromium, policy } = {}) {
             const status = response.status()
             const location = REDIRECT_STATUSES.has(status) ? response.headers()['location'] : undefined
             if (location == null) {
+              // We asked for identity encoding on every fetch, so ANY
+              // content-encoding on a response is anomalous — a hostile
+              // server ignoring the request to smuggle a compression bomb
+              // past the content-length cap. Refuse it; the page renders
+              // without the subresource (round-4).
+              if (response.headers()['content-encoding'] !== undefined) {
+                await safeAbort()
+                await response.dispose?.()
+                return
+              }
               // R3-3: only a valid finite integer length is knowable — a
               // missing, garbage or negative content-length is an
               // unknown-length body and passes (documented residual).
@@ -209,10 +228,13 @@ export function createCore({ chromium, policy } = {}) {
                 return
               }
               if (isNavigation) guards.landingUrl = url
-              await route.fulfill({ response })
-              // route.fetch buffers the body in Node — free it once the
-              // fulfill has delivered it (R3-3).
-              await response.dispose?.()
+              // R4-H: the buffered body is freed even if fulfillment
+              // fails — a throw here must not leak it.
+              try {
+                await route.fulfill({ response })
+              } finally {
+                await response.dispose?.().catch(() => {})
+              }
               return
             }
             // A redirect response: only its status and Location are ever
@@ -264,6 +286,13 @@ export function createCore({ chromium, policy } = {}) {
         } catch {
           // A fetch failure on an allowed URL (unreachable, TLS): abort so
           // the page sees a failed request; goto maps it to 502.
+          await safeAbort()
+        }
+        } catch {
+          // The never-throw boundary (round-4): anything unexpected — a
+          // broken request object, an API surprise — degrades to aborting
+          // this one request instead of escaping as an unhandled rejection,
+          // which the crash-exit backstop would turn into a service crash.
           await safeAbort()
         }
       })
@@ -326,7 +355,12 @@ export function createCore({ chromium, policy } = {}) {
   async function runBounded(req, signal, workFactory) {
     let timer = null
     let onAbort = null
-    const state = { settled: false }
+    // Shared job state: the work registers its context the moment it exists
+    // and reads state.settled to notice it resolved late; runBounded closes
+    // the registered context when the deadline or an abort wins the race,
+    // so the abandoned render stops immediately instead of outliving its
+    // queue slot (round-4 R4-B).
+    const state = { settled: false, context: null }
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
         reject(new WebsnapError('timeout', 504, { timeout_ms: req.timeout_ms }))
@@ -342,14 +376,24 @@ export function createCore({ chromium, policy } = {}) {
         signal.addEventListener('abort', onAbort, { once: true })
       }
     })
-    const running = workFactory(() => state.settled)
+    let workWon = false
+    const running = workFactory(state)
     // If the race is settled by the deadline or an abort, the abandoned
     // work promise still rejects later (context close) — keep it handled.
     running.catch(() => {})
     try {
-      return await Promise.race([running, deadline, aborts])
+      return await Promise.race([running.then((value) => {
+        workWon = true
+        return value
+      }), deadline, aborts])
     } finally {
       state.settled = true
+      if (!workWon && state.context !== null) {
+        // The deadline or a client abort answered the caller: close the
+        // abandoned work's context NOW — goto, screenshot and pdf stop
+        // in flight instead of running to completion on their own.
+        await state.context.close().catch(() => {})
+      }
       clearTimeout(timer)
       if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     }
@@ -364,15 +408,16 @@ export function createCore({ chromium, policy } = {}) {
     // The work owns its context lifecycle: if the deadline settles first,
     // the outer finally has already run, so anything the abandoned work
     // resolves late must be torn down by the work itself (R3-5).
-    return await runBounded(req, signal, async (isSettled) => {
+    return await runBounded(req, signal, async (state) => {
       const created = await newPage(plan.contextOptions, guards)
-      if (isSettled()) {
+      if (state.settled) {
         // The job already answered its caller (deadline or abort): close
         // the late context and never touch the page again.
         await created.context.close().catch(() => {})
         throw new WebsnapError('cancelled', 499, null)
       }
       const context = created.context
+      state.context = context
       const { page } = created
       try {
       let logs = null
@@ -385,6 +430,9 @@ export function createCore({ chromium, policy } = {}) {
       }
       const response = await gotoOr502(page, req, plan.gotoOptions, guards)
       await assertLandingUrl(page, guards)
+      // R4-G: capture_failed is for interruptions DURING the capture — an
+      // earlier aborted navigation must not claim a later selector error.
+      guards.blocked.length = 0
 
       if (plan.screenshotOptions.fullPage) {
         // A full-page capture rasters the document size x DPR^2 device
@@ -409,7 +457,10 @@ export function createCore({ chromium, policy } = {}) {
         }
         plan.screenshotOptions = {
           ...plan.screenshotOptions,
-          fullPage: false,
+          // fullPage STAYS true: with fullPage false the screenshotter trims
+          // the clip to the viewport and the capture comes back viewport-sized
+          // (round-4 R4-A). With fullPage true, the clip bounds the full-page
+          // shot to the measured size.
           clip: { x: 0, y: 0, width, height },
         }
       }
@@ -471,14 +522,16 @@ export function createCore({ chromium, policy } = {}) {
     const plan = buildPdfPlan(req)
     const guards = { blocked: [], fetchTimeoutMs: req.timeout_ms }
     // Same ownership rule as screenshotJob (R3-5): the work tears down its
-    // own context, including one that resolves after the job has answered.
-    return await runBounded(req, signal, async (isSettled) => {
+    // own context, including one that resolves after the job has answered;
+    // runBounded closes it at deadline/abort time (R4-B).
+    return await runBounded(req, signal, async (state) => {
       const created = await newPage(plan.contextOptions, guards)
-      if (isSettled()) {
+      if (state.settled) {
         await created.context.close().catch(() => {})
         throw new WebsnapError('cancelled', 499, null)
       }
       const context = created.context
+      state.context = context
       const { page } = created
       try {
         const response = await gotoOr502(page, req, plan.gotoOptions, guards)

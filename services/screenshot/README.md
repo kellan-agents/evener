@@ -214,10 +214,13 @@ for something the placement already says is not there:
   are checked and disposed, and only main-frame navigations affect error
   mapping and the landing check — a blocked iframe or popup cannot change
   the job's answer.
-- **WebSocket handshakes are routed too:** `context.routeWebSocket`
-  policy-checks every `ws://` / `wss://` target before the handshake is
-  relayed; a refused one is closed locally (code 1008) and never reaches
-  its server.
+- **WebSocket handshakes from pages and iframes are routed too:**
+  `context.routeWebSocket` policy-checks every `ws://` / `wss://` target
+  before the handshake is relayed; a refused one is closed locally (code
+  1008) and never reaches its server. Connections opened from **Worker
+  contexts are not interceptable** by Playwright's route layer — service
+  workers are blocked outright, and for the rest the coverage is placement
+  and the egress-filter guidance below, not the in-app check.
 - **Loopback is never allowed for HTTP(S) egress, in any spelling.**
   `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `localhost` and every `*.localhost` /
   trailing-dot form (which Chromium itself resolves to loopback, RFC 6761),
@@ -242,7 +245,16 @@ for something the placement already says is not there:
   width and height are measured and the capture is clipped to the measured
   size, so a page that grows after the check cannot exceed the budget), and
   an unhandled rejection logs and exits so the supervisor restarts cleanly.
-  The Dockerfile pins the base image by digest and runs as a non-root user.
+  **The response cap bounds what a page may render, not transient fetch
+  memory:** the proxy fetch buffers a body before it can be refused, so an
+  honest 2 GiB `content-length` briefly costs ~2 GiB — and a body with no
+  declared length is not size-capped at all. An overload crashes the
+  process and the supervisor restarts it; on a memory-limited host put a
+  cgroup or container limit under websnap.
+  The startup placement check runs **once, at launch** — it is not a
+  monitor, and it only sees loopback and wildcard listeners, not other
+  interfaces. The Dockerfile pins the base image by digest and runs as a
+  non-root user.
 - **What this is not:** a hard network isolation guarantee. A DNS answer can
   still change between the proxy's policy check and its own fetch (both go
   through the host resolver, so the window is in-process and tiny, but not
@@ -252,10 +264,8 @@ for something the placement already says is not there:
   unpreflighted; redirect chains followed inside the proxy are invisible to
   Chromium, so a console-mode `final_url` reflects the address bar, not
   necessarily the true landing page (the proxy-recorded landing URL is what
-  the policy re-checks); responses with no declared `Content-Length` are not
-  size-capped (an overload crashes and the supervisor restarts); there is no
-  auth rate limiting; and `/health` reports the exact Chromium version to
-  token holders.
+  the policy re-checks); there is no auth rate limiting; and `/health`
+  reports the exact Chromium version to token holders.
 
   **If you set `ALLOW_PRIVATE_ADDRESSES=true`, assume any page you render
   can write to your LAN.** The flag lifts the refusal on private ranges, and
@@ -279,12 +289,17 @@ for something the placement already says is not there:
 ### Sprite deployment notes
 
 The reference deployment is a dedicated sprite: websnap is alone on the
-machine (the startup check enforces it), the sprite service manager
-restarts it on any crash (~2 s to healthy), the bearer token lives in a
-mode-600 env file sourced by the service wrapper, and
-`ALLOW_PRIVATE_ADDRESSES` is unset — screenshots go to public URLs. If a
-development server ever needs capturing, use its public URL, not the
-private-address flag.
+machine (the startup check enforces the loopback part), the sprite service
+manager restarts it on any crash (~2 s to healthy), the bearer token lives
+in a mode-600 env file sourced by the service wrapper, and
+`ALLOW_PRIVATE_ADDRESSES` is unset — screenshots go to public URLs. One
+placement nuance from the gateway audit: the sprite's link to the platform
+gateway is a private address that hosts platform services (an authenticated
+control channel and metrics endpoints) — nothing a rendered page can reach,
+because the in-app policy refuses every private range, WebSockets included,
+but the honest statement is "covered by the policy", not "nothing is
+there". If a development server ever needs capturing, use its public URL,
+not the private-address flag.
 
 ## License
 

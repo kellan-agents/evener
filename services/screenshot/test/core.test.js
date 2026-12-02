@@ -574,6 +574,137 @@ test('a policy-refused WebSocket target is closed before the handshake is relaye
   await core.stop()
 })
 
+test('an earlier blocked navigation does not turn a later bad selector into capture_failed (R4-G)', async () => {
+  // guards.blocked records the whole job: without a reset at the start of
+  // the selector phase, an EARLIER aborted self-navigation made any later
+  // selector error map to capture_failed (502) instead of invalid_selector
+  // (400). Only interruptions DURING the capture may claim capture_failed.
+  const { core, fake } = await makeCore(
+    {
+      ...gotoPublicIp,
+      goto: async () => {
+        const handler = fake.getRouteHandler()
+        await handler(
+          hopStub(
+            { url: 'http://192.168.1.1/early-nav', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => true, frame: () => MAINFRAME },
+            {}
+          )
+        )
+        return { serverAddr: () => ({ ipAddress: '93.184.216.34', port: 443 }) }
+      },
+      locatorScreenshot: () => {
+        const err = new Error('invalid selector: unmatched parenthesis')
+        return Promise.reject(err)
+      },
+    },
+    blockPrivatePolicy
+  )
+  await assertRejectsWith(
+    core.screenshot(shot({ url, selector: 'pre(' })),
+    { code: 'invalid_selector', status: 400 }
+  )
+  await core.stop()
+})
+
+test('a cancelled job closes its context immediately, not when the abandoned render finishes (R4-B)', async () => {
+  const { core, fake } = await makeCore(
+    {
+      ...gotoPublicIp,
+      screenshot: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        return Buffer.from('late-fakepng')
+      },
+    },
+    allowAllPolicy
+  )
+  const controller = new AbortController()
+  const job = core.screenshot(shot({ url, timeout_ms: 10000 }), { signal: controller.signal })
+  // Let the work get past newPage + goto, then cancel the client.
+  const startedAt = Date.now()
+  while (fake.calls.newContext.length === 0 && Date.now() - startedAt < 2000) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.equal(fake.calls.newContext.length, 1, 'the job must reach its context before the cancel')
+  controller.abort()
+  await assertRejectsWith(job, { code: 'cancelled', status: 499 })
+  assert.equal(
+    fake.calls.contextCloses.length,
+    1,
+    'the context is closed at cancel time — the abandoned render must not keep it alive past its queue slot'
+  )
+  await core.stop()
+})
+
+test('the route handler never throws: a broken request object degrades to an abort', async () => {
+  // With the crash-exit backstop (R3-8), an exception escaping the
+  // per-request handler is a whole-service crash. Any error — even from
+  // Playwright's own request object — must abort that one request instead.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://example.com/x', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    {}
+  )
+  const originalUrl = s.request().url
+  s.request = () => {
+    throw new Error('request object exploded')
+  }
+  await handler(s) // must not reject
+  assert.equal(s.aborted, true, 'a broken request degrades to an abort, never a thrown escape')
+  await core.stop()
+})
+
+test('a response with any content-encoding is refused: we asked for identity (R4 bomb)', async () => {
+  // accept-encoding: identity is only a request — a hostile server sends
+  // gzip anyway, and route.fetch decodes it into Node memory (2.4 GB RSS
+  // reproduced). Since we ask for identity, ANY content-encoding on the
+  // response is anomalous: refuse it; the page renders without the
+  // subresource.
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const s = hopStub(
+    { url: 'https://example.com/bomb', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    {
+      'https://example.com/bomb': () => ({
+        status: () => 200,
+        headers: () => ({ 'content-encoding': 'gzip', 'content-length': '1048576' }),
+      }),
+    }
+  )
+  await handler(s)
+  assert.equal(s.aborted, true, 'the encoded response is refused before fulfillment')
+  assert.equal(s.fulfilled, null, 'no encoded bytes may reach the browser through the proxy')
+  await core.stop()
+})
+
+test('a fulfill failure still disposes the fetched response (R4-H)', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
+  await core.screenshot(shot({ url }))
+  const handler = fake.getRouteHandler()
+  const resp = { status: () => 200, headers: () => ({}) }
+  const disposed = []
+  resp.dispose = async () => { disposed.push('final') }
+  const s = hopStub(
+    { url: 'https://example.com/x', method: 'GET', postDataBuffer: null, headers: {}, isNavigationRequest: () => false },
+    { 'https://example.com/x': () => resp }
+  )
+  s.fulfill = async () => {
+    throw new Error('Route is already handled!')
+  }
+  await handler(s) // must not reject (the never-throwing handler)
+  assert.deepEqual(disposed, ['final'], 'the buffered body is freed even when fulfillment fails')
+  await core.stop()
+})
+
+test('contexts are created with serviceWorkers blocked (R4-C)', async () => {
+  const { core, fake } = await makeCore(gotoPublicIp, allowAllPolicy)
+  await core.screenshot(shot({ url }))
+  assert.equal(fake.calls.newContext[0].serviceWorkers, 'block')
+  await core.stop()
+})
+
 test('a 303 hop sends no body, strips content headers, and drops cross-origin credentials', async () => {
   const { core, fake } = await makeCore(gotoPublicIp, blockPrivatePolicy)
   await core.screenshot(shot({ url }))
@@ -887,10 +1018,14 @@ test('a full-page capture is refused on WIDTH alone — the document width is me
   )
 })
 
-test('an allowed full-page capture is pinned to the measured size by an explicit clip (R3-7)', async () => {
+test('an allowed full-page capture is pinned to the measured size by an explicit clip (R3-7, R4-A)', async () => {
   // A page that keeps growing after the measurement must not be able to
-  // raster more pixels than were budgeted: the capture is a clip of the
-  // measured document size, not an open-ended fullPage shot.
+  // raster more pixels than were budgeted. The clip pins the area — but
+  // fullPage must STAY true: with fullPage false, Playwright's screenshotter
+  // trims the clip to the viewport and the capture comes back viewport-sized
+  // (round-4 R4-A, reproduced: a 900x3000 page with an 800x600 viewport
+  // returned 800x600). With fullPage true the clip bounds the full-page
+  // shot instead.
   const { core, fake } = await makeCore(
     { ...gotoPublicIp, evaluate: async () => ({ width: 2000, height: 2000 }) },
     allowAllPolicy
@@ -898,7 +1033,7 @@ test('an allowed full-page capture is pinned to the measured size by an explicit
   const result = await core.screenshot(shot({ url, full_page: true, viewport: { width: 1000, height: 800 } }))
   assert.equal(result.toString(), 'fakepng')
   const opts = fake.calls.screenshot[0]
-  assert.equal(opts.fullPage, false, 'the capture is a clip, not fullPage')
+  assert.equal(opts.fullPage, true, 'fullPage stays true — the clip bounds it')
   assert.deepEqual(opts.clip, { x: 0, y: 0, width: 2000, height: 2000 })
   await core.stop()
 })

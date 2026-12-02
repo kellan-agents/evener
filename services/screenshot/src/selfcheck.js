@@ -52,6 +52,16 @@ function classify(bytes, family) {
     return { isLoopback: bytes[0] === 127, isWildcard: bytes.every((b) => b === 0) }
   }
   const allZero = bytes.every((b) => b === 0)
+  // R4-E: an IPv4-mapped listener (::ffff:127.0.0.1) is loopback exactly
+  // when its embedded v4 address is — the v6 spelling must not hide it.
+  const isV4Mapped =
+    bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff
+  if (isV4Mapped) {
+    return {
+      isLoopback: bytes[12] === 127,
+      isWildcard: bytes[12] === 0 && bytes[13] === 0 && bytes[14] === 0 && bytes[15] === 0,
+    }
+  }
   return {
     isLoopback: bytes[15] === 1 && bytes.slice(0, 15).every((b) => b === 0),
     isWildcard: allZero,
@@ -93,6 +103,15 @@ export function assertPlacement({ port, override = false, listListeners: read = 
     sockets = (read ?? defaultListListeners)()
   } catch (err) {
     if (err?.code === 'ENOENT') {
+      // Nothing was readable at all. On Linux that must not fail the check
+      // open (round-4): the tables exist there, so unreadable means
+      // something is wrong — refuse unless the operator accepted the risk.
+      if (process.platform === 'linux' && !override) {
+        throw new Error(
+          'websnap: refusing to start — cannot read /proc/net/tcp on this Linux host, ' +
+            'and the placement check must not be skipped. Set WEBSNAP_ALLOW_LOCAL_LISTENERS=1 to accept the risk.'
+        )
+      }
       warn('websnap: startup placement check unavailable (/proc/net/tcp not found — non-Linux?); continuing without it')
       return
     }
@@ -112,9 +131,30 @@ export function assertPlacement({ port, override = false, listListeners: read = 
   )
 }
 
+// Each /proc table is read independently (round-4): a missing tcp6 (no
+// IPv6 on the host) must not degrade the whole check to unavailable —
+// evidence from any readable table counts. Only when NOTHING is readable
+// does this throw an ENOENT-shaped error for the caller to reason about.
+export function readProcListeners(fsModule = fs) {
+  const sockets = []
+  let anyRead = false
+  for (const [file, family] of [['/proc/net/tcp', 4], ['/proc/net/tcp6', 6]]) {
+    try {
+      const text = fsModule.readFileSync(file, 'utf8')
+      anyRead = true
+      sockets.push(...parseTable(text, family))
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+  }
+  if (!anyRead) {
+    const e = new Error('no /proc/net/tcp tables readable')
+    e.code = 'ENOENT'
+    throw e
+  }
+  return sockets
+}
+
 function defaultListListeners() {
-  return listListeners({
-    tcp: fs.readFileSync('/proc/net/tcp', 'utf8'),
-    tcp6: fs.readFileSync('/proc/net/tcp6', 'utf8'),
-  })
+  return readProcListeners()
 }
