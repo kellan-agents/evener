@@ -351,6 +351,7 @@ func (s *WebServer) Handler() http.Handler {
 	guarded := record(auth(httpsec.CSPMiddleware(mux)))
 	voice := s.voice.handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = withPublicOriginHost(s.cfg.PublicURL, r)
 		// Voice requests carry scoped credentials and private microphone data.
 		// They keep their own authentication boundary outside corpus recording.
 		if strings.HasPrefix(r.URL.Path, "/api/voice/") {
