@@ -44,12 +44,32 @@ type RelayLifecycleHooks struct {
 	AfterCanonicalPublishEntry func(relayKey string, notification appwire.Notification)
 }
 
+// QuayConfig is hub.toml's optional [quay] table: a reverse proxy to a
+// companion service, mounted for a configured set of path prefixes OUTSIDE
+// the hub's auth guard. The companion service is expected to authenticate
+// its own requests (its own token/cookie auth, e.g. a loopback service the
+// operator runs beside the hub); absent, or with Enable false, the hub's
+// routing is exactly what it was without the table.
+type QuayConfig struct {
+	// Enable turns the proxy on. It defaults to false, so even a fully
+	// populated [quay] section changes nothing until it is set.
+	Enable bool `toml:"enable"`
+	// Addr is the companion service's host:port (e.g. "127.0.0.1:9183");
+	// required when Enable is true.
+	Addr string `toml:"addr"`
+	// Prefixes are the path prefixes routed to the companion service, each
+	// beginning and ending with "/". Empty takes the documented default
+	// ["/quay/", "/agentsview/"].
+	Prefixes []string `toml:"prefixes"`
+}
+
 // WebConfig is everything the web server needs.
 type WebConfig struct {
 	HubAddr                   string
 	LocalHostName             string                   // this hub machine's hostname; empty falls back to "this host" in the picker
 	AuthToken                 string                   // capability token gating every non-exempt route
 	PublicURL                 string                   // optional external origin used for mobile pairing QR codes
+	Quay                      QuayConfig               // optional [quay] companion-service proxy prefixes (see QuayConfig); zero value routes nothing
 	HubStateRoot              string                   // root of hub-level machine state (auth-token, index.db, deletions/); defaults to cmdutil.DefaultStateRoot()
 	LaunchConfigRoot          string                   // root of the layered launch config (launch.toml, projects/<id>/{launch.toml,meta.toml}); user-editable, so distinct from HubStateRoot — defaults to cmdutil.DefaultConfigRoot() when empty
 	MachineRoots              []string                 // the hub's own machine's project roots (hub.toml's top-level roots), reported in ServerInfo so a client can show them beside a host's; nil means none

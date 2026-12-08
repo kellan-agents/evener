@@ -10,6 +10,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostreg"
+	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
 	"primeradiant.com/evener/cmdutil"
 	"primeradiant.com/evener/envvars"
 	"primeradiant.com/evener/envvars/userdirs"
@@ -119,6 +120,10 @@ type Config struct {
 	// `list` between those writes. Default DefaultHostTombstoneRetention; a
 	// value at or below zero is floored back to the default at load.
 	HostTombstoneRetention time.Duration `toml:"host_tombstone_retention"`
+	// Quay is the optional [quay] companion-service proxy table (see
+	// hubcore.QuayConfig). Absent or disabled (the default): the hub's
+	// routing is exactly what it was without the table.
+	Quay hubcore.QuayConfig `toml:"quay"`
 }
 
 const (
@@ -333,6 +338,9 @@ func decodeConfig(name, data string) (Config, error) {
 	}
 	if err := validateHostConfigs(cfg.Hosts); err != nil {
 		return cfg, fmt.Errorf("validate hosts: %w", err)
+	}
+	if err := validateQuayConfig(cfg.Quay); err != nil {
+		return cfg, fmt.Errorf("validate quay: %w", err)
 	}
 	if err := validatePublicURL(cfg.PublicURL); err != nil {
 		return cfg, &EndpointValidationError{Source: "config", Err: fmt.Errorf("validate public_url: %w", err)}
