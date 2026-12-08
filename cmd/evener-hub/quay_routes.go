@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
+	"primeradiant.com/evener/cmd/evener-hub/internal/hubedge"
 )
 
 // The [quay] companion-service routes (hubcore.QuayConfig): a small
@@ -62,7 +63,10 @@ func validateQuayConfig(cfg quayConfig) error {
 // Handler() mounts it in front of the auth-guarded stack, so the companion
 // service's own authentication is the only gate those prefixes pass, and no
 // other path reaches it.
-func quayRoutes(cfg quayConfig) (http.Handler, error) {
+// authToken is the hub's own capability token: the proxy needs it to strip the
+// hub's session cookie (hubedge.CookieName) from forwarded requests, so a hub
+// credential never transits to the companion service.
+func quayRoutes(cfg quayConfig, authToken string) (http.Handler, error) {
 	if !cfg.Enable {
 		return nil, nil
 	}
@@ -87,6 +91,24 @@ func quayRoutes(cfg quayConfig) (http.Handler, error) {
 			pr.Out.Header.Del("X-Forwarded-Host")
 			pr.Out.Header.Del("X-Forwarded-Proto")
 			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			// The companion service is a separate trust domain: hub
+			// credentials must never transit to it. A request to a companion
+			// prefix carries the same headers and browser jar a hub path gets
+			// — a scripted client's bearer token and the hub's session cookie
+			// — so drop the Authorization header outright and pick the hub's
+			// own auth cookie out of the Cookie header, keeping every other
+			// cookie: the companion's session cookie is how it authenticates
+			// its users. An empty token (guard disabled) has no hub cookie to
+			// strip, and its bearer header is no hub credential either way.
+			pr.Out.Header.Del("Authorization")
+			if authToken != "" {
+				hubCookie := hubedge.CookieName(authToken)
+				kept := withoutCookie(pr.Out.Header.Values("Cookie"), hubCookie)
+				pr.Out.Header.Del("Cookie")
+				for _, cookie := range kept {
+					pr.Out.Header.Add("Cookie", cookie)
+				}
+			}
 		},
 		// A companion service that is down is a gateway failure of the hub's
 		// routing, not something the hub can answer for it. The error body
@@ -97,6 +119,32 @@ func quayRoutes(cfg quayConfig) (http.Handler, error) {
 		},
 	}
 	return &quayPrefixRoutes{prefixes: effectiveQuayPrefixes(cfg), proxy: proxy}, nil
+}
+
+// withoutCookie removes the cookie named name from each Cookie header,
+// keeping every other cookie verbatim. Segments are filtered as raw bytes
+// (not re-serialized through net/http's cookie types) so a surviving
+// cookie's exact value — quotes and padding included — is what the
+// companion service receives.
+func withoutCookie(cookieHeaders []string, name string) []string {
+	var out []string
+	for _, header := range cookieHeaders {
+		var kept []string
+		for _, segment := range strings.Split(header, ";") {
+			segment = strings.TrimSpace(segment)
+			if segment == "" {
+				continue
+			}
+			if segmentName, _, _ := strings.Cut(segment, "="); segmentName == name {
+				continue
+			}
+			kept = append(kept, segment)
+		}
+		if len(kept) > 0 {
+			out = append(out, strings.Join(kept, "; "))
+		}
+	}
+	return out
 }
 
 // quayPrefixRoutes is the mounted prefix table: a request whose path matches
