@@ -293,6 +293,18 @@ func (s *WebServer) Handler() http.Handler {
 			http.Error(w, "recovery state unavailable", http.StatusServiceUnavailable)
 		})
 	}
+	// The [quay] companion-service proxy (see quay_routes.go): nil unless
+	// the operator enabled the table. Its prefixes dispatch below, BEFORE
+	// the guarded stack, outside the hub's auth — the companion service
+	// authenticates its own requests. Config loading already refuses an
+	// unusable table at boot; this arm is the embedder-set WebConfig twin,
+	// refused loudly the same way the recovery store is.
+	quay, quayErr := quayRoutes(s.cfg.Quay)
+	if quayErr != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "quay configuration invalid: "+quayErr.Error(), http.StatusServiceUnavailable)
+		})
+	}
 	mux := http.NewServeMux()
 
 	// Assets — the embedded PWA icons + manifest, auth-exempt per hubedge.
@@ -360,6 +372,14 @@ func (s *WebServer) Handler() http.Handler {
 		}
 		if r.URL.Path == "/api/device-pairing" {
 			s.pairings.serveHTTP(w, r)
+			return
+		}
+		// Companion-service prefixes (outside the auth guard, like voice and
+		// device pairing above): checked before the guarded stack so neither
+		// the guard nor the SPA catch-all ("/") inside it can shadow them.
+		// Every other path falls through to the guarded stack untouched.
+		if quayPrefixMatch(quay, r.URL.Path) {
+			quay.ServeHTTP(w, r)
 			return
 		}
 		guarded.ServeHTTP(w, r)
