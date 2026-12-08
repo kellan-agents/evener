@@ -127,6 +127,30 @@ func TestQuayConfigDecodes(t *testing.T) {
 	if _, err := quayRoutes(quayConfig{Enable: true, Addr: "127.0.0.1:9183", Prefixes: []string{"quay/"}}, ""); err == nil {
 		t.Fatal("quayRoutes accepted a prefix with no leading slash; want an error")
 	}
+	// The exact prefix "/" would route the entire hub outside the auth
+	// guard: refused at boot and at route-build time alike.
+	if _, err := decodeConfig("hub.toml", "[quay]\nenable = true\naddr = \"127.0.0.1:9183\"\nprefixes = [\"/\"]\n"); err == nil {
+		t.Fatal("decodeConfig accepted the root prefix \"/\"; want a refusal")
+	}
+	if _, err := quayRoutes(quayConfig{Enable: true, Addr: "127.0.0.1:9183", Prefixes: []string{"/"}}, ""); err == nil {
+		t.Fatal("quayRoutes accepted the root prefix \"/\"; want an error")
+	}
+}
+
+// A WebConfig whose [quay] table cannot serve must fail loudly — but with a
+// fixed body: the invalid table is operator input, and no config-derived
+// string may reach a pre-auth client.
+func TestQuayInvalidConfigFixed503Body(t *testing.T) {
+	t.Parallel()
+	web := NewWebServer(hubcore.WebConfig{AuthToken: "quay-secret", Quay: quayConfig{Enable: true}})
+	w := httptest.NewRecorder()
+	web.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusServiceUnavailable)
+	}
+	if got, want := w.Body.String(), "quay configuration invalid\n"; got != want {
+		t.Fatalf("503 body = %q, want the fixed %q", got, want)
+	}
 }
 
 // Enabled prefixes proxy to the companion service without any hub credential

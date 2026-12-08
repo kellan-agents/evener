@@ -301,8 +301,10 @@ func (s *WebServer) Handler() http.Handler {
 	// refused loudly the same way the recovery store is.
 	quay, quayErr := quayRoutes(s.cfg.Quay, s.cfg.AuthToken)
 	if quayErr != nil {
+		// The body is fixed: the invalid table is operator input, and no
+		// config-derived string belongs in a pre-auth response.
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "quay configuration invalid: "+quayErr.Error(), http.StatusServiceUnavailable)
+			http.Error(w, "quay configuration invalid", http.StatusServiceUnavailable)
 		})
 	}
 	mux := http.NewServeMux()
