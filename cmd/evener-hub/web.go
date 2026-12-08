@@ -299,7 +299,7 @@ func (s *WebServer) Handler() http.Handler {
 	// authenticates its own requests. Config loading already refuses an
 	// unusable table at boot; this arm is the embedder-set WebConfig twin,
 	// refused loudly the same way the recovery store is.
-	quay, quayErr := quayRoutes(s.cfg.Quay)
+	quay, quayErr := quayRoutes(s.cfg.Quay, s.cfg.AuthToken)
 	if quayErr != nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "quay configuration invalid: "+quayErr.Error(), http.StatusServiceUnavailable)

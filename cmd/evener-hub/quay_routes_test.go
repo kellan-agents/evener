@@ -3,10 +3,12 @@ package hub
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
+	"primeradiant.com/evener/cmd/evener-hub/internal/hubedge"
 )
 
 // quayForwarded is what the fake companion service actually received: the
@@ -17,6 +19,8 @@ type quayForwarded struct {
 	proto         string
 	forwardedFor  string
 	forwardedHost string
+	cookie        string
+	authorization string
 }
 
 // fakeQuay stands in for the companion service. Every request it receives is
@@ -41,6 +45,8 @@ func newFakeQuay(t *testing.T) *fakeQuay {
 			proto:         r.Header.Get("X-Forwarded-Proto"),
 			forwardedFor:  r.Header.Get("X-Forwarded-For"),
 			forwardedHost: r.Header.Get("X-Forwarded-Host"),
+			cookie:        r.Header.Get("Cookie"),
+			authorization: r.Header.Get("Authorization"),
 		})
 		q.mu.Unlock()
 		_, _ = w.Write([]byte("QUAY:" + r.URL.Path))
@@ -76,7 +82,7 @@ func TestQuayDisabledIsNoop(t *testing.T) {
 		{},
 		{Enable: false, Addr: "127.0.0.1:9183", Prefixes: []string{"/quay/"}},
 	} {
-		h, err := quayRoutes(cfg)
+		h, err := quayRoutes(cfg, "")
 		if h != nil || err != nil {
 			t.Fatalf("disabled [quay] built handler %v, err %v; want nil, nil", h, err)
 		}
@@ -115,10 +121,10 @@ func TestQuayConfigDecodes(t *testing.T) {
 	if _, err := decodeConfig("hub.toml", "[quay]\nenable = true\n"); err == nil {
 		t.Fatal("enabled [quay] without addr loaded; want a refusal")
 	}
-	if _, err := quayRoutes(quayConfig{Enable: true}); err == nil {
+	if _, err := quayRoutes(quayConfig{Enable: true}, ""); err == nil {
 		t.Fatal("quayRoutes accepted enable without addr; want an error")
 	}
-	if _, err := quayRoutes(quayConfig{Enable: true, Addr: "127.0.0.1:9183", Prefixes: []string{"quay/"}}); err == nil {
+	if _, err := quayRoutes(quayConfig{Enable: true, Addr: "127.0.0.1:9183", Prefixes: []string{"quay/"}}, ""); err == nil {
 		t.Fatal("quayRoutes accepted a prefix with no leading slash; want an error")
 	}
 }
@@ -162,6 +168,31 @@ func TestQuayEnabledPrefixesProxy(t *testing.T) {
 	}
 	if got[0].path != "/quay/" || got[1].path != "/agentsview/some/page" {
 		t.Fatalf("proxied paths = [%s %s]; want the full request paths preserved", got[0].path, got[1].path)
+	}
+
+	// Hub credentials must not transit to the companion service: a request
+	// to /quay/ carries the same browser jar (and a scripted client's bearer
+	// header) the hub's own paths get. The proxy drops the Authorization
+	// header and the hub's own auth cookie, keeping every other cookie — the
+	// companion's session cookie is how it authenticates its users.
+	hubCookie := hubedge.CookieName("quay-secret")
+	credReq := httptest.NewRequest(http.MethodGet, "/quay/", nil)
+	credReq.Header.Set("Cookie", hubCookie+"=quay-secret; quay_session=quay-user-7")
+	credReq.Header.Set("Authorization", "Bearer quay-secret")
+	wCred := httptest.NewRecorder()
+	handler.ServeHTTP(wCred, credReq)
+	if wCred.Code != http.StatusOK {
+		t.Fatalf("credentialed /quay/: status = %d, want %d", wCred.Code, http.StatusOK)
+	}
+	cred := quay.requests()[len(quay.requests())-1]
+	if strings.Contains(cred.cookie, hubCookie) {
+		t.Fatalf("hub auth cookie %q transited to the companion: Cookie = %q", hubCookie, cred.cookie)
+	}
+	if !strings.Contains(cred.cookie, "quay_session=quay-user-7") {
+		t.Fatalf("companion session cookie was dropped: Cookie = %q", cred.cookie)
+	}
+	if cred.authorization != "" {
+		t.Fatalf("Authorization header transited to the companion: %q", cred.authorization)
 	}
 
 	// An unreachable companion is a gateway error, not a hang and not a
@@ -219,6 +250,22 @@ func TestQuayPrefixNotShadowedBySPA(t *testing.T) {
 	for _, f := range quay.requests() {
 		if f.path == "/not-a-hub-page" {
 			t.Fatalf("companion received %q; only the configured prefixes may route to it", f.path)
+		}
+	}
+
+	// Near-miss paths must not reach the companion either: only exact
+	// subtree prefixes ("/quay/") route to it, so these are ordinary hub
+	// paths behind the guard.
+	for _, path := range []string{"/quayfoo", "/quay-links", "/quay"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s without credentials: status = %d, want %d (an ordinary guarded hub path)", path, w.Code, http.StatusUnauthorized)
+		}
+	}
+	for _, f := range quay.requests() {
+		if f.path == "/quayfoo" || f.path == "/quay-links" || f.path == "/quay" {
+			t.Fatalf("near-miss path %q reached the companion service; only exact subtree prefixes may route to it", f.path)
 		}
 	}
 }
