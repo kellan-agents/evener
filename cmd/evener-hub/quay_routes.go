@@ -40,7 +40,9 @@ func effectiveQuayPrefixes(cfg quayConfig) []string {
 // route every sibling sharing its stem ("/quay" also matches "/quayx"), and a
 // missing leading one is not a path at all — both are operator mistakes the
 // loader should name at boot, not silently surprising routes. A disabled
-// table is always valid: it builds no route, whatever it says.
+// table is always valid: it builds no route, whatever it says. The exact
+// prefix "/" is refused outright: it would route the entire hub to the
+// companion service outside the auth guard.
 func validateQuayConfig(cfg quayConfig) error {
 	if !cfg.Enable {
 		return nil
@@ -49,6 +51,9 @@ func validateQuayConfig(cfg quayConfig) error {
 		return errors.New("quay: enable = true requires addr (the companion service's host:port, e.g. 127.0.0.1:9183)")
 	}
 	for _, prefix := range effectiveQuayPrefixes(cfg) {
+		if prefix == "/" {
+			return errors.New(`quay: prefix "/" would route the entire hub outside the auth guard`)
+		}
 		if !strings.HasPrefix(prefix, "/") || !strings.HasSuffix(prefix, "/") {
 			return fmt.Errorf("quay: prefix %q must begin and end with \"/\" (a path subtree, e.g. \"/quay/\")", prefix)
 		}
