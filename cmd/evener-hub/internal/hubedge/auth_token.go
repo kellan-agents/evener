@@ -76,6 +76,12 @@ func cookieName(token string) string {
 	return authCookiePrefix + "_" + base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
+// CookieName returns the auth cookie's per-hub name for the hub whose token
+// is token — the name AuthGuard checks. Exported for the hub's edge wiring:
+// the companion-service proxy strips exactly this cookie from requests it
+// forwards, so a hub credential never transits to a proxied service.
+func CookieName(token string) string { return cookieName(token) }
+
 // LoadOrCreateAuthToken returns the existing token at
 // $hubStateRoot/auth-token, or generates a fresh 256-bit token and
 // persists it. The file is created with mode 0600.
