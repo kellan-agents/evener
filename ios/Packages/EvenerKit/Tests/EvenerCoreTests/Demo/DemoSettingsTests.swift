@@ -226,6 +226,16 @@ struct DemoSettingsTests {
         let changed = try await h.client.next(.threadReasoningEffortChanged) { $0.threadId == read.thread.id }
         #expect(changed.reasoningEffort == "low")
         #expect(try await h.client.history(row.ref).thread.evener.reasoningEffort == "low")
+        let reportedDefault = read.thread.evener.defaultReasoningEffort
+        #expect(!reportedDefault.isEmpty)
+        _ = try await h.client.call(.threadReasoningEffortSet, ThreadReasoningEffortSetParams(
+            ref: row.ref, reasoningEffort: reportedDefault))
+        #expect(try await h.client.history(row.ref).thread.evener.reasoningEffort == reportedDefault)
+        _ = try await h.client.call(.threadReasoningEffortSet, ThreadReasoningEffortSetParams(
+            ref: row.ref, reasoningEffort: ""))
+        let reset = try await h.client.history(row.ref).thread.evener
+        #expect(reset.reasoningEffort.isEmpty)
+        #expect(reset.defaultReasoningEffort == reportedDefault)
         do {
             _ = try await h.client.call(.threadReasoningEffortSet, ThreadReasoningEffortSetParams(
                 ref: row.ref, reasoningEffort: "enormous"))
@@ -318,6 +328,25 @@ struct DemoSettingsTests {
         #expect(needsYou.first?.ref == DemoHub.ref(of: .failed))
     }
 
+    @Test func theTranscriptRowsScenarioHoldsItsUnevenSession() async throws {
+        let h = try await DemoHarness(.transcriptRows)
+        let read = try await h.client.history(DemoHub.transcriptRowsRef, subscribe: false)
+        #expect(read.thread.evener.ref == DemoHub.transcriptRowsRef)
+        let items = read.thread.turns.flatMap(\.items)
+        #expect(items.contains { $0.exitCode == 127 })
+        #expect(items.contains { $0.status == DemoValue.failed })
+    }
+
+    @Test func theWaitingSessionRestsOnRunningDelegatesInItsOwnBand() async throws {
+        let h = try await DemoHarness()
+        let live = try await h.client.rows("live")
+        let row = try #require(live.first { $0.ref == DemoHub.ref(of: .waiting) })
+        #expect(row.state == ThreadStatusType.idle)
+        #expect((row.subagents?.running ?? 0) > 0)
+        let board = BoardClassifier().bands(live: live, needsYou: [])
+        #expect(board.waiting.first { $0.ref == row.ref }?.state == .waiting)
+    }
+
     @Test func aRetriedFailureWorksThenAsksForApproval() async throws {
         let h = try await DemoHarness()
         let ref = DemoHub.ref(of: .failed)
@@ -329,7 +358,9 @@ struct DemoSettingsTests {
         #expect(working.status.type == "active")
         h.clock.advance(by: .seconds(120))
         let asked = try await h.client.next(.evenerSandboxEscalationRequested) { $0.threadId == read.thread.id }
-        #expect(!asked.command.isEmpty)
+        #expect(asked.kind == "file_tool")
+        #expect(asked.tool == "edit_file")
+        #expect(!asked.deniedPath.isEmpty)
         #expect(try await h.client.rows("needs_you").first { $0.ref == ref }?.approvalPending == true)
     }
 }

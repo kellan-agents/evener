@@ -82,6 +82,15 @@ type NavigationProjectCatalog struct {
 	Remaining    int                                       `json:"remaining"`
 }
 
+// NavigationProjectMember is one host-local project folded into a project
+// coalesced across hosts by git repository. The member carries the key and
+// working directory a per-source mutation or launch must address on Source.
+type NavigationProjectMember struct {
+	Key        string `json:"key"`
+	Source     string `json:"source"`
+	WorkingDir string `json:"working_dir,omitempty"`
+}
+
 // NavigationProjectSummary is the bounded project header exposed by a catalog.
 type NavigationProjectSummary struct {
 	Key             string `json:"key"`
@@ -106,8 +115,12 @@ type NavigationProjectSummary struct {
 	// "local" alongside every host name, so a caller that must name exactly one
 	// owner — a delete, or a per-source favorite/archive decision — can refuse
 	// or address each owner instead of guessing which host a mutation means.
-	Sources      NavigationArray[string] `json:"sources,omitempty"`
-	SessionCount int                     `json:"session_count"`
+	Sources NavigationArray[string] `json:"sources,omitempty"`
+	// Members lists the per-source projects folded into this row when it was
+	// coalesced by git repository across hosts. Absent on an ordinary project,
+	// whose Key, Sources and WorkingDir address every owner directly.
+	Members      NavigationArray[NavigationProjectMember] `json:"members,omitempty"`
+	SessionCount int                                      `json:"session_count"`
 }
 
 // NavigationProjectResource is the first bounded page for each project tier.
@@ -242,10 +255,9 @@ type NavigationSessionSummary struct {
 	// the row in NeedsYou like a question, but it is not one: AskPending stays
 	// false. Additive: an older hub omits it, decoding as false.
 	AwaitingAnswer bool `json:"awaiting_answer,omitempty"`
-	// ApprovalPending is true while the session is blocked on a sandbox
-	// escalation a human must allow or deny (M7). The row keeps its real State
-	// ("active": the escalation blocks mid-turn); the flag says why the session
-	// is in NeedsYou, beside AskPending for a question.
+	// ApprovalPending puts a session waiting on a native sandbox escalation
+	// or an ACP permission in Needs You without changing its State. The
+	// harness's permission options belong to the conversation, not this row.
 	ApprovalPending bool `json:"approval_pending,omitempty"`
 	// ApprovalTool and ApprovalTarget say what the oldest pending escalation
 	// asks for, so the row can say why it waits ("wants to write outside the
@@ -257,6 +269,14 @@ type NavigationSessionSummary struct {
 	// bound and the target to the label bound.
 	ApprovalTool   string `json:"approval_tool,omitempty"`
 	ApprovalTarget string `json:"approval_target,omitempty"`
+	// WakePending is true while the session's live entry owns anything that
+	// can wake it: a running non-agent job, a live child, or an armed watch
+	// on the row (the hub's one wake-source predicate). It is the raw fact
+	// beside State — a working session carries it too — so a client derives
+	// its resting presentation from the flag without re-deriving the
+	// sources. Absent when the session owns nothing that can wake it, and
+	// from an older hub.
+	WakePending bool `json:"wake_pending,omitempty"`
 	// Question is the first question of the session's pending ask (S1b). It
 	// is present only on a row that carries AskPending and whose daemon named
 	// the question.
@@ -295,8 +315,11 @@ type NavigationSessionSummary struct {
 	// stays reachable through a pin, and this flag lets a client suppress the
 	// row's unread dot for it. Absent when it is not, and from an
 	// older hub.
-	Archived  bool       `json:"archived,omitempty"`
-	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	Archived bool `json:"archived,omitempty"`
+	// DeletesChildren says a single-session delete also permanently removes
+	// this row's delegated child transcripts: an ACP root's whole tree.
+	DeletesChildren bool       `json:"deletes_children,omitempty"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
 	// CreatedAt is when the session started. A project's rows are ordered by
 	// it, newest first, so a client that joins the Current and Recent tiers
 	// can keep that order across the tier boundary.

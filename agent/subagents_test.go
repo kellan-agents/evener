@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -119,7 +118,7 @@ func TestToolSummaryAdvertisesWhatTheDefaultGrantGrants(t *testing.T) {
 					}
 					got = append(got, name)
 				}
-				sort.Strings(got)
+				slices.Sort(got)
 				childTools := child.providerVisibleToolNames(got)
 				if !slices.Equal(advertised, childTools) {
 					t.Fatalf("advertised tools = %v, child registry = %v (child allowance %d)", advertised, childTools, child.delegationAllowance)
@@ -429,7 +428,7 @@ func TestDelegate_StopRunningChildThenResume(t *testing.T) {
 	<-blocked
 
 	value, stopErr := jobStopTool(context.Background(), sess, map[string]any{
-		"target":      created.DelegateID,
+		"job_id":      created.DelegateID,
 		"max_wait_ms": 60_000,
 	}, jobToolResultDefaultMaxChar)
 	invocation := stableJobStopInvocation{value: value, err: stopErr}

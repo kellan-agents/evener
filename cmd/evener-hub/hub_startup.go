@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"primeradiant.com/evener/agent"
+	"primeradiant.com/evener/agent/htmlapps"
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/buildinfo"
 	"primeradiant.com/evener/cmd/evener-hub/internal/appsource"
@@ -25,6 +25,8 @@ import (
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubedge"
 	"primeradiant.com/evener/cmd/evener-hub/internal/sshconn"
 	"primeradiant.com/evener/cmdutil"
+	"primeradiant.com/evener/envvars"
+	"primeradiant.com/evener/envvars/userdirs"
 	"primeradiant.com/evener/execsupport/componentlog"
 	"primeradiant.com/evener/internal/appserver"
 	"primeradiant.com/evener/internal/credentials"
@@ -218,6 +220,11 @@ type hubRuntime struct {
 	providersConfigPath string
 	credentialsPath     string
 	noUserLayer         bool
+	launchConfigRoot    string
+	// noLaunchConfigUserLayer marks an explicitly empty
+	// EVENER_LAUNCH_CONFIG_ROOT: spawned sessions get a present-but-empty root
+	// so they apply no user layer.
+	noLaunchConfigUserLayer bool
 
 	// inputs is the shared source-revision counter used by NavigationService and
 	// the remaining memoized tree projection; bumping it makes the next read
@@ -408,7 +415,7 @@ func (r *hubRuntime) openStores() (func(), error) {
 		}
 	}
 
-	r.past = hubcore.NewPastIndexWithDB(r.stateGlob, r.pastIndexDB)
+	r.past = hubcore.NewPastIndexWithDB(r.stateGlob, sessionSearchDBPath(r.pastIndexDB))
 	if _, err := r.past.Rebuild(); err != nil {
 		r.logf("past index rebuild: %v", err)
 	}
@@ -421,6 +428,9 @@ func (r *hubRuntime) openStores() (func(), error) {
 	r.sessionToolsHubID, err = hubcore.NewHubIdentityStore(r.pastIndexDB).HubID()
 	if err != nil {
 		return nil, fmt.Errorf("session tools hub identity: %w", err)
+	}
+	if err := hubcore.CleanupLegacySessionSearch(r.pastIndexDB); err != nil {
+		r.logf("legacy session search cleanup deferred: %v", err)
 	}
 
 	hubToken, err := r.deps.newToken()
@@ -479,6 +489,10 @@ func (r *hubRuntime) loadProviders() error {
 	r.providersConfigPath, r.noUserLayer = cmdutil.ProvidersConfigPath()
 	r.credentialsPath = cmdutil.CredentialsPath()
 	var err error
+	r.launchConfigRoot, r.noLaunchConfigUserLayer, err = r.hubLaunchConfigRoot()
+	if err != nil {
+		return err
+	}
 	r.credsStore, err = r.deps.loadCredentials(r.credentialsPath)
 	if err != nil {
 		r.logf("credentials store: %v", err)
@@ -497,16 +511,44 @@ func (r *hubRuntime) loadProviders() error {
 		r.logf("resolved evener at %s", resolvedEvenerBinary)
 	}
 	r.spawner = &HubSpawner{
-		Cfg:                 r.cfg,
-		EvenerBinary:        resolvedEvenerBinary,
-		RunDir:              r.runDir,
-		HubToken:            r.hubToken,
-		Registry:            r.hubReg,
-		ProvidersConfigPath: r.providersConfigPath,
-		CredentialsPath:     r.credentialsPath,
-		NoUserLayer:         r.noUserLayer,
+		Cfg:                     r.cfg,
+		EvenerBinary:            resolvedEvenerBinary,
+		RunDir:                  r.runDir,
+		HubToken:                r.hubToken,
+		Registry:                r.hubReg,
+		ProvidersConfigPath:     r.providersConfigPath,
+		CredentialsPath:         r.credentialsPath,
+		NoUserLayer:             r.noUserLayer,
+		LaunchConfigRoot:        r.launchConfigRoot,
+		NoLaunchConfigUserLayer: r.noLaunchConfigUserLayer,
 	}
 	return nil
+}
+
+// hubLaunchConfigRoot resolves EVENER_LAUNCH_CONFIG_ROOT once into the
+// paired values the hub forwards to every session it spawns: the resolved
+// absolute default when unset, no root plus the no-user-layer flag when unset
+// and unresolvable or explicitly empty, and the absolute value itself when one
+// is set. A relative value is refused instead of degraded to the no-user-layer
+// state, which would skip the default launch.toml sandbox policy.
+func (r *hubRuntime) hubLaunchConfigRoot() (string, bool, error) {
+	root, ok := envvars.EVENERLaunchConfigRoot.LookupEnv()
+	if ok {
+		if root == "" {
+			return "", true, nil
+		}
+		if !filepath.IsAbs(root) {
+			return "", false, fmt.Errorf("EVENER_LAUNCH_CONFIG_ROOT must be an absolute path, got %q", root)
+		}
+		return root, false, nil
+	}
+	// userdirs, not cmdutil: this one reports an unresolvable root as
+	// empty instead of substituting a relative path.
+	root = userdirs.DefaultConfigRoot()
+	if root == "" || !filepath.IsAbs(root) {
+		return "", true, nil
+	}
+	return root, false, nil
 }
 
 // openListener binds the selected listener before anything downstream needs the
@@ -729,7 +771,9 @@ func (r *hubRuntime) buildWeb(appwireTrace *appserver.WebSocketTrace, localHostN
 		AuthToken:                 r.authToken,
 		PublicURL:                 cfg.PublicURL,
 		HubStateRoot:              cfg.HubStateRoot,
-		LaunchConfigRoot:          cmdutil.DefaultConfigRoot(),
+		LaunchConfigRoot:          r.launchConfigRoot,
+		UserConfigRoot:            cmdutil.DefaultConfigRoot(),
+		NoLaunchConfigUserLayer:   r.noLaunchConfigUserLayer,
 		MachineRoots:              cfg.Roots,
 		PluginRoot:                r.pluginRoot,
 		TranscriptDisplayStore:    r.transcriptDisplayStore,
@@ -741,9 +785,10 @@ func (r *hubRuntime) buildWeb(appwireTrace *appserver.WebSocketTrace, localHostN
 		RunDir:                    r.runDir,
 		SpawnTimeout:              cfg.SpawnTimeout,
 		DaemonIdleTimeout:         cfg.DaemonIdleTimeout,
-		PastIndexPath:             r.pastIndexDB,
+		PastIndexPath:             sessionSearchDBPath(r.pastIndexDB),
 		Roster:                    r.roster,
 		Past:                      r.past,
+		ProjectMapCache:           hubcore.NewProjectMapCache(),
 		Archive:                   r.archive,
 		Favorite:                  r.favorite,
 		PinSections:               r.pinSections,
@@ -751,10 +796,12 @@ func (r *hubRuntime) buildWeb(appwireTrace *appserver.WebSocketTrace, localHostN
 		HubID:                     r.sessionToolsHubID,
 		MessageSearch:             r.messageSearch,
 		Spawner:                   r.spawner,
+		AvailabilityProbe:         r.spawner.ProviderAvailabilitySupported,
 		APILogDefault:             cfg.APILog,
 		DeletionStore:             r.deletionStore,
 		ResumeLocks:               r.resumeLocks,
 		PastPerPage:               cfg.PastResultsPerPage,
+		NavigationCacheBytes:      cfg.NavigationCacheBytes,
 		StateDir:                  r.stateDir,
 		CredsStore:                r.credsStore,
 		Registry:                  r.hubReg,
@@ -763,7 +810,7 @@ func (r *hubRuntime) buildWeb(appwireTrace *appserver.WebSocketTrace, localHostN
 		NoUserLayer:               r.noUserLayer,
 		PokeAttention:             r.pokeAttention,
 		ScratchReconcile:          r.scratchReconcile.Kick,
-		ReapSessionJobs:           agent.ReapSessionBackgroundJobs,
+		ReapSessionJobs:           reapSessionJobs,
 		Inputs:                    r.inputs,
 		RemoteThreadCache:         r.remoteCache,
 		RemoteHosts:               r.hostEntries,
@@ -891,7 +938,10 @@ func (r *hubRuntime) wireNavigationInvalidation(web *WebServer) {
 		reconcileSessionTools(web.sources)
 		r.maintainLiveSessions()
 	})
-	r.archive.SetOnChange(func() { bump(); web.navigation.Invalidate(navigationChangeHint{AllLoadedProjects: true}) })
+	r.archive.SetOnChange(func(key hubcore.ArchiveKey) {
+		bump()
+		web.navigation.Invalidate(navigationChangeHint{AllLoadedProjects: key.Kind != "session" || !web.navigation.hasSessionProject(key.ID)})
+	})
 	r.favorite.SetOnChange(func() { bump(); web.navigation.Invalidate(navigationChangeHint{AllLoadedProjects: true}) })
 	r.remoteCache.SetOnChange(func() {
 		bump()
@@ -1059,6 +1109,11 @@ func (r *hubRuntime) startBackground(web *WebServer) (context.Context, func()) {
 	// existing and resumable sessions. `evener plugin gc`, also run once here,
 	// cleans unused marketplace clones without reclaiming published packages.
 	startHubPluginMaintenance(ctx, cfg, web, goBackground)
+	goBackground(func() {
+		if err := htmlapps.Collect(ctx, r.stateGlob); err != nil && ctx.Err() == nil {
+			r.logf("html-apps collection: %v", err)
+		}
+	})
 	// Remote-thread cache refresher: refreshRemoteThreadSnapshot (web_api_tree.go)
 	// walks every configured remote source's ListThreads, a synchronous
 	// network hop that used to run inline on every navigation read. Move it
@@ -1070,6 +1125,10 @@ func (r *hubRuntime) startBackground(web *WebServer) (context.Context, func()) {
 	// web.hostManage loaded its records during buildWeb, so the remnant fence
 	// is bound before selection reads it.
 	startStartupHostReconnect(r, web)
+	// Scheduled-jobs loop: single goroutine started at boot (reconciles on its
+	// first pass) after startup host reconnect begins so configured remote peers
+	// are already reconnecting, and stopped cleanly on shutdown via background.Wait().
+	startScheduleLoop(ctx, web, goBackground)
 	// Live-model prefetch: fetch every instance's /models listing into the
 	// held registry once at startup, so the Providers sheet reads cached
 	// inventory instead of fetching on open. Once only: the hub never polls

@@ -623,6 +623,48 @@ func TestResolvePluginAgentRef(t *testing.T) {
 	}
 }
 
+func TestResolvePluginAgentRefUsesHubOffSessionInstance(t *testing.T) {
+	t.Parallel()
+	r, err := registry.Load(
+		registry.WithOffline(true), registry.WithoutCache(), registry.WithNoUserLayer(),
+		registry.WithStateRoot(t.TempDir()),
+		registry.WithEnv(func(string) (string, bool) { return "", false }),
+		registry.WithInstances(map[string]registry.Provider{
+			"alpha": {Base: "openai", APIKey: "k", Models: modelRows("shared-model")},
+			"work":  {Base: "openai", APIKey: "k", Disabled: new(true), Models: modelRows("shared-model")},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	base := namedInstanceProfile("work", "openai", "shared-model")
+	ref, reason := resolvePluginAgentRef(r, base, "shared-model")
+	if ref != "shared-model" || reason != "" {
+		t.Fatalf("hub-off session's plugin model = (%q, %q), want its own shared-model", ref, reason)
+	}
+}
+
+func TestResolvePluginAgentRefUsesHubOffSessionInstanceNamespacedID(t *testing.T) {
+	t.Parallel()
+	const namespaced = "anthropic/claude-opus-5"
+	r, err := registry.Load(
+		registry.WithOffline(true), registry.WithoutCache(), registry.WithNoUserLayer(),
+		registry.WithStateRoot(t.TempDir()),
+		registry.WithEnv(func(string) (string, bool) { return "", false }),
+		registry.WithInstances(map[string]registry.Provider{
+			"openrouter": {Base: "openai", APIKey: "k", Disabled: new(true), Models: modelRows(namespaced)},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	base := namedInstanceProfile("openrouter", "openai", namespaced)
+	ref, reason := resolvePluginAgentRef(r, base, namespaced)
+	if ref != namespaced || reason != "" {
+		t.Fatalf("hub-off session's namespaced plugin model = (%q, %q), want its own %q", ref, reason, namespaced)
+	}
+}
+
 func TestSelectSubagentModel_AllowanceGuardPrecedesEnumeration(t *testing.T) {
 	t.Parallel()
 

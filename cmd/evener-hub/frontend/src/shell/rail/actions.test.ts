@@ -2,6 +2,7 @@
 
 import { type SessionDeleteResponse, WireError } from "@evener/appwire-client";
 import { keyID } from "@evener/appwire-client/state/navigation";
+import { currentRead } from "@evener/appwire-client/testing/currentTranscript";
 import { deferred } from "@evener/appwire-client/testing/deferred";
 import { FakeClient } from "@evener/appwire-client/testing/fakeClient";
 import { capability, completeSession, manifest, wireSnapshot } from "@evener/appwire-client/testing/navigation";
@@ -12,7 +13,11 @@ import { setCacheChannelFactoryForTests } from "../../stores/cacheLifetime";
 import { connectionStore, resetConnectionStoreForTests } from "../../stores/connection";
 import { IndexedDBTranscriptCachePort } from "../../stores/indexedDBTranscriptCache";
 import { navigationStore } from "../../stores/navigation/store";
-import { setTranscriptCachePortForTests } from "../../stores/outlineTranscriptSync";
+import {
+  setTranscriptCachePortForTests,
+  settleOutlineWritesForTests,
+  transcriptCacheHubScope,
+} from "../../stores/outlineTranscriptSync";
 import { holdNextTransaction } from "../../stores/testing/stalledIndexedDB";
 import { resetThreadsStoreForTests, threadsStore } from "../../stores/threads";
 import {
@@ -316,6 +321,20 @@ describe("deleteSession", () => {
     expect(client.calls).toEqual([{ method: "evener/session/delete", params: { ref: "local:abc" } }]);
   });
 
+  test("sends the explicit tree-delete flag only after the tree confirmation", async () => {
+    const client = new FakeClient();
+    client.on("evener/session/delete", () => ({
+      deleted: ["abc"],
+      skipped: [],
+      navigation: { generation_id: "generation-3", targets: [] },
+    }));
+
+    await deleteSession(client, "local:abc", { includeChildren: true });
+    expect(client.calls).toEqual([
+      { method: "evener/session/delete", params: { ref: "local:abc", includeChildren: true } },
+    ]);
+  });
+
   test("a refused delete (live or reserved target) resolves with the session in skipped, not an error", async () => {
     const client = new FakeClient();
     client.on("evener/session/delete", () => ({
@@ -342,8 +361,8 @@ describe("delete response fences", () => {
   test.each(["session", "project"])(
     "%s deletion blocks an in-flight hydrate while navigation is pending",
     async (kind) => {
-      // Keep the real cache lookup's deadline still while its IndexedDB completion
-      // is held. The transport and browser event gates determine the ordering.
+      // Let the hub read start after the cache grace period, then hold both
+      // completions until the deletion response has fenced the ref.
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const adapter = new IndexedDBTranscriptCachePort({
         indexedDB: new IDBFactory(),
@@ -351,11 +370,9 @@ describe("delete response fences", () => {
         databaseName: `actions-${crypto.randomUUID()}`,
       });
       setTranscriptCachePortForTests(adapter);
-      // The v5 cached-open lookup reads both fences, the ref row, the metadata
-      // and the session rows in one readwrite transaction.
       const lookup = holdNextTransaction(
         ["cacheState", "refGenerations", "sessionRefs", "sessionMeta", "outlineItems", "turns"],
-        "readwrite",
+        "readonly",
       );
       const postMessage = vi.fn();
       setCacheChannelFactoryForTests(
@@ -371,40 +388,13 @@ describe("delete response fences", () => {
       const deletionResponse = deferred<SessionDeleteResponse>();
       client.on("evener/session/delete", () => deletionResponse.promise);
       client.on("evener/project/delete", () => deletionResponse.promise);
-      client.on("thread/read", () => ({
-        thread: {
-          id: "gone",
-          sessionId: "gone",
-          preview: "Stale session",
-          ephemeral: false,
-          modelProvider: "test",
-          createdAt: 1,
-          updatedAt: 1,
-          status: { type: "notLoaded" },
-          cwd: "/w/p",
-          cliVersion: "test",
-          source: "evener",
-          evener: {
-            ref: "local:gone",
-            queue: { revision: 0 },
-            capabilities: {
-              send: false,
-              steer: false,
-              interrupt: false,
-              compact: false,
-              clear: false,
-              forkFromTurn: false,
-              shutdown: false,
-              changeModel: false,
-              changeVisionModel: false,
-              queue: false,
-              goal: false,
-              sharedNotes: false,
-              rename: false,
-            },
-          },
-        },
-      }));
+      const readStarted = deferred<void>();
+      const finishRead = deferred<void>();
+      client.on("thread/read", async (params) => {
+        readStarted.resolve();
+        await finishRead.promise;
+        return { ...currentRead("local:gone"), requestGeneration: params.requestGeneration };
+      });
       connectionStore.getState().connect(client);
       const hydration = threadsStore.getState().ensureThread("local:gone");
       const navigationStarted = deferred<void>();
@@ -419,19 +409,24 @@ describe("delete response fences", () => {
       })();
       try {
         await lookup.reached;
+        await vi.advanceTimersByTimeAsync(50);
+        await readStarted.promise;
         expect(threadsStore.getState().deletedRefs.size).toBe(0);
         expect(postMessage).not.toHaveBeenCalled();
 
         deletionResponse.resolve(response);
         await navigationStarted.promise;
         lookup.release();
+        finishRead.resolve();
         await hydration;
+        await settleOutlineWritesForTests();
 
         expect(navigationFinished).toBe(false);
         // The deletion fence admits no cached or read snapshot for the ref; the
         // owned ref keeps only its empty shell until the pane releases it.
         expect(threadsStore.getState().threads.get("local:gone")?.history).toBeUndefined();
-        expect(client.calls.filter((call) => call.method === "thread/read")).toEqual([]);
+        expect(client.calls.filter((call) => call.method === "thread/read")).toHaveLength(1);
+        expect(await adapter.count(transcriptCacheHubScope())).toBe(0);
         expect([...threadsStore.getState().deletedRefs]).toEqual(["local:gone", "local:also-gone"]);
         expect(postMessage).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ kind: "deletion", refs: ["local:gone", "local:also-gone"] }),
@@ -443,6 +438,7 @@ describe("delete response fences", () => {
       } finally {
         deletionResponse.resolve(response);
         lookup.release();
+        finishRead.resolve();
         navigation.resolve();
         await Promise.all([caller, hydration]);
         adapter.close();
@@ -582,6 +578,138 @@ describe("source-qualified project mutations", () => {
     expect(client.calls).toEqual([
       { method: "evener/project/delete", params: { key: "p", workingDir: "/local/proj" } },
     ]);
+  });
+});
+
+describe("coalesced project member mutations", () => {
+  const response = { ok: true as const, navigation: { generation_id: "g1", targets: [] } };
+
+  test("a coalesced project favorite addresses every member key under its own source", async () => {
+    const client = new FakeClient();
+    client.on("evener/favorite/set", () => response);
+
+    const result = await setFavorite(
+      client,
+      "project",
+      "synthetic-key",
+      true,
+      ["local", "host-a", "host-b"],
+      { favoritedBefore: false },
+      [
+        { key: "local-project", source: "local" },
+        { key: "host-a-project", source: "host-a" },
+        { key: "host-b-project", source: "host-b" },
+      ],
+    );
+
+    expect(result.favorite).toBe(true);
+    expect(result.failedSources).toEqual([]);
+    expect(client.calls.map((call) => call.params)).toEqual([
+      { kind: "project", id: "local-project", favorited: true },
+      { kind: "project", id: "host-a-project", favorited: true, source: "host-a" },
+      { kind: "project", id: "host-b-project", favorited: true, source: "host-b" },
+    ]);
+  });
+
+  test("a coalesced project archive uses member keys and sends the local working_dir only on the local member", async () => {
+    const client = new FakeClient();
+    client.on("evener/archive/set", () => response);
+    connectionStore.getState().connect(client);
+
+    await setArchived(
+      "project",
+      "synthetic-key",
+      true,
+      "/project/fallback",
+      ["local", "host-a"],
+      [
+        { key: "local-project", source: "local", working_dir: "/local/repo" },
+        { key: "host-a-project", source: "host-a", working_dir: "/host/a/repo" },
+      ],
+    );
+
+    expect(client.calls.map((call) => call.params)).toEqual([
+      { kind: "project", id: "local-project", archived: true, workingDir: "/local/repo" },
+      { kind: "project", id: "host-a-project", archived: true, source: "host-a" },
+    ]);
+  });
+
+  test("a coalesced project archive falls back to the project working_dir when the local member has none", async () => {
+    const client = new FakeClient();
+    client.on("evener/archive/set", () => response);
+    connectionStore.getState().connect(client);
+
+    await setArchived(
+      "project",
+      "synthetic-key",
+      false,
+      "/project/fallback",
+      ["local", "host-a"],
+      [
+        { key: "local-project", source: "local" },
+        { key: "host-a-project", source: "host-a", working_dir: "/host/a/repo" },
+      ],
+    );
+
+    expect(client.calls.map((call) => call.params)).toEqual([
+      { kind: "project", id: "local-project", archived: false, workingDir: "/project/fallback" },
+      { kind: "project", id: "host-a-project", archived: false, source: "host-a" },
+    ]);
+  });
+
+  test("a coalesced favorite clear that misses one member keeps the presented favorite", async () => {
+    const client = new FakeClient();
+    client.on("evener/favorite/set", (params) => {
+      if (params.id === "host-a-project") throw new Error("host-a favorite store unreachable");
+      return response;
+    });
+
+    const result = await setFavorite(
+      client,
+      "project",
+      "synthetic-key",
+      false,
+      ["local", "host-a"],
+      { favoritedBefore: true },
+      [
+        { key: "local-project", source: "local" },
+        { key: "host-a-project", source: "host-a" },
+      ],
+    );
+
+    expect(result.favorite).toBe(true);
+    expect(result.failedSources).toEqual(["host-a"]);
+    expect(client.calls.map((call) => call.params)).toEqual([
+      { kind: "project", id: "local-project", favorited: false },
+      { kind: "project", id: "host-a-project", favorited: false, source: "host-a" },
+    ]);
+  });
+
+  test("failed member source names deduplicate in first-failure order", async () => {
+    const client = new FakeClient();
+    client.on("evener/favorite/set", (params) => {
+      if (params.id === "local-project") return response;
+      throw new Error("member favorite store unreachable");
+    });
+
+    const result = await setFavorite(
+      client,
+      "project",
+      "synthetic-key",
+      true,
+      ["local", "host-a", "host-b"],
+      { favoritedBefore: false },
+      [
+        { key: "local-project", source: "local" },
+        { key: "host-a-first", source: "host-a" },
+        { key: "host-b-first", source: "host-b" },
+        { key: "host-a-second", source: "host-a" },
+      ],
+    );
+
+    expect(result.favorite).toBe(true);
+    expect(result.failedSources).toEqual(["host-a", "host-b"]);
+    expect(client.calls).toHaveLength(4);
   });
 });
 

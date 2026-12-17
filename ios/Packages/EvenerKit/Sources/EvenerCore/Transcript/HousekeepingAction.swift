@@ -1,15 +1,14 @@
 import AppWireTypes
 import Foundation
 
-public enum HousekeepingAction: Hashable, Sendable {
+public enum HousekeepingAction: CaseIterable, Hashable, Sendable {
     case updateNote, clearNote, readNotes, addLink, removeLink, updateGoal, completeGoal, blockGoal, unchangedGoal
     case compact, clearCompactionNote, listModels, listMoreModels, checkRecords, report
 
     init?(_ item: ItemModel, args: [String: JSONValue]) {
         switch item.toolName {
         case "notes_agent_set":
-            let stored = item.raw?["agentNote"]?.stringValue ?? args.string("note")
-            self = item.error == nil && !hasItemFailure(item) && stored?.trimmed == "" ? .clearNote : .updateNote
+            self = HousekeepingEvidence(item, arguments: args)?.change == .note(nil) ? .clearNote : .updateNote
         case "notes_read": self = .readNotes
         case "urls_add": self = .addLink
         case "urls_remove": self = .removeLink

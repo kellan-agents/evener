@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +91,13 @@ const modelSwitchEnumerationTimeout = 8 * time.Second
 // selection) runs on an already-existing session, so sessionID is always that
 // session's own id.
 func resolveModelSwitchTarget(client *llm.Client, profile *provider.Profile, sessionID string, timeout llm.AdapterTimeout, primedInstance string, primed *llm.ModelListing) (resolved *provider.Profile, listedInstance string, listing *llm.ModelListing, err error) {
+	return resolveModelSwitchTargetContext(context.Background(), client, profile, sessionID, timeout, primedInstance, primed)
+}
+
+func resolveModelSwitchTargetContext(parentCtx context.Context, client *llm.Client, profile *provider.Profile, sessionID string, timeout llm.AdapterTimeout, primedInstance string, primed *llm.ModelListing) (resolved *provider.Profile, listedInstance string, listing *llm.ModelListing, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if err := validateVertexInteractionsModel(client, profile); err != nil {
 		return profile, "", nil, err
 	}
@@ -110,7 +117,7 @@ func resolveModelSwitchTarget(client *llm.Client, profile *provider.Profile, ses
 		}
 		return profile, primedInstance, primed, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), modelSwitchEnumerationTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, modelSwitchEnumerationTimeout)
 	defer cancel()
 	ctx = llm.WithModelListingTimeout(ctx, timeout)
 	if sessionID != "" {
@@ -118,6 +125,9 @@ func resolveModelSwitchTarget(client *llm.Client, profile *provider.Profile, ses
 	}
 	filled, enumeration := fillLiveModelMetadata(ctx, client, profile)
 	if enumeration.err != nil {
+		if parentCtx.Err() != nil {
+			return filled, "", nil, parentCtx.Err()
+		}
 		if err := validateVertexInteractionsModel(client, filled); err != nil {
 			return filled, "", nil, err
 		}
@@ -208,15 +218,23 @@ func googleMigrationTargetError(client *llm.Client, reg *registry.Registry, targ
 	if client.ServesOverride(targetProvider) {
 		return nil
 	}
+	var cause error
 	if strings.EqualFold(targetProvider, "google-vertex-express") && (reg == nil || !reg.HasInstance("google-vertex-express")) {
-		return fmt.Errorf("provider %q is retired", targetProvider)
-	}
-	if reg != nil {
+		cause = fmt.Errorf("provider %q is retired", targetProvider)
+	} else if reg != nil {
 		if res, err := reg.ResolveInstanceModelFacts(targetProvider, targetModel); err == nil {
-			return validateVertexInteractionsResolved(res, targetModel, targetProvider)
+			cause = validateVertexInteractionsResolved(res, targetModel, targetProvider)
 		}
 	}
-	return nil
+	if cause == nil {
+		return nil
+	}
+	return &llm.ModelNotAvailableError{
+		Instance:     targetProvider,
+		Model:        targetModel,
+		Alternatives: client.AlternativeInstancesForModel(targetModel, targetProvider),
+		Cause:        cause,
+	}
 }
 
 // googleMigrationCheapModelError checks a persisted SessionMeta.CheapModel
@@ -289,7 +307,7 @@ func cappedModelIDs(models []registry.Resolved) []string {
 		seen[row.ModelID] = true
 		ids = append(ids, row.ModelID)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	if len(ids) == 0 {
 		return nil
 	}

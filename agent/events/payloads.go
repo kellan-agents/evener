@@ -48,12 +48,20 @@ type SessionStartData struct {
 	CurrentWork             *CurrentWorkSeedData `json:"current_work,omitempty"`
 	TaskStoreOwnerSessionID string               `json:"task_store_owner_session_id,omitempty"`
 	LatestExecutionTurnID   string               `json:"latest_execution_turn_id,omitempty"`
+	// ACPHarness names the foreign ACP harness that owns this session. It is
+	// set only for a hosted ACP child, whose row is not a native profile.
+	ACPHarness string `json:"acp_harness,omitempty"`
 	// Sandbox and SandboxNet are the sandbox request the session started
 	// under, as its configuration persists it: the mode name (empty is off)
 	// and the network decision (nil is the default, on). A subagent's thread
 	// reports them as its access (S15).
 	Sandbox    string `json:"sandbox,omitempty"`
 	SandboxNet *bool  `json:"sandbox_net,omitempty"`
+	// Tools is a subagent's registered tool inventory at session start. Root
+	// sessions read their inventory from the envelope, so only subagents carry
+	// it here; the descendant's event-shaped thread projection has no other
+	// source. Empty for sessions whose event predates the field.
+	Tools []appwire.EvenerToolInfo `json:"tools,omitempty"`
 	// TaskPublicationEpoch identifies the process-local TaskStore incarnation;
 	// TaskPublicationRevision orders its snapshots. Both are in-process routing
 	// metadata and never enter event JSON.
@@ -415,6 +423,8 @@ type SandboxEscalationRequestedData struct {
 	Command       string `json:"command,omitempty"`
 	OutputSoFar   string `json:"output_so_far,omitempty"`
 	PartiallyRan  bool   `json:"partially_ran,omitempty"`
+	OuterCallID   string `json:"outer_call_id,omitempty"`
+	InnerCallID   string `json:"inner_call_id,omitempty"`
 }
 
 // SandboxEscalationResolvedData is the payload for an
@@ -1030,6 +1040,12 @@ type PluginLoadedData struct {
 	ManifestPath string `json:"manifest_path,omitempty"`
 }
 
+// ToolInventoryData is the payload for an EventToolInventoryChanged event.
+// Tools is the session's complete registered inventory after the change.
+type ToolInventoryData struct {
+	Tools []appwire.EvenerToolInfo `json:"tools,omitempty"`
+}
+
 // HookStartData is the payload for an EventHookStart event.
 type HookStartData struct {
 	Event      string `json:"event"`
@@ -1173,4 +1189,38 @@ type TurnStartedData struct {
 	// nothing shown (kata 2f41): worse than the absent buttons an unnameable
 	// turn already gets.
 	TurnID string `json:"turn_id,omitempty"`
+	// GoalResume marks a silent goal resumption: this process's drain decision,
+	// not a turn property.
+	GoalResume bool `json:"-"`
+}
+
+// SubLMUsageData is the payload for an EventSubLMUsage event. It reports billed
+// token usage from one single-shot sub-LM completion (including schema-validation
+// failures where provider tokens were spent).
+type SubLMUsageData struct {
+	QueryID        string    `json:"query_id,omitempty"`
+	AttemptGroupID string    `json:"attempt_group_id,omitempty"`
+	CellID         string    `json:"cell_id,omitempty"`
+	OuterCallID    string    `json:"outer_call_id,omitempty"`
+	RequestedRoute string    `json:"requested_route,omitempty"`
+	ActualRoute    string    `json:"actual_route,omitempty"`
+	Usage          llm.Usage `json:"usage"`
+	DurationMS     int64     `json:"duration_ms,omitempty"`
+	Status         string    `json:"status,omitempty"`
+}
+
+// CodeCallActivityData is the payload for an EventCodeCallActivity event. It
+// reports live activity inside a run_code cell.
+type CodeCallActivityData struct {
+	OuterCallID    string `json:"outer_call_id,omitempty"`
+	InnerCallID    string `json:"inner_call_id,omitempty"`
+	CellID         string `json:"cell_id,omitempty"`
+	Kind           string `json:"kind"` // "tool" | "llm" | "phase" | "log"
+	Name           string `json:"name,omitempty"`
+	Intent         string `json:"intent,omitempty"`
+	Phase          string `json:"phase,omitempty"`
+	Status         string `json:"status,omitempty"` // "started" | "completed" | "error"
+	DurationMS     int64  `json:"duration_ms,omitempty"`
+	Error          string `json:"error,omitempty"`
+	LaunchedHandle string `json:"launched_handle,omitempty"`
 }

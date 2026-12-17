@@ -4,9 +4,9 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The composer: the "+" menu, the glass capsule holding the draft's
-/// attachments and text, and the action at its trailing edge, which is
-/// whatever the send gate says it is.
+/// One glass capsule holds the "+" menu, the draft's attachments and text,
+/// the model and effort while the composer is active, and the trailing action
+/// chosen by the send gate.
 ///
 /// The draft is the store's. The field edits it in place, so every keystroke
 /// is saved and the draft is there again after a fold, a rotation, another
@@ -24,8 +24,10 @@ struct ComposerBar: View {
     /// What the composer could not do, said once above it.
     @State private var problem: ComposerProblem?
     @State private var focused = false
+    @State private var selection: TextSelection?
     @State private var invoked: SessionCommand?
     @State private var invocationDraft: ComposerDraft?
+    @State private var restoreFocusAfterPicker = false
     @State private var submissionError: String?
 
     var body: some View {
@@ -41,27 +43,35 @@ struct ComposerBar: View {
             } else {
                 ComposerNotice(scope: scope, problem: problem)
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            ComposerCapsule(stacksField: isComposing) {
                 AddMenu(count: scope.composer.draft.attachments.count, acceptsFiles: scope.thread.model?.capabilities.fileInput == true,
-                        preparing: preparing, stage: stage, pasteText: appendPastedText) { prefix in
-                    let text = scope.composer.draft.text
-                    let space = text.last.map { $0.isWhitespace ? "" : " " } ?? ""
-                    do { try scope.composer.setText(text + space + prefix); focused = true }
-                    catch { problem = .draftNotSaved }
+                        acceptsAttachments: scope.thread.model?.hasForeignHarness != true,
+                        preparing: preparing, stage: stage, pasteText: appendPastedText)
+                .disabled(scope.composer.readIssue != nil)
+            } field: {
+                VStack(alignment: .leading, spacing: 8) {
+                    AttachmentChips(composer: scope.composer, preparing: preparing)
+                    ComposerField(scope: scope, preparing: preparing > 0, focused: $focused,
+                                  selection: $selection, problem: $problem, send: send)
                 }
                 .disabled(scope.composer.readIssue != nil)
-                ComposerCapsule {
-                    VStack(alignment: .leading, spacing: 8) {
-                        AttachmentChips(composer: scope.composer, preparing: preparing)
-                        ComposerField(scope: scope, preparing: preparing > 0, focused: $focused, problem: $problem, send: send)
-                    }
-                    .disabled(scope.composer.readIssue != nil)
-                } action: {
-                    ComposerActionButtons(scope: scope, preparing: preparing > 0, problem: $problem, send: send)
+            } action: {
+                ComposerActionButtons(scope: scope, preparing: preparing > 0, problem: $problem, send: send)
+            } footer: {
+                if showsModelEffort {
+                    ComposerModelEffort(scope: scope, open: openPicker)
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("dock.composer")
         }
-        .sheet(item: $invoked) { command in
+        .sheet(item: $invoked, onDismiss: {
+            if restoreFocusAfterPicker {
+                restoreFocusAfterPicker = false
+                focused = true
+            }
+            invocationDraft = nil
+        }) { command in
             SessionCommandSheet(command: command, scope: scope) {
                 if let invocationDraft, scope.composer.draft == invocationDraft {
                     try scope.composer.setText("")
@@ -71,6 +81,20 @@ struct ComposerBar: View {
         .alert("Couldn’t submit", isPresented: Binding(
             get: { submissionError != nil }, set: { if !$0 { submissionError = nil } })
         ) { Button("OK") {} } message: { Text(verbatim: submissionError ?? "") }
+    }
+
+    private var isComposing: Bool {
+        focused || !scope.composer.draft.isEmpty || invoked != nil
+    }
+
+    private var showsModelEffort: Bool {
+        isComposing && ComposerModelEffort.hasIndicator(scope: scope)
+    }
+
+    private func openPicker(_ command: SessionCommand) {
+        restoreFocusAfterPicker = focused
+        invocationDraft = nil
+        invoked = command
     }
 
     private func storageMessage(_ issue: SavedWorkReadIssue, draft: Bool) -> LocalizedStringResource {
@@ -124,8 +148,24 @@ struct ComposerBar: View {
                 do {
                     // The store checks the count and the sizes, and says
                     // which limit a pick breaks.
-                    try composer.addAttachment(
-                        kind: prepared.kind, mediaType: prepared.mediaType, data: prepared.data, name: prepared.name)
+                    let text = composer.draft.text
+                    let range: Range<String.Index>
+                    if let selection, case .selection(let chosen) = selection.indices,
+                       chosen.lowerBound >= text.startIndex, chosen.upperBound <= text.endIndex,
+                       Range(NSRange(chosen, in: text), in: text) != nil {
+                        range = chosen
+                    } else {
+                        range = text.endIndex..<text.endIndex
+                    }
+                    let item = try composer.addAttachment(kind: prepared.kind, mediaType: prepared.mediaType,
+                                                          data: prepared.data, name: prepared.name, insertingAt: range)
+                    let updated = composer.draft.text
+                    if let anchor = composer.draft.attachmentAnchors.first(where: { $0.marker == item.marker }),
+                       let inserted = anchor.range(in: updated, attachment: item) {
+                        let end = inserted.upperBound
+                        let caret = end != updated.endIndex && updated[end].isWhitespace ? updated.index(after: end) : end
+                        selection = TextSelection(insertionPoint: caret)
+                    }
                 } catch ComposerSubmitError.attachments(let rejection) {
                     problem = .attachment(rejection, prepared.kind)
                 } catch {
@@ -150,8 +190,6 @@ enum ComposerProblem: Hashable {
     case attachment(AttachmentRejection, AttachmentKind)
     case unreadable(AttachmentKind)
     case draftNotSaved
-    /// The thread has not been read yet, so there is nothing to send to.
-    case notReady
 }
 
 // MARK: The "+" menu
@@ -160,10 +198,12 @@ enum ComposerProblem: Hashable {
 struct AddMenu: View {
     let count: Int
     let acceptsFiles: Bool
+    /// Whether anything may be attached at all: an installed harness takes
+    /// text only, so its photo, camera and file actions are not offered.
+    let acceptsAttachments: Bool
     let preparing: Int
     let stage: ([AttachmentSource]) -> Void
     let pasteText: (String) -> Void
-    var insert: ((String) -> Void)? = nil
 
     @State private var picking: Picker?
     @State private var photos: [PhotosPickerItem] = []
@@ -175,33 +215,30 @@ struct AddMenu: View {
     var body: some View {
         let room = AttachmentLimits.maxAttachments - count - preparing
         Menu {
-            if let insert {
-                Button { insert("/") } label: { Label("Commands and skills", systemImage: "command") }
-                Button { insert("@") } label: { Label("Mention a project file", systemImage: "at") }
-                Divider()
-            }
             // A full draft says why its attachment items are dimmed.
             if room <= 0 {
                 Text(
                     "A message carries up to \(AttachmentLimits.maxAttachments) attachments",
                     comment: "Line in the composer's add menu once the draft holds as many attachments as a message can.")
             }
-            item("dock.add.photos", "photo.on.rectangle", Text("Photo Library", comment: "Item of the composer's add menu.")) {
-                picking = .photos
-            }
-            .disabled(room <= 0)
-            // A device with no camera has none to offer.
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                item("dock.add.camera", "camera", Text("Camera", comment: "Item of the composer's add menu.")) {
-                    picking = .camera
+            if acceptsAttachments {
+                item("dock.add.photos", "photo.on.rectangle", Text("Photo Library", comment: "Item of the composer's add menu.")) {
+                    picking = .photos
                 }
                 .disabled(room <= 0)
+                // A device with no camera has none to offer.
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    item("dock.add.camera", "camera", Text("Camera", comment: "Item of the composer's add menu.")) {
+                        picking = .camera
+                    }
+                    .disabled(room <= 0)
+                }
+                item("dock.add.files", "folder", Text("Files", comment: "Item of the composer's add menu.")) {
+                    picking = .files
+                }
+                .disabled(room <= 0 || !acceptsFiles)
+                Divider()
             }
-            item("dock.add.files", "folder", Text("Files", comment: "Item of the composer's add menu.")) {
-                picking = .files
-            }
-            .disabled(room <= 0 || !acceptsFiles)
-            Divider()
             item(
                 "dock.add.paste", "doc.on.clipboard",
                 Text("Paste", comment: "Item of the composer's add menu: paste an image or text."), action: paste)
@@ -214,7 +251,6 @@ struct AddMenu: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Circle())
         // A round control keeps its size at every text size, as the
         // design system's round buttons do; a long press shows it large.
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -247,7 +283,7 @@ struct AddMenu: View {
         let pasteboard = UIPasteboard.general
         // hasStrings also succeeds for a URL, and string then returns only the first address.
         let offersText = pasteboard.types.contains { UTType($0)?.conforms(to: .plainText) == true }
-        if pasteboard.hasImages, let images = pasteboard.images, !images.isEmpty {
+        if acceptsAttachments, pasteboard.hasImages, let images = pasteboard.images, !images.isEmpty {
             stage(images.map { .image($0, name: nil) })
         } else if (offersText || !pasteboard.hasURLs), let text = pasteboard.string, !text.isEmpty {
             pasteText(text)
@@ -280,7 +316,7 @@ struct AddMenu: View {
 private struct AddLabel: View {
     var body: some View {
         Label {
-            Text("Add", comment: "The composer's add button: attach a photo or a file, or paste.")
+            Text("Add to message", comment: "The composer's add button for attachments and paste.")
         } icon: {
             Image(systemName: "plus")
         }
@@ -296,6 +332,7 @@ private struct ComposerField: View {
     let scope: SessionScope
     let preparing: Bool
     var focused: Binding<Bool>
+    @Binding var selection: TextSelection?
     @Binding var problem: ComposerProblem?
     let send: () -> Void
 
@@ -305,7 +342,7 @@ private struct ComposerField: View {
             scope: scope, decision: actions.sendDecision.action,
             sends: actions.send.isAvailable && !preparing && !scope.runningComposerCommand,
             steers: actions.steer.isAvailable && !preparing && !scope.runningComposerCommand,
-            focused: focused, problem: $problem, send: send)
+            focused: focused, selection: $selection, problem: $problem, send: send)
     }
 }
 
@@ -319,32 +356,39 @@ private struct DraftField: View {
     let sends: Bool
     let steers: Bool
     var focused: Binding<Bool>
+    @Binding var selection: TextSelection?
     @Binding var problem: ComposerProblem?
     let send: () -> Void
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.quoteFocus) private var quoteFocus
-    @State private var selection: TextSelection?
-    @State private var command: SessionCommand?
 
     var body: some View {
-        CompletionStrip(target: .session(scope), selection: $selection, focused: focused.wrappedValue, problem: $problem, command: $command)
+        CompletionStrip(target: .session(scope), selection: $selection, focused: focused.wrappedValue, problem: $problem)
         ComposerTextView(
-            text: Binding(
-                get: { composer.draft.text },
-                set: { text in
+            text: { composer.draft.text },
+            didEdit: { text, range in
                     guard text != composer.draft.text else { return }
                     do {
-                        try composer.setText(text)
+                        try composer.setText(text, replacing: range)
                         // A line about the draft as it was has been read
                         // once the person types on.
                         problem = nil
                     } catch {
                         problem = .draftNotSaved
                     }
-                }),
-            selection: $selection, focused: focused, lines: mostLines, enterToSend: app.settings.enterToSend,
+                },
+            selection: $selection, focused: focused, mentions: { composer.draft.mentions },
+            attachmentRanges: {
+                let draft = composer.draft
+                return draft.attachmentAnchors.compactMap { anchor in
+                    guard let item = draft.attachments.first(where: { $0.marker == anchor.marker }),
+                          let range = anchor.range(in: draft.text, attachment: item) else { return nil }
+                    return NSRange(range, in: draft.text)
+                }
+            },
+            lines: mostLines, enterToSend: app.settings.enterToSend,
             send: { if sends { send() } },
             steer: { if steers { ComposerSubmission(problem: $problem).run { try composer.steer() } } })
         .overlay(alignment: .topLeading) {
@@ -355,13 +399,14 @@ private struct DraftField: View {
         }
         .shortcutCommands([.composer: { focused.wrappedValue = true }])
         .focusedValue(\.evenerDraftHasText, !composer.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        .onChange(of: quoteFocus) {
+        .onChange(of: quoteFocus.wrappedValue, initial: true) {
+            guard quoteFocus.wrappedValue else { return }
             selection = TextSelection(insertionPoint: composer.draft.text.endIndex)
             focused.wrappedValue = true
             problem = nil
+            quoteFocus.wrappedValue = false
         }
         .accessibilityLabel(ComposerWords.placeholder(decision))
-        .sheet(item: $command) { SessionCommandSheet(command: $0, scope: scope) }
     }
 
     /// The capsule grows to this many lines and then scrolls: fewer where
@@ -430,15 +475,30 @@ private struct ComposerSubmission {
             return true
         } catch ComposerSubmitError.attachments(let rejection) {
             problem = .attachment(rejection, .file)
-        } catch ComposerSubmitError.threadUnknown {
-            problem = .notReady
-        } catch ComposerSubmitError.unavailable {
+        } catch ComposerSubmitError.unavailable, ComposerSubmitError.threadUnknown {
             // The gate changed between the frame and the press; the button
             // already shows what is on offer now.
         } catch {
             problem = .draftNotSaved
         }
         return false
+    }
+}
+
+/// Keeps interruption available while the composer is hidden, except where
+/// a pending approval's Deny is the way out and Stop would take room from
+/// the transcript.
+struct DockStop: View {
+    let scope: SessionScope
+    @State private var problem: ComposerProblem?
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if let problem { ComposerNotice(scope: scope, problem: problem) }
+            StopButton { ComposerSubmission(problem: $problem).run { try scope.composer.stop() } }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -525,21 +585,14 @@ private struct ComposerNotice: View {
         let kind = kind
         ZStack(alignment: .leading) {
             if let kind {
-                HStack(spacing: 8) {
-                    if case .loading = kind {
-                        ProgressView()
-                            .controlSize(.small)
-                            .accessibilityHidden(true)
-                    }
-                    Text(ComposerWords.notice(kind))
-                        .textStyle(.caption)
-                        .foregroundStyle(Theme.ink)
-                }
+                Text(ComposerWords.notice(kind))
+                .textStyle(.caption)
+                .foregroundStyle(Theme.ink)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier(isLoading(kind) ? "dock.loading" : "dock.notice")
+                .accessibilityIdentifier("dock.notice")
                 .padding(.bottom, ConversationDock.gap)
             }
         }
@@ -551,12 +604,16 @@ private struct ComposerNotice: View {
 
     private var kind: ComposerNoticeKind? {
         if let problem { return .problem(problem) }
+        // A saved foreign harness waits for the person's own Resume; the
+        // reconnect bar in the composer's place says so, and this line never
+        // calls the wait a recovery.
+        if scope.thread.model?.needsHarnessReconnect == true { return nil }
         let composer = scope.composer
-        if let delivery = composer.earlierCopyDelivery { return .earlierCopy(delivery) }
-        if scope.thread.model == nil {
-            return scope.thread.isReading ? .loading : nil
-        }
         let actions = composer.actions
+        // A Send dimmed until the session's read says how it can go says so,
+        // even over an earlier copy's line.
+        if actions.send == .unavailable(.gate(.awaitingRead)) { return .blocked(.awaitingRead) }
+        if let delivery = composer.earlierCopyDelivery { return .earlierCopy(delivery) }
         if case .unavailable(.unsupported(let input)) = actions.send { return .unsupported(input) }
         if case .unavailable(.gate(let reason)) = actions.send { return .blocked(reason) }
         // A session that can take nothing at all says so even to an empty
@@ -565,11 +622,6 @@ private struct ComposerNotice: View {
             return .blocked(actions.sendDecision.reason)
         }
         return nil
-    }
-
-    private func isLoading(_ kind: ComposerNoticeKind) -> Bool {
-        if case .loading = kind { return true }
-        return false
     }
 }
 

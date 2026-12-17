@@ -6,6 +6,30 @@ public enum SessionCommand: String, CaseIterable, Identifiable, Sendable {
     case model, effort = "reasoning-effort", goal, compact, clear, aside
 
     public var id: String { rawValue }
+    public var acceptsArgument: Bool {
+        switch self {
+        case .model, .effort, .goal: true
+        case .compact, .clear, .aside: false
+        }
+    }
+}
+
+extension ComposerDraft {
+    /// A built-in command consumes the draft itself, so the draft must hold
+    /// a leading slash without any separate input to deliver.
+    public var acceptsSessionCommand: Bool {
+        text.first == "/" && selections.isEmpty && attachments.isEmpty
+    }
+
+    /// The Evener session command the draft invokes, when it invokes one; a
+    /// live foreign harness takes the same text as its own prompt instead.
+    var sessionCommand: SessionCommand? {
+        let words = text.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard acceptsSessionCommand, let first = words.first,
+              let action = first == "/effort" ? .effort : SessionCommand(rawValue: String(first.dropFirst())),
+              words.count == 1 || action.acceptsArgument else { return nil }
+        return action
+    }
 }
 
 enum SessionCommandError: LocalizedError {
@@ -36,10 +60,9 @@ extension SessionScope {
     public func submitComposer() async throws -> SessionCommand? {
         let draft = composer.draft
         let words = draft.text.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-        guard draft.selections.isEmpty, draft.attachments.isEmpty,
-              draft.text.first == "/", let first = words.first,
-              let action = first == "/effort" ? .effort : SessionCommand(rawValue: String(first.dropFirst())),
-              words.count == 1 || [.model, .effort, .goal].contains(action) else {
+        // A live foreign harness takes slash-prefixed text as its own prompt;
+        // Evener session commands belong to native sessions.
+        guard thread.model?.hasForeignHarness != true, let action = draft.sessionCommand else {
             try composer.send()
             return nil
         }
@@ -78,7 +101,10 @@ extension SessionScope {
     }
 
     public func supports(_ command: SessionCommand) -> Bool {
-        guard let model = thread.model, context.session.isConnected, !model.retainedByParent else { return false }
+        // A live foreign harness runs its own commands; Evener session
+        // commands, and their completions, belong to native sessions.
+        guard let model = thread.model, context.session.isConnected,
+              !model.retainedByParent, !model.hasForeignHarness else { return false }
         switch command {
         case .model: return model.capabilities.changeModel
         case .effort: return model.supportsReasoning && !model.reasoningEffortLevels.isEmpty
@@ -111,11 +137,20 @@ extension SessionScope {
         // cache once even when its outage ended while the picker was closed.
         let params = ModelListParams(cwd: thread.model?.cwd ?? "", refresh: refresh || modelCatalogNeedsRefresh)
         modelCatalogNeedsRefresh = false
-        do { return try await context.session.call(.modelList, onHost: host, params) }
-        catch {
+        do {
+            let response = try await context.session.call(.modelList, onHost: host, params)
+            knownModelCatalog = response
+            return response
+        } catch {
             if params.refresh { modelCatalogNeedsRefresh = true }
             throw error
         }
+    }
+
+    public func rename(_ name: String) async throws {
+        try await BoardOrganization(session: context.session).rename(ref, name: name)
+        // A stopped session's rename updates navigation without a thread event.
+        thread.requestRead()
     }
 
     public func setModel(_ model: ModelDescriptor) async throws {
@@ -141,6 +176,20 @@ extension SessionScope {
     public func compact() async throws {
         guard supports(.compact) else { throw ComposerSubmitError.unavailable }
         _ = try await context.session.call(.threadCompactStart, ThreadCompactStartParams(ref: ref))
+        thread.requestRead()
+    }
+
+    /// Resumes a saved foreign harness: the person's own explicit Resume,
+    /// never part of a send. It sends nothing — the draft waits, and the
+    /// messages that never left the phone are held for their own explicit
+    /// Send now, so nothing rides into the resumed harness unbidden. A row
+    /// that already went out keeps its receipt reconciliation.
+    public func resumeHarness() async throws {
+        guard context.session.isConnected, let model = thread.model, model.needsHarnessReconnect else {
+            throw ComposerSubmitError.unavailable
+        }
+        try context.mutations.store.cancelUnattempted(ref)
+        _ = try await context.session.call(.threadResume, ThreadResumeParams(ref: ref))
         thread.requestRead()
     }
 

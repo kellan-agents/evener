@@ -63,18 +63,33 @@ or paste private files into diagnostics.
 | Entire `hostops/` directory | Preserve journal, allocator/history, epochs, custody, quarantined payloads and companions, subject to the bounded adjustment below. |
 | `transcript-display/state.json`, `keybindings/state.json` | Preserve durable preferences and revisions. |
 | `search.db` and SQLite companions | Derived full-text search data, either copy the complete offline set or omit the set and rebuild. |
+| Session-search mirror at `<past_index_db>.session-search.db` | Derived full-text data, one file per durable index path. Copy it with the durable index or omit it and let startup rebuild it. |
 | `hub.lock`, `hub-endpoint.json` | Do not copy to the destination, leave the source alone. The new owner creates coordination state and publishes its fresh endpoint after acquiring ownership and binding. |
 | Logs | Sensitive, optionally retain a private archive. They are not reconstructed authority. |
 | Temporary leftovers | Not a reason to prune the source or discard durable companions. Investigate uncertain entries rather than deleting them. |
 
-`past_index_db` (by default `index.db`) is **not** the disposable `search.db`:
-it contains user archive/favorite/pin/seen state. Leave its selected pathname
-and data intact, even if it happens to be inside the old root. `run_dir`,
-project/session state selected by `state_glob`, config, providers, credentials
-and OAuth stores resolve independently of `hub_state_root`. Changing the hub
-root does not move them. Keep HOME, XDG and config selection unchanged, and
-preserve the whole TOML plus its private sibling recovery files: `hub.toml.pre-records`, and any `hub.toml.stash*` an older build left.
-Do not apply a blanket old-path-to-new-path replacement.
+`past_index_db` (by default `index.db`) is **not** disposable: it contains user
+archive/favorite/pin/seen state and hub identity. Startup limits the database
+and its SQLite companions to owner access (`0600`). Leave its selected pathname
+and data intact, even if it happens to be inside the old root. Its
+session-search mirror is a sibling file named `<past_index_db>.session-search.db`
+and is rebuildable. Settings → Storage
+reports the mirror path and size; `past_index_db` remains the durable config
+path.
+
+Before serving requests, the hub checks the schema of `past_index_db` for a
+legacy session-search mirror. It drops only the recognized `past_sessions_fts`
+copy and runs `VACUUM` once to reclaim its space. It keeps the baseline table
+`past_sessions_fts_state` until compaction succeeds. If the database is busy or
+space runs short, the hub logs the error, starts normally and retries on a later
+launch. Fresh and cleaned indexes need only the schema check.
+
+`run_dir`, project/session state selected by `state_glob`, config,
+providers, credentials and OAuth stores resolve independently of
+`hub_state_root`. Changing the hub root does not move them. Keep HOME, XDG and
+config selection unchanged, and preserve the whole TOML plus its private
+sibling recovery files: `hub.toml.pre-records`, and any `hub.toml.stash*` an
+older build left. Do not apply a blanket old-path-to-new-path replacement.
 
 ## Offline same-host procedure
 

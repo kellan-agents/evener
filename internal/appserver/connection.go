@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"primeradiant.com/evener/appwire"
 )
@@ -48,6 +49,10 @@ type Connection struct {
 	// before spawning a slow read; the slow-read goroutine releases it when
 	// handleAndEnqueue returns.
 	slowReadSlots chan struct{}
+	// slowReadWaiters bounds slow reads waiting off the ordered worker for a
+	// slowReadSlots slot (slowReadWaitCap). A waiter token is held only while
+	// the request waits, not while its handler runs.
+	slowReadWaiters chan struct{}
 	// requestPools counts, by the pool ConcurrentRequest named, the admitted
 	// requests in flight; each pool holds at most concurrentRequestCap, and
 	// requestsInFlight, their sum, at most concurrentRequestTotalCap.
@@ -67,10 +72,12 @@ type Connection struct {
 	// requestTotalSaturationAdvised does the same for the connection's total
 	// of admitted requests. Only the worker goroutine touches it.
 	requestTotalSaturationAdvised bool
-	// slowReadMu guards slowReadInflight, the per-method tally of in-flight
-	// slow reads the stall advisory names.
+	// slowReadMu guards the active slots and the serial worker's diagnostics.
 	slowReadMu       sync.Mutex
-	slowReadInflight map[string]int
+	slowReadInflight map[*slowRead]struct{}
+	workerMethod     string
+	workerPhase      string
+	workerStarted    time.Time
 	// workerExited closes when the serial worker returns; tests assert
 	// worker teardown against it instead of sleeping.
 	workerExited chan struct{}
@@ -322,6 +329,19 @@ func (c *Connection) handleNotification(notification appwire.Notification) appwi
 type connectionContextKey struct{}
 
 type requestIDContextKey struct{}
+
+// WithoutConnection detaches any AppWire connection subscription state from
+// ctx while preserving cancellation, deadlines, and non-connection values.
+// Hub-owned operations triggered from a client RPC (such as scheduled run_now)
+// use this so they do not subscribe the caller's socket to the target thread.
+func WithoutConnection(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	ctx = context.WithValue(ctx, connectionContextKey{}, (*Connection)(nil))
+	ctx = context.WithValue(ctx, requestIDContextKey{}, "")
+	return ctx
+}
 
 func Notify(ctx context.Context, method string, params any) {
 	conn, ok := ctx.Value(connectionContextKey{}).(*Connection)

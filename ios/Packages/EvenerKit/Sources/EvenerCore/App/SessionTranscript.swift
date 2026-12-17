@@ -27,6 +27,18 @@ public final class SessionTranscript {
     /// The thread has been read at least once.
     public private(set) var loaded = false
     public var showingSavedHistory: Bool { savedCheckpoint != nil }
+    /// The saved copy is on screen and the hub cannot confirm it: it has not
+    /// been reachable, or the check that would replace the copy failed. A
+    /// check still under way with the hub connecting or answering is not
+    /// news, so the notice waits for one of those facts.
+    public var showsSavedHistoryNotice: Bool {
+        guard savedCheckpoint != nil else { return false }
+        if thread.readFailure != nil { return true }
+        switch hubReach() {
+        case .unreachable, .credentialRefused, .appNeedsUpdate, .hubNeedsUpdate: return true
+        case .connecting, .connected, .paused: return false
+        }
+    }
     public var savedHistoryHasEarlierTurns: Bool {
         savedCheckpoint?.olderCursor != nil || savedCheckpoint?.omittedOlder == true
     }
@@ -46,13 +58,12 @@ public final class SessionTranscript {
     public private(set) var rows: [TranscriptRow] = []
     private(set) var searchRows: [TranscriptRow]?
     public private(set) var verbosity: TranscriptVerbosity = .tools
-    /// The run still growing in the turn in progress, by row id.
-    public private(set) var liveRunID: String?
     /// Nil until the conversation is in front and its thread has loaded.
     public private(set) var opening: TranscriptOpening?
 
     @ObservationIgnored private let thread: ThreadStore
     @ObservationIgnored private let pendingInputs: @MainActor () -> [PendingInput]
+    @ObservationIgnored private let hubReach: @MainActor () -> HubReach
     @ObservationIgnored private let persistence: any Persistence
     @ObservationIgnored private let readingKey: String
     @ObservationIgnored private let calendar: Calendar
@@ -84,12 +95,14 @@ public final class SessionTranscript {
     init(
         thread: ThreadStore,
         pendingInputs: @escaping @MainActor () -> [PendingInput],
+        hubReach: @escaping @MainActor () -> HubReach,
         persistence: any Persistence,
         readingKey: String,
         calendar: Calendar = .autoupdatingCurrent
     ) {
         self.thread = thread
         self.pendingInputs = pendingInputs
+        self.hubReach = hubReach
         self.persistence = persistence
         self.readingKey = readingKey
         self.calendar = calendar
@@ -236,9 +249,13 @@ public final class SessionTranscript {
         self.timeline = timeline
         if rows != self.rows { self.rows = rows }
         if recorded != self.recorded { self.recorded = recorded }
-        liveRunID = TranscriptRows.liveRunID(rows, activeTurnId: model?.runningTurnId)
         loaded = true
         if inFront, let model { decideOpening(model) }
+    }
+
+    func rows(inLocatedHistory turns: [TurnModel], hasEarlier: Bool) -> [TranscriptRow] {
+        let timeline = TranscriptTimelineCache().timeline(turns: turns, openAskCalls: [], cwd: thread.model?.cwd, verbosity: verbosity)
+        return TranscriptRows.session(timeline, turns: turns, olderToLoad: hasEarlier, calendar: calendar, verbosity: verbosity)
     }
 
     /// The conversation came to the front: where it opens is decided afresh,

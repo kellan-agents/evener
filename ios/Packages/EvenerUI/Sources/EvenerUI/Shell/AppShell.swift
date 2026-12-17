@@ -161,7 +161,7 @@ private struct MainSplit: View {
 
     private var orderedLiveRefs: [String] {
         let bands = hub.board.bands
-        return (bands.needsYou + bands.working + bands.idle).map(\.ref)
+        return (bands.needsYou + bands.working + bands.waiting + bands.idle).map(\.ref)
     }
 
     private func switchSession(in refs: [String], by step: Int) {
@@ -333,24 +333,16 @@ struct PushedView: View {
         switch push {
         case .session(let ref), .delegate(let ref):
             SessionScopeReader(hub: hub, ref: ref) { scope in
-                let isChild = push == .delegate(ref: ref) || scope.thread.model?.parentRef?.isEmpty == false
-                    || scope.activity.context?.delegateId.isEmpty == false
+                let isChild = push == .delegate(ref: ref) || scope.isDelegateConversation
                 if !isChild || scope.canDriveDelegate {
                     ConversationView(scope: scope)
                         .id(scope.thread.model?.imageSessionId)
                 } else {
                     TranscriptView(scope: scope)
                         .sessionMarkdownLinks(scope: scope)
-                        .navigationTitle(Text(verbatim: scope.title))
+                        .conversationTitle(scope: scope)
                         .toolbarTitleDisplayMode(.inline)
-                        .toolbar {
-                            TranscriptToolbar(scope: scope)
-                            if let workspace = FileWorkspace(scope.thread.model) {
-                                ToolbarItem(placement: .topBarTrailing) {
-                                    BrowseWorkspaceFilesButton(workspace: workspace)
-                                }
-                            }
-                        }
+                        .toolbar { TranscriptToolbar(scope: scope) }
                 }
             }
         case .jobLog(let ownerRef, let jobId):
@@ -384,10 +376,10 @@ private struct SheetContent: View {
             SharedItemsSheet()
         case .newSession:
             if let hub = app.hub { NewSessionSheet(hub: hub) }
-        case let .overview(ref, _):
+        case let .overview(ref, _, boardRow):
             if let hub = app.hub {
                 SessionScopeReader(hub: hub, ref: ref) { scope in
-                    OverviewSheet(scope: scope)
+                    OverviewSheet(scope: scope, hub: hub, boardRow: boardRow)
                 }
             }
         case .settings:

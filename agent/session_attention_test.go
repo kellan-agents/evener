@@ -23,7 +23,6 @@ import (
 	"primeradiant.com/evener/agent/events"
 	"primeradiant.com/evener/agent/execenv"
 	"primeradiant.com/evener/agent/internal/agenttest"
-	"primeradiant.com/evener/agent/internal/cheapmodel"
 	"primeradiant.com/evener/agent/internal/contextmgr"
 	"primeradiant.com/evener/agent/internal/delegatestore"
 	"primeradiant.com/evener/agent/schema"
@@ -998,7 +997,7 @@ func TestDelegateAttention_ResolutionMarkerDoesNotSplitToolCallAndResult(t *test
 				schema.NewTurn(schema.TurnToolResults, llm.ToolResultNamed(callID, "probe", "real result", false)),
 				schema.NewTurn(schema.TurnAssistant, llm.Assistant("recent")),
 			}
-			manager := contextmgr.NewManager(NewOpenAIProfile("gpt-5.2"), nil, cheapmodel.New(nil))
+			manager := contextmgr.NewManager(NewOpenAIProfile("gpt-5.2"), nil, newAuxCaller(nil))
 			manager.PreserveRecentTurns = test.preserveRecent
 			manager.ForceCompact(context.Background(), &history, "", func(events.EventKind, events.EventData) {})
 
@@ -2511,7 +2510,7 @@ func TestDelegateAttention_FailedTerminalDeliveryRetriesFromRootPump(t *testing.
 	t.Cleanup(func() { _ = rootWriter.Close() })
 	clock := agenttest.NewFakeClock()
 	root := &Session{id: "root-session", stateDir: c.stateDir, delegateController: c, events: make(chan events.SessionEvent, 16), profile: NewOpenAIProfile("gpt-5.2"), clock: clock}
-	root.contextMgr = contextmgr.NewManager(root.profile, nil, cheapmodel.New(nil))
+	root.contextMgr = contextmgr.NewManager(root.profile, nil, newAuxCaller(nil))
 	root.sessionCtx, root.cancelFunc = context.WithCancel(context.Background())
 	t.Cleanup(root.cancelFunc)
 	root.attachTranscript(rootWriter, nil)
@@ -3997,6 +3996,32 @@ func TestDelegateAttention_RestartRearmsColdChildAndDrainsExactAttention(t *test
 			t.Fatalf("prepared delivery %q was not drained before owed-generation scan", deliveryAttentionID)
 		}
 	})
+}
+
+// A prior release saved a delegate notice durably and lost the delivery
+// event; after an upgrade, replay regenerates the notice with new wording
+// under the same stable attention ID. The durable notice wins: the append
+// reuses it instead of erroring, so restore fills the gap the lost event
+// left rather than refusing to boot.
+func TestAppendColdDelegateNotificationReusesDurableNoticeOnContentDrift(t *testing.T) {
+	t.Parallel()
+	fixture := newColdDelegateFixture(t, "")
+	const attentionID = "watch:content-drift:reuse"
+	childPath := transcriptPath(fixture.stateDir, fixture.childID)
+	now := time.Unix(1_700_000_400, 0).UTC()
+	if appended, err := appendColdDelegateNotificationDurablyWithOpen(childPath, fixture.childID, attentionID, "former release wording", now, transcript.OpenWriterForSession); err != nil || !appended {
+		t.Fatalf("first append = appended:%t err:%v", appended, err)
+	}
+	if appended, err := appendColdDelegateNotificationDurablyWithOpen(childPath, fixture.childID, attentionID, "upgraded release wording", now.Add(time.Minute), transcript.OpenWriterForSession); err != nil || appended {
+		t.Fatalf("drifted re-append = appended:%t err:%v, want the durable notice reused", appended, err)
+	}
+	fold, err := readDelegateAttentionFold(childPath, fixture.childID)
+	if err != nil {
+		t.Fatalf("read drifted attention fold: %v", err)
+	}
+	if persisted, ok := fold.content[attentionID]; !ok || !reflect.DeepEqual(persisted, llm.User("former release wording")) {
+		t.Fatalf("the durable notice's wording must win over the regenerated one: %+v", persisted)
+	}
 }
 
 // newStrandedStopFixture builds a running delegate generation that is

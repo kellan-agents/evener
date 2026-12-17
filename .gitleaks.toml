@@ -35,6 +35,7 @@ regexes = [
   '''att_02wMz5TxuyedWwYBSOAa[0-9a-z]*''', # deterministic attempt-id fixtures in cmd/evener-doctor/main_test.go, not keys
   '''synTHETIC_9mK3vL8pR2nW5tY0cF6hJ4bD1gA7eSqZx''', # fake hub-token-shaped fixture proving #795's /auth guard, cmd/evener-fuzz-harvest/coverage_test.go
   '''0123456789abcdef-[0-9a-f]{1,16}''', # fake fetch-cursor entry token in Manager read/fetch fixtures, not a credential
+  '''delegation-qualification-secret-[0-9a-f]+''', # deliberately-planted marker value the ACP delegation leak test carries to the child env, cmd/evener/serve_acp_delegation_leak_test.go
 ]
 
 # The seed corpora are deliberately NOT path-allowlisted: that would make
@@ -102,6 +103,14 @@ paths = [
   # Scoped to the built output path: tracked frontend sources, including
   # anything beside the dist, remain scanned.
   '''cmd/[^/]*/frontend/dist/''',
+  # iOS build products under ios/ are gitignored output (ios/.gitignore:
+  # build/, .build/, DerivedData/). A simulator build writes byte-identical
+  # copies of the vendored Mermaid bundle and the Go-generated pairing-vector
+  # fixture into xcodebuild's build/DerivedData and SwiftPM's .build/out,
+  # where the generic-api-key rule fires although the source paths are
+  # allowlisted. Scoped to the build output roots: tracked iOS sources,
+  # including the vendored assets and test fixtures, remain scanned.
+  '''^ios/(.*/)?(build|\.build|DerivedData)/''',
 ]
 
 [[rules]]
@@ -114,6 +123,14 @@ condition = "AND"
 regexTarget = "match"
 paths = ['''^mobile-native/src/generated/mermaidPage\.ts$''']
 regexes = ['''^p\.keyCount,v=p\.atlasCount;$''']
+
+# The same counters in the iPhone app's vendored mermaid build.
+[[rules.allowlists]]
+description = "iOS vendored Mermaid atlas counters"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^ios/Packages/EvenerUI/Sources/EvenerDesign/Mermaid/mermaid\.min\.js$''']
+regexes = ['''^m\.keyCount,v=m\.atlasCount;$''']
 
 # Wake-trial UserDefaults key, not a credential. Preserve its persisted identity.
 [[rules.allowlists]]

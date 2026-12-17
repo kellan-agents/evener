@@ -7,7 +7,7 @@ package jobstore
 // that slice again to sort it. The prefix it clones is the store's own cursor,
 // which nothing outside the store may reach: Load holds s.mu across the read,
 // the fold and the final record copies, and the folded records it returns are
-// themselves deep copies (noteFoldedJobsLocked). So the clone bought nothing
+// themselves deep copies (cloneFoldJobs). So the clone bought nothing
 // on that path.
 //
 // These tests pin the boundary from both sides. The allocation guard fails if
@@ -16,7 +16,7 @@ package jobstore
 // cursor keeps for the next load. The fixture ends with a job_finished event on
 // purpose: applyEvent fills the record's ExitCode, EndedAt, StructuredResult
 // and StructuredResultValid from that event's own pointers and map, so a Load
-// that skipped noteFoldedJobsLocked's copy would hand a caller the store's
+// that skipped cloneFoldJobs would hand a caller the store's
 // payload and the next read of either side would report the caller's writes.
 
 import (
@@ -307,11 +307,15 @@ func TestLoadCacheMissLeavesCursorEventsIntact(t *testing.T) {
 // TestLoadBorrowedViewIsIndependentAcrossReaders pins that removing Load's
 // clone did not loosen any reader's snapshot. A cache miss hands Fold the
 // store's own events, and Fold installs the job_finished payload into the
-// record by reference, so only noteFoldedJobsLocked's copy stands between a
+// record by reference, so only cloneFoldJobs stands between a
 // caller and the cursor. The test writes through every shared field of a
 // Load result and then reads both sides again: Load (cache hit or refold) and
 // LoadEvents must still report the fixture's values, not the caller's. The
 // concurrent pass repeats that across interleaved readers.
+//
+// The cache miss also pins the cache's side of the boundary: the cache keeps
+// the fold it just computed, so the cached record aliases the terminal
+// event's payload. A cache-side clone would give it its own ExitCode.
 func TestLoadBorrowedViewIsIndependentAcrossReaders(t *testing.T) {
 	s := newFoldInputStore(t)
 
@@ -327,6 +331,22 @@ func TestLoadBorrowedViewIsIndependentAcrossReaders(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	requireFoldInputRecord(t, recs, "cache-miss load")
+	var terminal *Event
+	for i := range s.cursor.events {
+		if s.cursor.events[i].Kind == EventJobFinished {
+			terminal = &s.cursor.events[i]
+		}
+	}
+	if terminal == nil {
+		t.Fatal("fixture has no job_finished event")
+	}
+	cached := s.folds.jobs["job_probe"]
+	if cached == nil {
+		t.Fatal("cache-miss load did not cache the folded job")
+	}
+	if cached.ExitCode != terminal.ExitCode {
+		t.Fatal("cached record owns its exit code instead of aliasing the decoded event")
+	}
 	probe := recs["job_probe"]
 	if probe == nil {
 		t.Fatalf("Load dropped the fixture's job")

@@ -12,6 +12,7 @@ import { MotionProvider } from "../motion";
 import { initNotifications } from "../notifications";
 import { requestComposerFocus } from "../panes/session/composer/composerFocus";
 import { conversationContextIncludes } from "../panes/session/transcript/openTranscript";
+import { SnapshotWorkspace } from "../panes/session/transcript/tools/SnapshotWorkspace";
 import { isKnownSettingsSection, resolveSettingsSection } from "../panes/settings/sections";
 import { zoomParamsCoverConversation } from "../panes/zoom/cascadeCoverage";
 import { isCascadeReturnedOrigin } from "../panes/zoom/inspectionOrigin";
@@ -77,6 +78,7 @@ import {
   consumeRoutedSessionFocus,
   focusRoutedSession,
   openNestedSessionWithOwner,
+  openSchedulesPrimary,
   openTopLevelSession,
   requestRoutedSessionFocus,
 } from "./sessionPlacement";
@@ -95,6 +97,7 @@ import {
 import "../panes/welcome"; // registers the "welcome" pane type
 import "../panes/session"; // registers the "session" pane type
 import "../panes/settings"; // registers the "settings" pane type
+import "../panes/schedules"; // registers the "schedules" pane type
 import "../panes/spawn"; // registers the "spawn" pane type
 // doc and transcript panes open lazily (via openDoc.ts / paneActions.ts), never
 // on the initial route - but a persisted dockview layout CAN contain one, and
@@ -105,7 +108,7 @@ import "../panes/doc"; // registers the "doc" pane type
 import "../panes/transcript"; // registers the "transcript" pane type
 import "../panes/zoom"; // registers the "sessionZoom" pane type
 import "../panes/sessionPanels"; // registers the session panel pane types
-import { initPrefs, useResolvedScheme } from "../stores/prefs";
+import { initPrefs, prefsStore, useResolvedScheme } from "../stores/prefs";
 
 // Apply persisted display preferences (theme/density/font-size) during
 // module evaluation - before first paint - so a saved theme never flashes
@@ -239,7 +242,7 @@ function routePlacementIsApplied(
   const main = routeRole(mainRecord);
   const panes = presentedPanes(workspace.panes).map(routeRole);
 
-  if (route.type === "settings" || route.type === "spawn") {
+  if (route.type === "settings" || route.type === "spawn" || route.type === "schedules") {
     if (workspace.focusedPaneId !== main.id) return false;
     const matchingType = route.type;
     const matchingPanes = panes.filter((pane) => pane.type === matchingType);
@@ -324,7 +327,9 @@ function routePlacementIsApplied(
       typeof sourceSession === "string" &&
       typeof docParams.session === "string" &&
       docParams.session === sourceSession &&
-      docParams.path === documentState.reference.path
+      (docParams.path === documentState.reference?.path ||
+        ((focusedPane?.params as { kind?: unknown } | undefined)?.kind === "snapshot" &&
+          documentState.reference === undefined))
     ) {
       return true;
     }
@@ -455,6 +460,10 @@ function openRouteAsPane(
     workspaceStore.getState().replacePrimary("spawn", route.params);
     return;
   }
+  if (route.type === "schedules") {
+    openSchedulesPrimary(route.params);
+    return;
+  }
   workspaceStore.getState().openPane("welcome", {});
 }
 
@@ -548,6 +557,9 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
   const locationRef = sessionRouteRef ?? restoredSessionRef;
   const navigationMode = useNavigationStore((state) => state.mode);
   const locationResource = useNavigationStore(selectLocation(locationRef ?? ""));
+  useEffect(() => {
+    if (locationRef !== null) return navigationStore.getState().retainLocation(locationRef);
+  }, [locationRef]);
   const locationFailed = locationResource?.error != null;
   // A stale `gone` tombstone retained across a generation reset is not
   // authoritative: the new generation may show the session present again,
@@ -565,7 +577,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       return;
     void navigationStore
       .getState()
-      .lookupLocation(locationRef)
+      .lookupLocation(locationRef, "retained")
       .catch(() => undefined);
   }, [locationFailed, locationGone, locationRef, locationResource, navigationMode]);
   const [viewportReady, setViewportReady] = useState(false);
@@ -646,6 +658,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
           selectLiveRows(state),
           selectNeedsYouRows(state),
           !!state.manifest?.data && selectSectionCanDemand("live", state),
+          prefsStore.getState().liveSessionOrder,
         );
       },
       liveRemaining: () => selectSectionRemaining("live", navigationStore.getState()),
@@ -867,7 +880,12 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       placedPathnameRef.current = pathname;
       return;
     }
-    if (route?.type === "settings" || route?.type === "spawn" || route?.type === "session") {
+    if (
+      route?.type === "settings" ||
+      route?.type === "spawn" ||
+      route?.type === "schedules" ||
+      route?.type === "session"
+    ) {
       if (routePlacementInProgressRef.current) {
         const armedPathname = routePlacementPathnameRef.current;
         routePlacementInProgressRef.current = false;
@@ -919,6 +937,7 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
       ) {
         pendingSessionRef.current = null;
         placedPathnameRef.current = pathname;
+        openedForPathnameRef.current = pathname;
         settlePlacementFocus();
         return;
       }
@@ -1029,7 +1048,9 @@ function AppShellContent({ client: injectedClient, bannerDelayMs, bannerCreateCl
 export function AppShell(props: AppShellProps) {
   return (
     <NeedsYouProvider>
-      <AppShellContent {...props} />
+      <SnapshotWorkspace>
+        <AppShellContent {...props} />
+      </SnapshotWorkspace>
     </NeedsYouProvider>
   );
 }

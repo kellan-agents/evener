@@ -50,6 +50,12 @@ final class BoardHarness {
         unclaimed = []
     }
 
+    /// Takes the socket of a connection the client opened on its own.
+    func takeConnection() async throws {
+        socket = try await hub.nextConnection()
+        unclaimed = []
+    }
+
     func drop() async {
         socket?.dropFromHub()
         await eventually {
@@ -106,7 +112,8 @@ final class BoardHarness {
         live: [NavigationSessionSummary] = [],
         needsYou: [NavigationSessionSummary] = [],
         pins: [NavigationPinSectionDescriptor] = [],
-        revision: UInt = 1
+        revision: UInt = 1,
+        testRuns: Int = 0
     ) async {
         let liveKey = NavigationResourceKey.section(.live, offset: 0, limit: 50)
         let needsYouKey = NavigationResourceKey.section(.needsYou, offset: 0, limit: 50)
@@ -114,7 +121,7 @@ final class BoardHarness {
         reply(await read(liveKey), NavFixture.response(liveKey, sessions: live, revision: revision))
         reply(await read(needsYouKey), NavFixture.response(needsYouKey, sessions: needsYou, revision: revision))
         reply(await read(pinKey), NavFixture.response(pinKey, pinSections: pins, revision: revision))
-        reply(await read(.manifest), NavFixture.manifestResponse(revision: revision))
+        reply(await read(.manifest), NavFixture.manifestResponse(revision: revision, testRuns: testRuns))
     }
 
     /// Every frame the client sent before a probe call made now, that no
@@ -148,6 +155,24 @@ extension SentFrame {
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct BoardStoreTests {
+    @Test func conversationArchiveRequiresAnUnarchivedStoppedRoot() async throws {
+        let (_, hub) = try await AppHarness.exploring()
+        let board = hub.board
+        let running = DemoHub.ref(of: .working)
+        let idle = DemoHub.ref(of: .long)
+        let stopped = DemoHub.ref(of: .ended)
+
+        #expect(await board.stoppedSessionToArchive(running) == nil)
+        #expect(await board.stoppedSessionToArchive(idle) == nil)
+        let candidate = await board.stoppedSessionToArchive(stopped)
+        let row = try #require(candidate)
+        #expect(row.ref == stopped)
+        let showing = board.observe()
+        defer { showing.end() }
+        #expect(await board.archive(row) == .confirmed)
+        #expect(await board.stoppedSessionToArchive(stopped) == nil)
+    }
+
     let liveKey = NavigationResourceKey.section(.live, offset: 0, limit: 50)
     let needsYouKey = NavigationResourceKey.section(.needsYou, offset: 0, limit: 50)
 
@@ -393,7 +418,7 @@ struct BoardStoreTests {
         harness.reply(await harness.read(catalog), NavFixture.response(catalog, projects: first, remaining: 1))
         try await settled("first catalog page loaded") { store.projects.loaded }
         store.search.setQuery("orchard")
-        try await settled("search requests the next catalog page", within: .seconds(5)) { store.projects.loading }
+        try await settled("search requests the next catalog page") { store.projects.loading }
         let next = catalog.at(offset: limit)
         harness.fail(await harness.read(next))
         try await settled("only the project search needs retrying") { store.projects.failed && !store.reading }

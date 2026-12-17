@@ -29,6 +29,7 @@ type sessionOperations struct {
 	resolve    topLevelSessionResolver
 	relays     *hubRelay
 	server     *appserver.Server
+	schedules  *hubSchedules
 
 	canonicalItemsOnce sync.Once
 	canonicalItems     *transcriptCanonicalStore
@@ -663,6 +664,12 @@ func (o *sessionOperations) Invoke(ctx context.Context, caller appwire.ManagerVi
 			stop.Interrupt.Receipt.Actor = response.Actor
 		}
 		response.Stop = &stop
+	} else if request.Schedule != nil {
+		sched, err := handleScheduleArm(appsource.WithManagerInputCaller(ctx, ""), o.schedules, caller, *request.Schedule)
+		if err != nil {
+			return response, err
+		}
+		response.Schedule = &sched
 	}
 	if request.Discover != nil || request.Read != nil || request.Turns != nil || request.Fetch != nil || request.Activity != nil || request.Tasks != nil || request.Job != nil || request.JobOutput != nil || request.Models != nil {
 		// A per-item stamp bound cannot enforce a per-response cap, and the
@@ -1171,6 +1178,12 @@ func compatibilityItemCandidateResultForRead(
 	return sourceItemCandidateResultForRead(ctx, source, params, response)
 }
 
+func refreshReadRoster(ctx context.Context, roster *hubcore.Roster, resumePhase string) error {
+	appserver.MarkSlowRead(ctx, "roster", appwire.Ref{})
+	defer appserver.MarkSlowRead(ctx, resumePhase, appwire.Ref{})
+	return hubRosterRefresh(ctx, roster)
+}
+
 // resolveReadSource resolves the source a thread/read reads from, refreshing the
 // roster and resolving once more when a transient failure would otherwise answer
 // from the persisted transcript. That saved projection carries no mutation
@@ -1189,7 +1202,7 @@ func resolveReadSource(ctx context.Context, cfg hubcore.WebConfig, sources *apps
 	// the race with this read needs to land. Its own failure is not reported —
 	// this branch's answer is the saved history below, and an unrelated refresh
 	// error would replace readable history with an outage.
-	_ = hubRosterRefresh(ctx, cfg.Roster)
+	_ = refreshReadRoster(ctx, cfg.Roster, "resolve")
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -1225,7 +1238,12 @@ func readSourceRetryable(cfg hubcore.WebConfig, sources *appsource.Registry, par
 	return retryableLiveReadFailure(err)
 }
 
+func markHistoryTarget(ctx context.Context, ref, threadID string) {
+	appserver.MarkSlowReadTarget(ctx, normalizedAdmissionRef(appwire.ThreadReadParams{Ref: ref, ThreadID: threadID}))
+}
+
 func (o *sessionOperations) Read(ctx context.Context, params appwire.ThreadReadParams) (appwire.ThreadReadResponse, error) {
+	markHistoryTarget(ctx, params.Ref, params.ThreadID)
 	if params.FetchCursor != "" {
 		if response, ok, err := o.retainedFetchRead(ctx, params); ok {
 			return response, err
@@ -1331,6 +1349,7 @@ func (o *sessionOperations) read(ctx context.Context, params appwire.ThreadReadP
 }
 
 func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadReadParams, capture, directSnapshot bool) (appwire.ThreadReadResponse, error) {
+	appserver.MarkSlowRead(ctx, "resolve", appwire.Ref{})
 	cfg, sources, relays := o.cfg, o.sources, o.relays
 	if err := params.ValidateAnswerContinuation(); err != nil {
 		return appwire.ThreadReadResponse{}, err
@@ -1355,7 +1374,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	}
 	if cfg.Roster != nil {
 		if _, required, ownershipErr := restartRequiredDaemon(ctx, cfg, params.Ref, params.ThreadID); required || ownershipErr != nil {
-			if err := hubRosterRefresh(ctx, cfg.Roster); err != nil {
+			if err := refreshReadRoster(ctx, cfg.Roster, "resolve"); err != nil {
 				// Refresh may fail on an unrelated marker. Recheck the target
 				// before allowing its saved, non-authoritative projection.
 				_, required, ownershipErr = restartRequiredDaemon(ctx, cfg, params.Ref, params.ThreadID)
@@ -1506,7 +1525,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 				read.finish(false)
 				read = nil
 			}
-			if refreshErr := hubRosterRefresh(ctx, cfg.Roster); refreshErr != nil {
+			if refreshErr := refreshReadRoster(ctx, cfg.Roster, "hub"); refreshErr != nil {
 				if ctx.Err() != nil {
 					return appwire.ThreadReadResponse{}, ctx.Err()
 				}
@@ -1538,7 +1557,7 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		recovered := false
 		allowPast := allowsPastFallbackAfterLiveReadFailure(source, params, err)
 		if _, local := localPastThreadID(params); local && cfg.Roster != nil && daemonOwnershipMayHaveChanged(err) {
-			refreshErr := hubRosterRefresh(ctx, cfg.Roster)
+			refreshErr := refreshReadRoster(ctx, cfg.Roster, "hub")
 			_, required, ownershipErr := restartRequiredDaemon(ctx, cfg, params.Ref, params.ThreadID)
 			if ctx.Err() != nil {
 				return appwire.ThreadReadResponse{}, ctx.Err()
@@ -1591,9 +1610,14 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		if !recovered && allowPast {
 			// A dead local route with the roster establishing absence is an
 			// archived session, not a live read that failed: serve its saved
-			// index with the request's own view, limits and held snapshot
-			// instead of answering with the live-failure full-body fallback.
-			archived := needsOwnSavedReadShape(params) && rosterEstablishesAbsence(ctx, cfg, params)
+			// index without a live-read-failed fallback marker, and preserve
+			// the request's own view/limits/held snapshot when requested.
+			// Check roster absence only when the caller needs the archived read
+			// shape or asked for ServingFacts; an ordinary saved fallback takes
+			// no roster snapshot.
+			wantAbsence := needsOwnSavedReadShape(params) || appwire.HistoryServingFactsRequested(ctx)
+			absenceConfirmed := wantAbsence && rosterEstablishesAbsence(ctx, cfg, params)
+			archived := needsOwnSavedReadShape(params) && absenceConfirmed
 			savedParams := savedFallbackReadParams(params)
 			if archived {
 				savedParams = params
@@ -1607,6 +1631,9 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 			if ok {
 				if archived {
 					return saved, nil
+				}
+				if absenceConfirmed {
+					return withoutHeldHistoryFlags(saved), nil
 				}
 				return fallbackServingFacts(withoutHeldHistoryFlags(saved), "live-read-failed"), nil
 			}
@@ -1640,11 +1667,12 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		resp.OlderCursor = ""
 		compatibilityCandidates = &loaded.Result
 	}
-	liveItemCandidatesEmpty := false
-	if params.IncludeTurns && !resp.DeltaOnly {
-		if candidates, candidateErr := itemCandidateResultFromReadResponse(resp); candidateErr == nil {
-			liveItemCandidatesEmpty = len(candidates.Candidates.Candidates) == 0
-		}
+
+	// Clear keeps the workspace ref. Enrich a ref-only read from the journal
+	// of the session that answered, not the session that minted the ref.
+	savedParams := params
+	if source.ID() == appwire.LocalSourceID && strings.TrimSpace(params.ThreadID) == "" {
+		savedParams.ThreadID = resp.Thread.SessionID
 	}
 
 	// A past session (a daemon that does not own the ref answers with an
@@ -1655,8 +1683,8 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	// making every click on a long session pay for a projection it
 	// discarded in the same request.
 	var pastPage *appwire.ThreadReadResponse
-	if !params.LiveOnly && params.IncludeTurns && liveItemCandidatesEmpty && !resp.DeltaOnly {
-		fallbackParams := savedFallbackReadParams(params)
+	if !params.LiveOnly && params.IncludeTurns && !resp.DeltaOnly && liveTurnsEmpty(resp.Thread.Turns) {
+		fallbackParams := savedFallbackReadParams(savedParams)
 		past, ok, pastErr := pastThreadItemReadResponseOwned(ctx, cfg, fallbackParams, func(options *transcriptWindowPackOptions) {
 			o.retainCanonicalWindowOptions(options)
 		})
@@ -1686,9 +1714,16 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	// live source with candidates but no turns, or no past entry at all),
 	// preserving the old includePastTurns decision exactly.
 	wantPastTurns := !params.LiveOnly && params.IncludeTurns && !resp.DeltaOnly && pastPage == nil && len(resp.Thread.Turns) == 0
-	resp.Thread, err = mergePastThreadForRead(ctx, cfg, params, resp.Thread, wantPastTurns)
+	// The saved page already projected this session, so the merge reuses it
+	// instead of decoding meta.json again; the saved roots describe the same
+	// session, so only the hub-owned capability bits are stamped on top.
+	savedPageMerged := pastPage != nil && liveThreadCanMergeLocalPast(resp.Thread)
+	if savedPageMerged {
+		resp.Thread = mergeSavedPastThreadForRead(resp.Thread, *pastPage, wantPastTurns)
+	} else {
+		resp.Thread, err = mergePastThreadForRead(ctx, cfg, savedParams, resp.Thread, wantPastTurns)
+	}
 	resp.Thread = applyThreadResumeRequirement(ctx, cfg, params.Ref, params.ThreadID, resp.Thread)
-	resp.Thread = applyHubCapabilities(cfg, resp.Thread)
 	if err != nil {
 		read.finish(false)
 		return appwire.ThreadReadResponse{}, err
@@ -1793,8 +1828,14 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 	// lean read, and stops the packer re-resolving it on every shrink.
 	resp.Thread = annotateThreadProject(resp.Thread)
 	// Local forks copy persisted history in the hub. A live daemon's
-	// own unsupported fork flag does not describe this hub-owned action.
-	resp.Thread = applyHubCapabilities(cfg, resp.Thread)
+	// own unsupported fork flag does not describe this hub-owned action. A
+	// response merged from the saved page already carries that page's roots, so
+	// only the hub-owned capability bits are stamped on top.
+	if savedPageMerged {
+		resp.Thread = applyHubThreadFacts(ctx, cfg, resp.Thread)
+	} else {
+		resp.Thread = applyHubCapabilities(cfg, resp.Thread)
+	}
 	if daemon, ok := source.(*appsource.LocalDaemonSource); ok {
 		if target, parseErr := appwire.ParseRef(resp.Thread.Evener.Ref); parseErr == nil {
 			if supported, known := daemon.SessionToolsSupported(target); known {
@@ -1836,4 +1877,14 @@ func (o *sessionOperations) readCore(ctx context.Context, params appwire.ThreadR
 		}
 	}
 	return resp, nil
+}
+
+func liveTurnsEmpty(turns []appwire.Turn) bool {
+	for _, turn := range turns {
+		// Leave a missing turn ID for normal paging to validate.
+		if turn.ID == "" || len(turn.Items) > 0 {
+			return false
+		}
+	}
+	return true
 }

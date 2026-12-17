@@ -23,10 +23,10 @@ import { connectionStore, resetConnectionStoreForTests } from "../../../../store
 import { credentialsStore, resetCredentialsStoreForTests } from "../../../../stores/credentials";
 import { setMutationClientIdentityForTests } from "../../../../stores/mutationClientIdentity";
 import { connectReadyFakeClient } from "../../../../testing/connectionTestUtils";
-import { Toast } from "../../../../widgets";
 import { emptyStateReasons } from "../../../../widgets/emptystate/emptyStateTestUtils";
 import { resetToastStoreForTests } from "../../../../widgets/toast/store";
 import { toastKinds, toastReasons } from "../../../../widgets/toast/toastTestUtils";
+import { renderWithToasts } from "../settingsTestUtils";
 import { CredentialsSection } from "./CredentialsSection";
 import { instance } from "./credentialsTestUtils";
 
@@ -164,12 +164,12 @@ describe("initial load", () => {
     fake.on("evener/instance/list", () => ({
       instances: [WORK],
       availableProviders: [
-        { id: "anthropic", name: "Anthropic", protocol: "anthropic", auth: "bearer", implicit: true },
+        { id: "anthropic", name: "Anthropic Cloud", protocol: "anthropic", auth: "bearer", implicit: true },
       ],
     }));
     render(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
-    expect(screen.getByText("Anthropic")).toBeTruthy();
+    expect(screen.getByText("Anthropic Cloud")).toBeTruthy();
     expect(screen.queryByText("anthropic")).toBeNull();
   });
 
@@ -416,12 +416,7 @@ test("a model refresh while the rows are a replaced connection's does not apply 
   const fake = connectReadyFakeClient();
   const row = { ...WORK, models: [{ id: "claude-opus-4-6", disabled: false }] };
   fake.on("evener/instance/list", () => ({ instances: [row], availableProviders: [] }));
-  render(
-    <>
-      <CredentialsSection sectionId="credentials" />
-      <Toast />
-    </>,
-  );
+  renderWithToasts(<CredentialsSection sectionId="credentials" />);
   await screen.findByText("work");
   const user = userEvent.setup();
   const inspector = await openSheet(user, "work");
@@ -482,12 +477,7 @@ describe("the detail sheet", () => {
       expect(params).toEqual({ name: "personal", originClientId: "test-tab" });
       return { instances: [WORK], availableProviders: [] };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -548,12 +538,7 @@ describe("the detail sheet", () => {
   test("a removal whose reconcile read fails reports the removal it could not confirm", async () => {
     const fake = connectReadyFakeClient();
     fake.on("evener/instance/list", () => LIST);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -594,12 +579,7 @@ describe("the detail sheet", () => {
   test("a removal whose applied listing still holds the row is not reported as removed", async () => {
     const fake = connectReadyFakeClient();
     fake.on("evener/instance/list", () => LIST);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -629,12 +609,7 @@ describe("the detail sheet", () => {
     fake.on("evener/instance/remove", () => {
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRemoveApplied });
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -673,12 +648,7 @@ describe("the detail sheet", () => {
     });
     const fake = connectReadyFakeClient();
     fake.on("evener/instance/list", () => ({ instances: [STORED], availableProviders: [] }));
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     // `groq` is both this row's name and its provider's group header, so scope
     // the wait to the row button.
     await screen.findByRole("button", { name: /groq/ });
@@ -729,12 +699,7 @@ describe("the detail sheet", () => {
       ],
       availableProviders: [],
     }));
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -921,12 +886,7 @@ describe("credential verification", () => {
       baseUrl: "https://unkeyed.example/v1",
     });
     fake.on("evener/instance/list", () => ({ instances: [unkeyed], availableProviders: [] }));
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -976,12 +936,7 @@ describe("credential verification", () => {
     const pending = deferred<AuthTestResponse>();
     fake.on("evener/instance/list", () => LIST);
     fake.on("evener/auth/test", () => pending.promise);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1027,12 +982,7 @@ describe("credential verification", () => {
     fake.on("evener/auth/test", () => {
       throw new WireError("endpoint changed", -32013, { evenerErrorInfo: ErrorEndpointConflict });
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const callsBefore = listCalls;
     const user = userEvent.setup();
@@ -1080,12 +1030,7 @@ describe("actions refused while the held listing belongs to a replaced connectio
     });
     const replacement = new FakeClient("ready");
     replacement.on("evener/instance/list", () => restore);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     await act(async () => connectionStore.getState().connect(replacement));
     expect(credentialsStore.getState().listingFromPreviousConnection).toBe(true);
@@ -1158,12 +1103,7 @@ describe("actions refused while the held listing belongs to a replaced connectio
     const fake = connectReadyFakeClient();
     const row = { ...WORK, models: [{ id: "claude-opus-4-6", disabled: false }] };
     fake.on("evener/instance/list", () => ({ instances: [row], availableProviders: [] }));
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
 
     // The replacement answers its own listing read (so the rows stay on screen
@@ -1327,12 +1267,7 @@ describe("OAuth start branches", () => {
     fake.on("evener/auth/device/start", () => {
       throw new Error("provider unavailable");
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -1439,12 +1374,7 @@ describe("set default", () => {
       expect(params).toEqual({ name: "personal", originClientId: "test-tab" });
       return { instances: [WORK, { ...PERSONAL, isDefault: true }], availableProviders: [] };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -1459,12 +1389,7 @@ describe("set default", () => {
     fake.on("evener/instance/setDefault", () => {
       throw new Error("boom");
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -1487,12 +1412,7 @@ describe("model live refresh", () => {
         availableProviders: [],
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1513,12 +1433,7 @@ describe("model live refresh", () => {
         availableProviders: [],
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1536,12 +1451,7 @@ describe("model live refresh", () => {
       gates.set(params.name, gate);
       return gate.promise;
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     // Start work's refresh, then personal's while work's is still in
@@ -1569,12 +1479,7 @@ describe("model live refresh", () => {
     fake.on("evener/instance/list", () => LIST);
     const gate = deferred<InstanceListResponse>();
     fake.on("evener/instance/refreshModels", () => gate.promise);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     // Start a refresh on personal's sheet, then open work's sheet while it
@@ -1596,12 +1501,7 @@ describe("model live refresh", () => {
     fake.on("evener/instance/refreshModels", () => {
       throw new Error("boom");
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1611,6 +1511,31 @@ describe("model live refresh", () => {
     // Catalog rows from the list fetch still render.
     within(inspector).getByRole("switch", { name: "claude-opus-4-6" });
   });
+});
+
+test("an instance availability switch writes only that instance and applies the returned list", async () => {
+  const fake = connectReadyFakeClient();
+  fake.on("evener/instance/list", () => LIST);
+  fake.on("evener/instance/setDisabled", (params) => ({
+    ...LIST,
+    instances: LIST.instances.map((row) =>
+      row.name === (params as { name: string }).name
+        ? { ...row, disabled: (params as { disabled: boolean }).disabled }
+        : row,
+    ),
+  }));
+  render(<CredentialsSection sectionId="credentials" />);
+  const user = userEvent.setup();
+  const work = await screen.findByRole("switch", { name: "work" });
+  const personal = screen.getByRole("switch", { name: "personal" });
+  await user.click(work);
+  await waitFor(() => expect(work.getAttribute("aria-checked")).toBe("false"));
+  expect(fake.calls.find((call) => call.method === "evener/instance/setDisabled")?.params).toEqual({
+    name: "work",
+    disabled: true,
+    originClientId: "test-tab",
+  });
+  expect(personal.getAttribute("aria-checked")).toBe("true");
 });
 
 describe("model toggles", () => {
@@ -1632,12 +1557,7 @@ describe("model toggles", () => {
         availableProviders: [],
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1657,12 +1577,7 @@ describe("model toggles", () => {
           release = resolve;
         }),
     );
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1698,12 +1613,7 @@ describe("model toggles", () => {
           release = resolve;
         }),
     );
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1729,12 +1639,7 @@ describe("model toggles", () => {
     const probe = deferred<AuthTestResponse>();
     fake.on("evener/instance/list", () => LIST);
     fake.on("evener/auth/test", () => probe.promise);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1755,12 +1660,7 @@ describe("model toggles", () => {
     const refresh = deferred<InstanceListResponse>();
     fake.on("evener/instance/list", () => ({ instances: [row], availableProviders: [] }));
     fake.on("evener/instance/refreshModels", () => refresh.promise);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1788,12 +1688,7 @@ describe("model toggles", () => {
           writes += 1;
         }),
     );
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1815,12 +1710,7 @@ describe("model toggles", () => {
     fake.on("evener/instance/setModelDisabled", () => {
       throw new Error("boom");
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1843,12 +1733,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         status: { provider: "work", supported: true, signedIn: false, activeSource: "none", hasStoredOAuth: false },
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     // WORK carries hasStoredFile+activeSource:"store" in the shared fixture,
@@ -1874,12 +1759,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
           logout = resolve;
         }),
     );
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -1924,12 +1804,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
       expect(params).toEqual({ provider: "shadowed", originClientId: "test-tab" });
       return { provider: "shadowed", supported: true, signedIn: true, activeSource: "oauth", hasStoredOAuth: true };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("shadowed");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "shadowed");
@@ -1968,12 +1843,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         hasStoredFile: false,
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("vertex");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "vertex");
@@ -1992,12 +1862,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
       expect(params).toEqual({ name: "personal", originClientId: "test-tab" });
       return { instances: [WORK], availableProviders: [] };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -2025,12 +1890,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         status: { provider: "work", supported: true, signedIn: false, activeSource: "none", hasStoredOAuth: false },
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2061,12 +1921,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
       });
       return { provider: "shadowed", supported: true, signedIn: true, activeSource: "oauth", hasStoredOAuth: true };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("shadowed");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "shadowed");
@@ -2088,12 +1943,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
       });
       return { instances: [WORK], availableProviders: [] };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -2126,12 +1976,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         evenerErrorInfo: ErrorEndpointConflict,
       });
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -2193,12 +2038,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         evenerErrorInfo: ErrorEndpointConflict,
       });
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("shadowed");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "shadowed");
@@ -2252,12 +2092,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         availableProviders: [],
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -2290,12 +2125,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
         availableProviders: [],
       };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2340,12 +2170,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
     fake.on("evener/auth/logout", () => {
       throw new Error("logout denied");
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     // WORK has a stored key → its sheet offers Clear.
@@ -2372,12 +2197,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
     fake.on("evener/auth/apiKey/clear", () => {
       throw new Error("clear denied");
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("shadowed");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "shadowed");
@@ -2394,12 +2214,7 @@ describe("Clear / Clear stored key / Remove confirm dialogs", () => {
     fake.on("evener/instance/remove", () => {
       throw new Error("remove denied");
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("personal");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "personal");
@@ -2423,12 +2238,7 @@ describe("credential dialogs against a moving endpoint", () => {
     fake.on("evener/instance/list", () => ({ instances: [WORK_FP], availableProviders: [] }));
     const setKey = vi.fn();
     fake.on("evener/auth/apiKey/set", setKey);
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2460,12 +2270,7 @@ describe("credential dialogs against a moving endpoint", () => {
       });
       return { provider: "work", supported: true, signedIn: true, activeSource: "store", hasStoredOAuth: false };
     });
-    render(
-      <>
-        <CredentialsSection sectionId="credentials" />
-        <Toast />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2547,12 +2352,7 @@ describe("rename from the sheet", () => {
       instances: [{ ...WORK, name: params.newName ?? WORK.name }, PERSONAL],
       availableProviders: [],
     }));
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2580,12 +2380,7 @@ describe("rename from the sheet", () => {
       renamed = true;
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2617,12 +2412,7 @@ describe("rename from the sheet", () => {
     fake.on("evener/instance/edit", () => {
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2668,12 +2458,7 @@ describe("rename from the sheet", () => {
     fake.on("evener/instance/edit", () => {
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2720,12 +2505,7 @@ describe("rename from the sheet", () => {
     fake.on("evener/instance/edit", () => {
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2762,12 +2542,7 @@ describe("rename from the sheet", () => {
     fake.on("evener/instance/edit", () => {
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2808,12 +2583,7 @@ describe("rename from the sheet", () => {
       listing = { instances: [IMPOSTOR, PERSONAL], availableProviders: [] };
       throw new WireError(HUB_MESSAGE, -32603, { evenerErrorInfo: ErrorInstanceRenamePersisted });
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");
@@ -2852,12 +2622,7 @@ describe("rename from the sheet", () => {
     fake.on("evener/instance/edit", () => {
       throw new WireError("renaming work was refused: the new name is taken", -32013);
     });
-    render(
-      <>
-        <Toast />
-        <CredentialsSection sectionId="credentials" />
-      </>,
-    );
+    renderWithToasts(<CredentialsSection sectionId="credentials" />);
     await screen.findByText("work");
     const user = userEvent.setup();
     const inspector = await openSheet(user, "work");

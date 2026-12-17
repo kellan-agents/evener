@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"primeradiant.com/evener/execsupport/fsatomic"
+	"primeradiant.com/evener/execsupport/proclive"
 	"primeradiant.com/evener/llm/registry"
 	"primeradiant.com/evener/test/e2e/fakellm"
 )
@@ -29,6 +30,7 @@ import (
 const (
 	e2eDefaultPort        = 4183
 	e2eFakeProviderName   = "fake"
+	e2eFakeSecondaryName  = "fake-secondary"
 	e2eFakeModel          = e2eFakeProviderName + "/" + fakellm.ModelID
 	e2eNotesSentinel      = "E2E_NOTES_SENTINEL_7F3A"
 	e2eToolTrigger        = "E2E_TOOL_TRIGGER"
@@ -254,14 +256,16 @@ func initE2EWorkspace(ctx context.Context, workDir string, baseEnv []string) (st
 func renderE2EProvidersConfig(baseURL string) ([]byte, error) {
 	// Shadow curated implicit ollama with an unset template variable so
 	// registry.Load marks it hidden and hub startup discovery only sees fake.
+	fakeProvider := registry.Provider{
+		Base:      "openai-compatible",
+		Transport: registry.Transport{BaseURL: baseURL},
+		APIKey:    "fakellm-not-a-secret",
+	}
 	layer := &registry.Layer{
 		Default: e2eFakeProviderName,
 		Providers: map[string]registry.Provider{
-			e2eFakeProviderName: {
-				Base:      "openai-compatible",
-				Transport: registry.Transport{BaseURL: baseURL},
-				APIKey:    "fakellm-not-a-secret",
-			},
+			e2eFakeProviderName:  fakeProvider,
+			e2eFakeSecondaryName: fakeProvider,
 			"ollama": {
 				Transport: registry.Transport{BaseURL: "{E2E_DISABLED_OLLAMA}"},
 			},
@@ -340,7 +344,7 @@ func answerE2EModelCall(call *fakellm.Call, notesFile string) {
 
 func respondCommunicate(call *fakellm.Call, message string) {
 	call.RespondToolCall("communicate", map[string]any{
-		"message": message,
+		"content": message,
 		"next":    "send_and_end_turn",
 		"output":  map[string]any{"message": "", "data": map[string]any{}, "artifacts": []any{}},
 	})
@@ -439,8 +443,12 @@ func reapHubDaemons(hubLog string) {
 	}
 	deadline := time.Now().Add(e2eDaemonReapTimeout)
 	for len(live) > 0 && time.Now().Before(deadline) {
+		// Liveness goes through proclive, the probe every other owner uses: a
+		// daemon this process cannot signal (EPERM — owned by another uid) is
+		// alive, so it stays in the wait instead of reading as exited and
+		// being dropped from the reaping without a kill attempt.
 		live = slices.DeleteFunc(live, func(proc *os.Process) bool {
-			return proc.Signal(syscall.Signal(0)) != nil
+			return !proclive.Alive(proc.Pid)
 		})
 		if len(live) == 0 {
 			break

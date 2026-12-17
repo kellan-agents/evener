@@ -3,7 +3,9 @@ import Foundation
 import Testing
 @testable import EvenerCore
 
-@MainActor struct PendingQuestionBodyTests {
+@MainActor
+@Suite(.timeLimit(.minutes(2)))
+struct PendingQuestionBodyTests {
     @Test func openingAnOutlineFetchesOnlyTheUnansweredQuestionsMissingTheirRecordedContent() async throws {
         let ref = "local:pending"
         let turn = "t"
@@ -57,12 +59,13 @@ import Testing
         defer { handle.release(); hub.shutDown() }
         let scope = handle.scope
         try await settled("the question outline arrived") { scope.thread.model?.askPending == true }
-        try await settled("the pending dock requests the executed questions", within: .seconds(3)) {
-            wire.socket?.sentFrames.contains { SentFrame($0)?.method == fetchMethod } == true
-        }
+        // The pending dock requests the executed questions.
+        let request = try #require(await wire.next(fetchMethod))
         #expect(scope.questions.batches.isEmpty)
-        wire.reply(await wire.next(fetchMethod), fetched)
+        #expect(scope.awaitsQuestionOrApproval)
+        wire.reply(request, fetched)
         try await settled("all pending questions are available") { scope.questions.questions.count == 3 }
+        #expect(scope.awaitsQuestionOrApproval)
         #expect(scope.questions.questions.map(\.key.call.callId) == ["c2", "c2", "c3"])
         #expect(scope.questions.questions.map(\.question) == ["One", "Two", "Three"])
         let frames = (wire.socket?.sentFrames ?? []).compactMap(SentFrame.init)

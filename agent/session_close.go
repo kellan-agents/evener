@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"primeradiant.com/evener/agent/events"
+	"primeradiant.com/evener/agent/execenv"
 	"primeradiant.com/evener/agent/plugin"
 	"primeradiant.com/evener/agent/schema"
 )
@@ -127,6 +128,9 @@ func (s *Session) releaseRuntime(ctx context.Context, options closeOptions, poli
 	s.closeOnce.Do(func() {
 		ran = true
 		releaseErr = s.releaseRuntimeOnce(ctx, options, policy)
+		if le, ok := s.currentEnv().(*execenv.LocalExecutionEnvironment); ok && !sameEnvironment(le, s.parentSharedEnv) {
+			le.CloseAppsDir()
+		}
 	})
 	if !ran {
 		// A terminal Close or an earlier release already owns the one pass.
@@ -325,6 +329,7 @@ func (s *Session) closeTerminal(ctx context.Context, options closeOptions) {
 		teardownChildSession(joinCtx, sub.sess)
 	}
 	s.warnIncompleteClose("artifact store", s.closeOwnedArtifactStore())
+	s.closeCodeWorkerPool()
 	// Dispose the isolation delegate lanes this session created and unlock its
 	// own occupied managed worktree. Both run AFTER child sessions close (a
 	// mid-tree delegate parent disposes its own lanes first) and BEFORE the
@@ -434,6 +439,7 @@ func (s *Session) releaseForRetirement(ctx context.Context, options closeOptions
 		releaseErr = errors.Join(releaseErr, err)
 	}
 	collect("artifact store", s.closeOwnedArtifactStore())
+	s.closeCodeWorkerPool()
 	collect("job manager", jobManagerCloseErr)
 	collect("delegate store", s.closeOwnedDelegateStoreWithContext(budgetCtx))
 
@@ -513,6 +519,8 @@ func (s *Session) beginClosing(forceTerminal, markClosed bool) (turns int, emitE
 		s.endTurnLocked() // dying turn's work counts and it ends now
 	}
 	s.closing = true
+	s.outerToolResults = nil
+	s.outerToolResultsBytes = 0
 	for _, cancel := range s.hubWatchCancels {
 		cancel()
 	}
@@ -663,6 +671,20 @@ func (s *Session) closeOwnedArtifactStore() error {
 		return s.artifactStore.Close()
 	}
 	return nil
+}
+
+// closeCodeWorkerPool shuts down the root-owned code worker pool after
+// descendant shutdown, or closes only this child session's warm worker in the
+// shared root pool.
+func (s *Session) closeCodeWorkerPool() {
+	if s.codeWorkerPool == nil {
+		return
+	}
+	if s.ownsCodeWorkerPool {
+		s.codeWorkerPool.Close()
+		return
+	}
+	s.codeWorkerPool.CloseSessionWorker(s.id)
 }
 
 // cleanupEnvironmentAtClose kills any remaining child processes (SIGTERM → wait

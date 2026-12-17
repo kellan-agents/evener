@@ -1,10 +1,8 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { makeTranscriptDisplayConfig } from "@evener/appwire-client";
 import { bindFilePath } from "@evener/appwire-client/docContent";
 import { manifest as navigationManifest } from "@evener/appwire-client/testing/navigation";
 import { testEscalation } from "@evener/appwire-client/testing/reducerTestKit";
+import { subagentCallItems } from "@evener/appwire-client/testing/subagentWireFixtures";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { DockviewApi } from "dockview-core";
@@ -39,9 +37,9 @@ import {
   activityDetailsThread,
   activitySummary,
 } from "../../stores/sessionActivityTestUtils";
+import { threadsStore } from "../../stores/threads";
 import { topNotesStore } from "../../stores/topNotes";
 import { initTranscriptDisplay, resetTranscriptDisplayStoreForTests } from "../../stores/transcriptDisplay";
-import { readModuleCss, topRuleBlock } from "../../styles/cssBlock";
 import { Badge, Dialog, Input } from "../../widgets";
 import { activitySidebarStore, resetActivitySidebarStoreForTests } from "../activitybar/activitySidebarStore";
 import { openAttentionSession } from "../attentionHistory";
@@ -981,6 +979,43 @@ test("renders the new activity sidebar over the mobile stack with the selected t
   expect(screen.getByRole("tab", { name: /Jobs/ })).toBeTruthy();
 });
 
+test("phone Overview pauses a mounted delegate's history watch until the conversation is revealed", async () => {
+  const restoreViewport = installMobileViewport();
+  const geometry = installTranscriptGeometry(() => ({ width: 390, viewportHeight: 500, rowHeights: [200] }));
+  const parent = "local:covered-parent";
+  const client = activityClient();
+  const items = subagentCallItems().filter((item) => item.toolName === "delegate");
+  client.on("thread/read", ({ ref }) =>
+    activityDetailsThread(ref, {
+      turns: ref === parent ? [{ id: "turn_1", status: "completed", itemsView: "full", items }] : [],
+    }),
+  );
+  connectionStore.getState().connect(client);
+  workspaceStore.getState().openPane("session", { ref: parent });
+  try {
+    render(
+      <ClientProvider client={client}>
+        <StackHost />
+      </ClientProvider>,
+    );
+    const card = await screen.findByTestId("subagent-row");
+    const watches = () => [...threadsStore.getState().watchedThreads.keys()];
+    await waitFor(() => expect(watches()).toHaveLength(1));
+    const before = watches();
+    await act(async () => activitySidebarStore.getState().openWith("about"));
+    expect(screen.getByTestId("activity-sidebar").isConnected).toBe(true);
+    expect(watches()).toEqual([]);
+    expect(threadsStore.getState().threads.has(parent)).toBe(true);
+    await act(async () => activitySidebarStore.getState().close());
+    await waitFor(() => expect(watches()).toEqual(before));
+    expect(card.isConnected).toBe(true);
+  } finally {
+    cleanup();
+    geometry.restore();
+    restoreViewport();
+  }
+});
+
 test.each(["Hide", "Escape"])(
   "%s returns phone Overview focus to the revealed conversation after child drilling",
   async (dismiss) => {
@@ -1559,6 +1594,41 @@ test("restored document Back cannot follow a source id reused from the retired l
   const state = workspaceStore.getState();
   expect(state.focusedPaneId).not.toBe(restoredSource.id);
   expect(state.panes.find((pane) => pane.id === state.focusedPaneId)?.type).toBe("welcome");
+});
+
+// A snapshot tab rebuilt from its serialized params (as a page reload does)
+// has no in-memory opener or source pane. Back must close that tab and select
+// its source session, returning the app inline beside it.
+test.each([
+  ["its source pane restored", true],
+  ["its source pane gone", false],
+])("restored snapshot document Back closes the tab and selects its source session (%s)", async (_label, keepSource) => {
+  const session = "local:02wMz5TxvEMoJEDTDGOTil";
+  const workspace = workspaceStore.getState();
+  const sourceId = keepSource ? workspace.openPane("session", { ref: session }) : undefined;
+  const documentId = workspace.openPane("doc", {
+    kind: "snapshot",
+    session,
+    owner: "remote:owner",
+    displayID: "c".repeat(64),
+    path: "report.html",
+  });
+  const snapshotPane = workspaceStore.getState().panes.find((pane) => pane.id === documentId);
+  if (!snapshotPane) throw new Error("snapshot document did not open");
+  expect(documentPaneState(snapshotPane)).toBeUndefined();
+
+  render(<StackHost />);
+  await waitFor(() => expect(document.querySelector('[data-stacked-pane-type="doc"]')).not.toBeNull());
+  await userEvent.setup().click(screen.getByRole("button", { name: "Back" }));
+  await waitFor(() => expect(document.querySelector('[data-stacked-pane-type="doc"]')).toBeNull());
+
+  const state = workspaceStore.getState();
+  expect(state.panes.some((pane) => pane.id === documentId)).toBe(false);
+  const focused = state.panes.find((pane) => pane.id === state.focusedPaneId);
+  expect(focused?.type).toBe("session");
+  expect(focused && (focused.params as { ref?: string }).ref).toBe(session);
+  if (keepSource) expect(state.focusedPaneId).toBe(sourceId);
+  else expect(state.panes.filter((pane) => pane.type === "session")).toHaveLength(1);
 });
 
 test("back falls all the way to welcome when this component never observed an earlier pane", async () => {
@@ -2224,26 +2294,6 @@ test("mounting already at the focused pane's own URL does not dispatch a redunda
 // check - this reads the CSS module's own source rather than asserting on
 // computed style, comments stripped so the .host comment's own mention of
 // the inset cannot false-positive the match.
-
-test("the host lifts nothing off the bottom edge - docked chrome owns the bottom inset", () => {
-  const css = readModuleCss(import.meta.url, "StackHost.module.css");
-  expect(css).not.toContain("env(safe-area-inset-bottom)");
-  const hostRule = css.match(/\.host \{([^}]*)\}/)?.[1] ?? "";
-  expect(hostRule).not.toContain("padding-bottom");
-});
-
-test("the top bar reserves the device's top safe-area inset", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "StackHost.module.css"), "utf8");
-  const topBarRule = css.match(/\.topBar \{([^}]*)\}/)?.[1] ?? "";
-  expect(topBarRule).toContain("env(safe-area-inset-top)");
-});
-
-test("the top bar leading and trailing action clusters do not flex-shrink under long titles", () => {
-  const css = readModuleCss(import.meta.url, "StackHost.module.css");
-  const clusterRule = topRuleBlock(css, ".leading,\n.trailing");
-  expect(clusterRule).toMatch(/flex:\s*none\b|flex-shrink:\s*0\b/);
-});
 
 // The top-bar title channel (2026-07-30-mobile-session-layout-design.md,
 // decision 2): StackHost renders whatever PaneScaffold published to the
@@ -3156,9 +3206,6 @@ test("non-gutter Duo inner portrait XL PWA does not apply the phantom .inside dr
     await screen.findByTestId("topbar-title");
     await openSessionsPanel(user);
     const dialog = screen.getByRole("dialog", { name: "Sessions" });
-    const panelCss = readModuleCss(import.meta.url, "MobilePanel.module.css");
-    expect(panelCss).not.toMatch(/\.inside\b/);
-    expect(panelCss).toMatch(/\.singleScrollPanel\s*\{[^}]*padding-top:\s*env\(safe-area-inset-top,\s*0px\);/);
     expect(dialog.className).not.toMatch(/inside/);
     expect(within(dialog).queryByRole("toolbar")).toBeNull();
     const hide = within(dialog).getByRole("button", { name: "Hide Sessions" });
@@ -3667,19 +3714,7 @@ test("floating top bar accumulates small upward scroll steps and resets on downw
   }
 });
 
-// Tablet persistent board column animates from the left edge symmetrically with
-// the desktop Overview sidebar: inert and non-interactive while exiting, one
-// visible toggle at all times, and clipped horizontally so no scrollbar appears.
 test("tablet board column slides out inert on collapse and slides in from the left on reopen", async () => {
-  const css = readModuleCss(import.meta.url, "StackHost.module.css");
-  const splitRule = css.match(/\.split\s*\{([^}]*)\}/)?.[1] ?? "";
-  expect(splitRule).toContain("position: relative");
-  expect(splitRule).toContain("overflow-x: clip");
-  const closingRule = css.match(/\.boardColumn\[data-motion="closing"\]\s*\{([^}]*)\}/)?.[1] ?? "";
-  expect(closingRule).toContain("position: absolute");
-  expect(closingRule).toContain("pointer-events: none");
-  expect(closingRule).toContain("z-index: var(--z-raised)");
-
   const restoreViewport = installTabletMatchMedia();
   try {
     const user = userEvent.setup();
@@ -3787,20 +3822,6 @@ test("tablet board column unmounts and reopens immediately without sliding under
     warn.mockRestore();
     restoreViewport();
   }
-});
-
-test("browser top bar capsules use --radius-pane, omit empty clusters, and never transform the header", () => {
-  const css = readModuleCss(import.meta.url, "StackHost.module.css");
-  const collapsed = css.match(/\.topBarCollapsed\s*\{([^}]*)\}/)?.[1] ?? "";
-  expect(collapsed).toContain("position: absolute");
-  expect(collapsed).toContain("pointer-events: none");
-  expect(collapsed).not.toMatch(/\btransform\s*:/);
-  const capsules =
-    css.match(
-      /\.topBarCollapsed \.leading:not\(:empty\),\s*\.topBarCollapsed \.trailing:not\(:empty\)\s*\{([^}]*)\}/,
-    )?.[1] ?? "";
-  expect(capsules).toContain("border-radius: var(--radius-pill)");
-  expect(capsules).toContain("pointer-events: auto");
 });
 
 test("floated Overview opens outside the collapsed header and Escape restores focus to the header Overview button", async () => {

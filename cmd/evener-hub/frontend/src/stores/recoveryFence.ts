@@ -1,4 +1,4 @@
-import type { ThreadModel } from "@evener/appwire-client";
+import { hasForeignHarness, type ThreadModel } from "@evener/appwire-client";
 
 // The recovery fence. A session carrying a restart-blocking
 // obligation (a Stop in flight, or a snapshot the daemon reports as
@@ -80,21 +80,26 @@ export interface ResumeOnlySignals {
   mutationStateAuthoritative?: boolean;
 }
 
-export function isResumeOnly(model: Pick<ThreadModel, "resumeOnlyFoldable">, signals: ResumeOnlySignals = {}): boolean {
+type HarnessRecovery = Pick<ThreadModel, "harness" | "resumeRequired">;
+
+export function isResumeOnly(
+  model: Pick<ThreadModel, "resumeOnlyFoldable"> & HarnessRecovery,
+  signals: ResumeOnlySignals = {},
+): boolean {
   return (
     model.resumeOnlyFoldable === true &&
+    !hasForeignHarness(model) &&
     signals.uncertainMessages !== true &&
     signals.stopInFlight !== true &&
     signals.queuedNonSend !== true
   );
 }
 
-// A snapshot the pane shows as retained by its owning session: its uncertain
-// rows are the owner's to reconcile, and the pane offers the owner's link and a
-// Refresh - never a resume, because the hub refuses to resume a session another
-// session still owns. Any parent ref counts, local or remote. The ONE
-// definition, consumed by the Send-resumes face here, the session notice, and
-// SessionChrome's force-stop eligibility.
+// A snapshot the pane treats as retained by its owning session: its uncertain
+// rows are the owner's to reconcile, and it never resumes, because the hub
+// refuses to resume a session another session still owns. Any parent ref
+// counts, local or remote. The ONE definition, consumed by the Send-resumes
+// face here and SessionChrome's force-stop eligibility.
 export function ownerRetainedRef(
   model: Pick<ThreadModel, "status" | "parentRef">,
   mutationStateAuthoritative: boolean,
@@ -108,6 +113,22 @@ export function ownerRetainedRef(
     : undefined;
 }
 
+// The parent ref for a child session another agent manages and whose composer
+// the footer replaces with the parent handoff. A child served by its parent
+// carries the parent's serving instance in instanceId while threadId names the
+// child; an own-daemon delegate has its own thread and instance identity.
+// Independent forks and own-daemon delegates keep their composer when a
+// disconnect clears mutation authority. Older daemons omit instanceId, so an
+// absent value still uses the retained check rather than dropping the handoff.
+export function ownerHandoffRef(
+  model: Pick<ThreadModel, "status" | "parentRef" | "kind" | "threadId" | "instanceId">,
+  mutationStateAuthoritative: boolean,
+): string | undefined {
+  if (model.kind === "fork") return undefined;
+  if (model.instanceId && model.instanceId === model.threadId) return undefined;
+  return ownerRetainedRef(model, mutationStateAuthoritative);
+}
+
 // The recovery fence's Send-driven face: any session carrying a
 // restart-blocking obligation. Send is the single recovery action; the store's
 // driver resumes before the parked send dispatches. Two shapes keep their own
@@ -119,11 +140,11 @@ export function ownerRetainedRef(
 // non-send row, an unconfirmed exit, the connection fence, and a draining Stop
 // (the driver waits the drain out) - offers Send.
 export function isSendResumes(
-  model: Pick<ThreadModel, "resumeOnlyFoldable" | "status" | "parentRef">,
+  model: Pick<ThreadModel, "resumeOnlyFoldable" | "status" | "parentRef"> & HarnessRecovery,
   restartObligated: boolean,
   signals: ResumeOnlySignals = {},
 ): boolean {
-  if (!restartObligated) return false;
+  if (!restartObligated || hasForeignHarness(model)) return false;
   if (model.status.type === "restartRequired") return false;
   if (ownerRetainedRef(model, signals.mutationStateAuthoritative === true) !== undefined) return false;
   return !isResumeOnly(model, signals);

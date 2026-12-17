@@ -18,8 +18,8 @@ func fuzzScenarioDecisionStoresSurfaceStorageFailures(t *testing.T) {
 	t.Run("setters callbacks and empty paths", func(t *testing.T) {
 		calls := 0
 		a := closeOnCleanup(t, NewArchiveStore("").SetFs(afero.NewMemMapFs()))
-		a.SetOnChange(func() { calls++ })
-		a.fireChange()
+		a.SetOnChange(func(ArchiveKey) { calls++ })
+		a.fireChange(ArchiveKey{})
 		if err := a.Set("", "session", "s", true, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +77,7 @@ func fuzzScenarioDecisionStoresSurfaceStorageFailures(t *testing.T) {
 		}
 
 		i := closeOnCleanup(t, NewPastIndexWithDB("", "x").SetFs(failingFs{Fs: afero.NewMemMapFs(), mkdirErr: errBoom}))
-		if err := i.rebuildFTS(nil); !errors.Is(err, errBoom) {
+		if err := i.rebuildFTS(nil, nil); !errors.Is(err, errBoom) {
 			t.Fatal(err)
 		}
 		if err := chmodSQLiteIndexFilesFS(failingFs{Fs: afero.NewMemMapFs(), chmodErr: errBoom}, "x"); !errors.Is(err, errBoom) {

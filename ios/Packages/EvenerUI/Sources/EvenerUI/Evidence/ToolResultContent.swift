@@ -23,6 +23,7 @@ extension ToolPayload {
 struct ToolResultContent: View {
     let parts: [ToolPayload.Part]
     var compact = false
+    var rendersTerminalOutput = false
     let scope: SessionScope
     @State private var limit = 20
 
@@ -33,11 +34,21 @@ struct ToolResultContent: View {
                 switch parts[index] {
                 case .text(let text):
                     ToolProse(source: text, compact: compact)
+                case .completionReceipt(let text):
+                    if compact {
+                        Text(verbatim: String(text.prefix(320))).textStyle(.supporting).lineLimit(3)
+                    } else {
+                        Text(verbatim: text).textStyle(.supporting).textSelection(.enabled)
+                    }
                 case .literal(let text):
                     if compact {
                         let preview = text.prefix(320)
                         let end = preview.lastIndex(where: { !$0.isNewline }).map { preview.index(after: $0) } ?? preview.startIndex
-                        Text(verbatim: String(preview[..<end])).textStyle(.code).lineLimit(3)
+                        let window = String(preview[..<end])
+                        let output = rendersTerminalOutput
+                            ? Text(AttributedString(terminalLines: TerminalOutput(parsing: window).lines))
+                            : Text(verbatim: window)
+                        output.textStyle(.code).lineLimit(3)
                     } else {
                         CodeBlockView(code: text, surface: .plain)
                     }
@@ -50,9 +61,9 @@ struct ToolResultContent: View {
                     ToolValueContent(value: value, compact: compact)
                 case .image(let image):
                     EvidenceImages(scope: scope, images: [image])
-                case .attachment(let kind, let mimeType, let uri):
+                case .attachment(let kind, let mimeType, let uri, let name):
                     VStack(alignment: .leading, spacing: 3) {
-                        Label { Text(verbatim: mimeType ?? kind.capitalized) } icon: { Image(systemName: "paperclip") }
+                        Label { Text(verbatim: name ?? mimeType ?? kind.capitalized) } icon: { Image(systemName: "paperclip") }
                         if let uri, !uri.hasPrefix("data:") {
                             if let url = URL(string: uri), MarkdownLinks.isExternal(url) {
                                 Link(destination: url) { Text(verbatim: uri) }

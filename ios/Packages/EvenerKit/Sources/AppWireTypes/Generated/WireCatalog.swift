@@ -37,6 +37,9 @@ public enum WireProtocol {
         "evener/dirs/create",
         "evener/files/search",
         "evener/git/head",
+        "evener/harness/action",
+        "evener/harness/list",
+        "evener/harness/options",
         "evener/harnesses/list",
         "evener/instance/create",
         "evener/instance/edit",
@@ -427,7 +430,7 @@ extension WireMethod where Params == ProjectDeleteParams, Result == ProjectDelet
 }
 
 extension WireMethod where Params == SessionDeleteParams, Result == SessionDeleteResponse {
-    /// Deletes one ended or confirmed-crashed local session; live or concurrently reserved targets are returned in skipped, and successful cleanup includes its committed navigation receipt.
+    /// Deletes one ended or confirmed-crashed local session; by default only the named session is removed, and includeChildren also removes an ended ACP root's delegated child transcripts after its tree-delete confirmation. Live or concurrently reserved targets are returned in skipped, and successful cleanup includes its committed navigation receipt.
     public static var evenerSessionDelete: WireMethod<SessionDeleteParams, SessionDeleteResponse> { WireMethod<SessionDeleteParams, SessionDeleteResponse>("evener/session/delete") }
 }
 
@@ -481,6 +484,21 @@ extension WireMethod where Params == HarnessListParams, Result == HarnessListRes
     public static var evenerHarnessesList: WireMethod<HarnessListParams, HarnessListResponse> { WireMethod<HarnessListParams, HarnessListResponse>("evener/harnesses/list") }
 }
 
+extension WireMethod where Params == NoParams, Result == HarnessInventoryResponse {
+    /// Lists external harnesses and operations on this host.
+    public static var evenerHarnessList: WireMethod<NoParams, HarnessInventoryResponse> { WireMethod<NoParams, HarnessInventoryResponse>("evener/harness/list") }
+}
+
+extension WireMethod where Params == HarnessActionParams, Result == HarnessActionResponse {
+    /// Starts an external harness operation on this host.
+    public static var evenerHarnessAction: WireMethod<HarnessActionParams, HarnessActionResponse> { WireMethod<HarnessActionParams, HarnessActionResponse>("evener/harness/action") }
+}
+
+extension WireMethod where Params == HarnessOptionsParams, Result == HarnessOptionsResponse {
+    /// Lists the config option selectors one external harness advertises for new sessions.
+    public static var evenerHarnessOptions: WireMethod<HarnessOptionsParams, HarnessOptionsResponse> { WireMethod<HarnessOptionsParams, HarnessOptionsResponse>("evener/harness/options") }
+}
+
 extension WireMethod where Params == UpgradeParams, Result == UpgradeResponse {
     /// Performs or reports an Evener binary upgrade.
     public static var evenerUpgrade: WireMethod<UpgradeParams, UpgradeResponse> { WireMethod<UpgradeParams, UpgradeResponse>("evener/upgrade") }
@@ -499,6 +517,31 @@ extension WireMethod where Params == UpdateApplyParams, Result == UpdateApplyRes
 extension WireMethod where Params == HubRestartParams, Result == HubRestartResponse {
     /// Execs the binary at the hub's recorded launch path in place, after verifying it is a working Evener binary; refused when the platform has no in-place exec or the launch path is unusable.
     public static var evenerHubRestart: WireMethod<HubRestartParams, HubRestartResponse> { WireMethod<HubRestartParams, HubRestartResponse>("evener/hub/restart") }
+}
+
+extension WireMethod where Params == NoParams, Result == ScheduleListResponse {
+    /// Lists scheduled jobs on this hub with definitions, derived next occurrences, runtime summaries, schedules directory, and load warnings.
+    public static var evenerHubScheduleList: WireMethod<NoParams, ScheduleListResponse> { WireMethod<NoParams, ScheduleListResponse>("evener/hub/schedule/list") }
+}
+
+extension WireMethod where Params == ScheduleRunsParams, Result == ScheduleRunsResponse {
+    /// Pages one scheduled job's terminal run records, newest first.
+    public static var evenerHubScheduleRuns: WireMethod<ScheduleRunsParams, ScheduleRunsResponse> { WireMethod<ScheduleRunsParams, ScheduleRunsResponse>("evener/hub/schedule/runs") }
+}
+
+extension WireMethod where Params == ScheduleSetEnabledParams, Result == EmptyResponse {
+    /// Rewrites enabled in one scheduled job's TOML definition, clearing a streak pause and rebasing last_slot when enabling, and confirms Disable only once the job can no longer dispatch.
+    public static var evenerHubScheduleSetEnabled: WireMethod<ScheduleSetEnabledParams, EmptyResponse> { WireMethod<ScheduleSetEnabledParams, EmptyResponse>("evener/hub/schedule/set_enabled") }
+}
+
+extension WireMethod where Params == ScheduleRunNowParams, Result == ScheduleRunNowResponse {
+    /// Starts one manual run for a scheduled job without modifying last_slot; refuses with active_run while a run is live or target_busy when the target is busy.
+    public static var evenerHubScheduleRunNow: WireMethod<ScheduleRunNowParams, ScheduleRunNowResponse> { WireMethod<ScheduleRunNowParams, ScheduleRunNowResponse>("evener/hub/schedule/run_now") }
+}
+
+extension WireMethod where Params == ScheduleDeleteParams, Result == EmptyResponse {
+    /// Removes a scheduled job's TOML definition file and cancels any live run.
+    public static var evenerHubScheduleDelete: WireMethod<ScheduleDeleteParams, EmptyResponse> { WireMethod<ScheduleDeleteParams, EmptyResponse>("evener/hub/schedule/delete") }
 }
 
 extension WireMethod where Params == AuthStatusParams, Result == AuthStatusResponse {
@@ -614,6 +657,11 @@ extension WireMethod where Params == InstanceRemoveParams, Result == InstanceLis
 extension WireMethod where Params == InstanceSetDefaultParams, Result == InstanceListResponse {
     /// Sets the default provider instance; returns the updated list.
     public static var evenerInstanceSetDefault: WireMethod<InstanceSetDefaultParams, InstanceListResponse> { WireMethod<InstanceSetDefaultParams, InstanceListResponse>("evener/instance/setDefault") }
+}
+
+extension WireMethod where Params == InstanceSetDisabledParams, Result == InstanceListResponse {
+    /// Sets one instance's hub availability; returns the updated list.
+    public static var evenerInstanceSetDisabled: WireMethod<InstanceSetDisabledParams, InstanceListResponse> { WireMethod<InstanceSetDisabledParams, InstanceListResponse>("evener/instance/setDisabled") }
 }
 
 extension WireMethod where Params == InstanceSetModelDisabledParams, Result == InstanceListResponse {
@@ -776,6 +824,11 @@ extension WireMethod where Params == SandboxEscalationResolveParams, Result == E
     public static var evenerSandboxEscalationResolve: WireMethod<SandboxEscalationResolveParams, EmptyResponse> { WireMethod<SandboxEscalationResolveParams, EmptyResponse>("evener/sandbox/escalation/resolve") }
 }
 
+extension WireMethod where Params == ACPPermissionResolveParams, Result == EmptyResponse {
+    /// Deliver the selected ACP option to the live worker that owns this request.
+    public static var evenerAcpPermissionResolve: WireMethod<ACPPermissionResolveParams, EmptyResponse> { WireMethod<ACPPermissionResolveParams, EmptyResponse>("evener/acp/permission/resolve") }
+}
+
 extension WireMethod where Params == DelegateStopParams, Result == DelegateStopResponse {
     /// Ends one subagent's current run at the user's request (S6): that subagent alone, while the subagents it started keep running; the root's daemon serves it, the hub relays. Answers stopping or notRunning.
     public static var evenerDelegateStop: WireMethod<DelegateStopParams, DelegateStopResponse> { WireMethod<DelegateStopParams, DelegateStopResponse>("evener/delegate/stop") }
@@ -889,6 +942,11 @@ extension WireMethod where Params == SessionImageParams, Result == SessionImageR
 extension WireMethod where Params == SessionDocumentParams, Result == SessionDocumentResponse {
     /// Reads one document out of the recipient hub's own local session state for the controller's host-qualified /doc/file proxy (S7): the path is resolved inside the session's working directory by the local route's rule and refused as pathOutsideSession when it leads out; the answer is the file's first 512 KiB, its true size, the sha256 of the whole file (up to 16 MiB) and its modification time. Never an HTTP route.
     public static var evenerSessionDocument: WireMethod<SessionDocumentParams, SessionDocumentResponse> { WireMethod<SessionDocumentParams, SessionDocumentResponse>("evener/session/document") }
+}
+
+extension WireMethod where Params == HTMLDisplayReadParams, Result == HTMLDisplayReadResponse {
+    /// Reads immutable HTML source only when the recipient owns a matching successful display in the named local session.
+    public static var evenerHtmlDisplayRead: WireMethod<HTMLDisplayReadParams, HTMLDisplayReadResponse> { WireMethod<HTMLDisplayReadParams, HTMLDisplayReadResponse>("evener/htmlDisplay/read") }
 }
 
 extension WireMethod where Params == SessionDocumentChunkParams, Result == SessionDocumentChunkResponse {
@@ -1016,6 +1074,11 @@ extension WireNotification where Params == NoticesListResponse {
     public static var evenerNoticesChanged: WireNotification<NoticesListResponse> { WireNotification<NoticesListResponse>("evener/notices/changed") }
 }
 
+extension WireNotification where Params == NoParams {
+    /// Hub-derived: a scheduled job definition or its run state changed; open Schedules panes refresh immediately. Hub-originated; never sent by daemons.
+    public static var evenerHubScheduleUpdated: WireNotification<NoParams> { WireNotification<NoParams>("evener/hub/schedule/updated") }
+}
+
 extension WireNotification where Params == ThreadResyncParams {
     /// Hub-originated hint asking clients to re-read one thread after relay recovery or a hub-owned setting change.
     public static var evenerThreadResync: WireNotification<ThreadResyncParams> { WireNotification<ThreadResyncParams>("evener/thread/resync") }
@@ -1054,6 +1117,11 @@ extension WireNotification where Params == SandboxEscalationRequested {
 extension WireNotification where Params == SandboxEscalationResolved {
     /// A previously-raised sandbox escalation left the pending set — resolved, turn-interrupted, or cleared by session close (M7); every OTHER subscribed client clears its now-stale copy of the card.
     public static var evenerSandboxEscalationResolved: WireNotification<SandboxEscalationResolved> { WireNotification<SandboxEscalationResolved>("evener/sandbox/escalation/resolved") }
+}
+
+extension WireNotification where Params == ACPPermissionsChangedParams {
+    /// Replace the pending ACP permission cards for this thread.
+    public static var evenerAcpPermissionsChanged: WireNotification<ACPPermissionsChangedParams> { WireNotification<ACPPermissionsChangedParams>("evener/acp/permissions/changed") }
 }
 
 extension WireNotification where Params == TranscriptDisplayChangedParams {

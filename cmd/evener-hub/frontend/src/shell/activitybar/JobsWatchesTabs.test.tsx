@@ -68,7 +68,8 @@ test("jobs show supplied terminal status and have no invented transcript action"
   expect(screen.getByText("real status")).toBeTruthy();
   const row = screen.getByText("real status").closest("[aria-description]");
   expect(row?.getAttribute("aria-description")).toBe("Command failed");
-  expect(row?.querySelector("[data-activity-meta]")?.getAttribute("data-failed")).toBe("true");
+  // The strip states the failed word visibly, in the row's own status voice.
+  expect(row?.querySelector("[data-activity-word]")?.textContent).toBe("Command failed");
   expect(screen.queryByRole("button", { name: /real status/ })).toBeNull();
 });
 test("job history uses its direct-session summary and waits for unknown totals", async () => {
@@ -132,8 +133,8 @@ test("watch tab reads typed receiver state and preserves cadence/delivery vocabu
   connectionStore.getState().connect(client);
   render(<WatchesTab now={NOW} scope={scope()} />);
   expect(await screen.findByText("heartbeat")).toBeTruthy();
-  expect(screen.getByText("every 5m · armed")).toBeTruthy();
-  expect(screen.getByText("after 10m · 1 delivery · not armed")).toBeTruthy();
+  expect(screen.getByText("armed · every 5m")).toBeTruthy();
+  expect(screen.getByText("ended · after 10m · 1 delivery")).toBeTruthy();
   expect(client.calls.filter((c) => c.method === "evener/thread/jobs/list")).toHaveLength(0);
 });
 

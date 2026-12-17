@@ -363,7 +363,7 @@ func validateNavigationManifestRaw(raw json.RawMessage) bool {
 	if json.Unmarshal(raw, &top) != nil {
 		return false
 	}
-	if !navigationRawObjectExact(top["attentionSummary"], []string{"needsYou", "error", "working"}) ||
+	if !navigationRawObjectWithOptional(top["attentionSummary"], []string{"needsYou", "error", "working"}, []string{"waiting"}) ||
 		!navigationRawObjectExact(top["sections"], []string{"live", "needs_you", "pin_sections"}) ||
 		!navigationRawObjectExact(top["catalogs"], []string{"projects", "archived_projects", "test_runs"}) {
 		return false
@@ -424,6 +424,7 @@ func navigationManifestValuesValid(metadata hubapi.NavigationManifest) bool {
 	}
 	counts := []int{
 		metadata.AttentionSummary.NeedsYou, metadata.AttentionSummary.Error, metadata.AttentionSummary.Working,
+		metadata.AttentionSummary.Waiting,
 		metadata.Sections.Live.Count, metadata.Sections.NeedsYou.Count, metadata.Sections.PinSections.Count,
 		metadata.Catalogs.Projects.Count, metadata.Catalogs.ArchivedProjects.Count, metadata.Catalogs.TestRuns.Count,
 	}
@@ -531,6 +532,21 @@ func navigationProjectSummaryValid(value hubapi.NavigationProjectSummary) bool {
 		if !navigationSchemaIdentity(source, false) {
 			return false
 		}
+	}
+	if len(value.Members) > maxNavigationProjectMembers {
+		return false
+	}
+	seenMembers := make(map[string]bool, len(value.Members))
+	for _, member := range value.Members {
+		if !navigationSchemaIdentity(member.Key, false) || !navigationSchemaIdentity(member.Source, false) ||
+			len(member.WorkingDir) > maxNavigationWorkingDirBytes || !utf8.ValidString(member.WorkingDir) {
+			return false
+		}
+		identity := member.Source + "\x00" + member.Key
+		if seenMembers[identity] {
+			return false
+		}
+		seenMembers[identity] = true
 	}
 	for _, count := range counts {
 		if !navigationIntCount(count) {

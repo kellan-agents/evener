@@ -11,10 +11,13 @@ final class NewSessionTests: EvenerUITestCase {
     func testSelectedSkillAndFileMentionReachTheFirstTurn() {
         launch("-demo", "-sheet", "new-session")
         waitFor("newSession.project")
+        waitFor(app.keyboards.firstMatch)
         type("/test", into: "newSession.prompt")
         tap("completion.skill.test-plan")
-        waitFor("completion.selected.test-plan")
-        type("@README", into: "newSession.prompt")
+        let prompt = waitFor("newSession.prompt")
+        waitUntil("the skill stays inline at the insertion point") { (prompt.value as? String)?.contains("/test-plan") == true }
+        prompt.typeText("@README")
+        waitUntil("typing continues after the inline skill") { prompt.value as? String == "/test-plan @README" }
         tap("completion.file.README.md")
         tap("newSession.start")
         waitFor("dock.field")
@@ -24,6 +27,7 @@ final class NewSessionTests: EvenerUITestCase {
 
     func testAdvancedOverrideSurvivesReopeningTheLaunchDraft() {
         launch("-demo", "-sheet", "new-session")
+        scrollUntilVisible(element("newSession.options"))
         tap("newSession.options")
         tap("newSession.advanced")
         tap("newSession.advanced.maxRounds")
@@ -37,6 +41,7 @@ final class NewSessionTests: EvenerUITestCase {
         tap("sheet.newSession.cancel")
         tap("newSession.keepDraft")
         tap("board.newSession")
+        scrollUntilVisible(element("newSession.options"))
         tap("newSession.options")
         tap("newSession.advanced")
         tap("newSession.advanced.maxRounds")
@@ -48,18 +53,21 @@ final class NewSessionTests: EvenerUITestCase {
 
     func testLaunchOptionsSurviveReturningToThePrompt() {
         launch("-demo", "-sheet", "new-session")
+        scrollUntilVisible(element("newSession.options"))
         tap("newSession.options")
         let manager = waitFor("newSession.manager")
         XCTAssertEqual(manager.value as? String, "0")
         manager.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         waitUntil(manager, is: "value == '1'")
         goBack()
+        scrollUntilVisible(element("newSession.options"))
         tap("newSession.options")
         XCTAssertEqual(waitFor("newSession.manager").value as? String, "1")
     }
 
     func testInspectingPluginContentsPreservesTheLaunchSelection() {
         launch("-demo", "-sheet", "new-session")
+        scrollUntilVisible(element("newSession.options"))
         tap("newSession.options")
         let plugin = waitFor("newSession.plugin.toggle.review")
         let before = plugin.value as? String
@@ -96,6 +104,24 @@ final class NewSessionTests: EvenerUITestCase {
         // At the larger text sizes the new session's row starts below the fold.
         scrollUntilVisible(rows.firstMatch)
         XCTAssertEqual(rows.count, 1)
+    }
+
+    func testCommandReturnStartsTheFocusedPromptWhileReturnAddsALine() {
+        launch("-demo", "-sheet", "new-session")
+        waitFor("newSession.project")
+        waitFor(app.keyboards.firstMatch)
+        let editor = waitFor("newSession.prompt")
+        editor.typeText("Review the harbor")
+        editor.typeText("\n")
+        editor.typeText("Check its changelog")
+        waitUntil("plain Return adds a line break to the prompt") {
+            editor.value as? String == "Review the harbor\nCheck its changelog"
+        }
+        waitUntil(waitFor("newSession.start"), is: "isEnabled == true")
+        // XCTest synthesizes the hardware Return key from a line feed.
+        editor.typeKey("\n", modifierFlags: .command)
+        waitUntilGone(editor)
+        waitFor("dock.field")
     }
 
     func testTheDraftSurvivesClosingTheSheetUntilDeleted() {
@@ -197,7 +223,9 @@ final class NewSessionTests: EvenerUITestCase {
 
     func testTheModelPickerGroupsRecentAndProvidersAndSearches() {
         launch("-demo", "-sheet", "new-session")
-        waitFor("newSession.model").tap()
+        let model = waitFor("newSession.model")
+        let modelBefore = model.label
+        model.tap()
         let options = app.descendants(matching: .any).matching(identifier: "newSession.model.option")
         let providers = app.descendants(matching: .any).matching(identifier: "newSession.model.provider")
         // Recently used first, then one group for each of the demo's two
@@ -217,7 +245,8 @@ final class NewSessionTests: EvenerUITestCase {
         XCTAssertFalse(element("newSession.model.recent").exists)
         shot("new-session-model-search")
         options.firstMatch.tap()
-        XCTAssertTrue(options.firstMatch.isSelected)
+        // Choosing returns to the form, with the chosen model on its row.
+        waitUntil(model, is: "label != %@", modelBefore)
     }
 
     func testModelEffortAndAccessEachChangeTheirRow() {
@@ -227,15 +256,18 @@ final class NewSessionTests: EvenerUITestCase {
         model.tap()
         let options = app.descendants(matching: .any).matching(identifier: "newSession.model.option")
         waitFor(options.firstMatch).tap()
-        // A model with efforts keeps the page open for one.
-        let effort = waitFor("newSession.effort")
+        waitFor("newSession.project")
+        waitUntil(model, is: "label != %@", modelBefore)
+        let modelChosen = model.label
+        // Choosing returns to the form, where the effort is its own row.
+        let effort = element("newSession.effort")
+        scrollUntilVisible(effort)
         let effortBefore = effort.label
         effort.tap()
         waitFor(first("newSession.effort.option.")).tap()
         waitUntil(effort, is: "label != %@", effortBefore)
+        XCTAssertEqual(model.label, modelChosen)
         shot("new-session-model")
-        goBack()
-        waitUntil(model, is: "label != %@", modelBefore)
 
         let access = element("newSession.access")
         scrollUntilVisible(access)
@@ -249,6 +281,35 @@ final class NewSessionTests: EvenerUITestCase {
         mode.tap()
         waitUntil(access, is: "label != %@", accessBefore)
         shot("new-session-chosen")
+    }
+
+    func testEffortChangesWithoutReselectingTheModel() {
+        launch("-demo", "-sheet", "new-session")
+        let draft = "Tidy the tide tables"
+        type(draft, into: "newSession.prompt")
+        let model = element("newSession.model")
+        scrollUntilVisible(model)
+        let modelBefore = model.label
+        model.tap()
+        let options = app.descendants(matching: .any).matching(identifier: "newSession.model.option")
+        waitFor(options.firstMatch).tap()
+        // Choosing a model with efforts returns to the form, where the
+        // effort is its own row and the draft is untouched.
+        waitFor("newSession.project")
+        waitUntil(model, is: "label != %@", modelBefore)
+        let modelChosen = model.label
+        XCTAssertEqual(waitFor("newSession.prompt").value as? String, draft)
+
+        let effort = element("newSession.effort")
+        scrollUntilVisible(effort)
+        let effortBefore = effort.label
+        effort.tap()
+        waitFor(first("newSession.effort.option.")).tap()
+        waitUntil(effort, is: "label != %@", effortBefore)
+        // The effort changed on its own row; the model and the draft stayed.
+        XCTAssertEqual(model.label, modelChosen)
+        XCTAssertEqual(waitFor("newSession.prompt").value as? String, draft)
+        shot("new-session-effort")
     }
 
     func testRotatingWhileTypingKeepsEveryWord() {

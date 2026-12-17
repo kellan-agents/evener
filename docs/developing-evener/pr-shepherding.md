@@ -1,6 +1,6 @@
 # Shepherding a PR through RoboRev and the merge queue
 
-This runbook covers pre-PR preparation, review rounds, RoboRev triage, merge-queue handling, and post-squash follow-up branching. For frontend formatting and gate rules before pushing, see [frontend-gates.md](frontend-gates.md).
+This runbook covers pre-PR preparation, review rounds, RoboRev triage, merge-queue handling, parallel PR sequencing, and post-squash follow-up branching. For frontend formatting and gate rules before pushing, see [frontend-gates.md](frontend-gates.md).
 
 ## Pre-PR quality and skills
 
@@ -23,7 +23,7 @@ GitHub occasionally drops `pull_request` events, leaving a push with zero CI run
 scripts/ops/pr-ci-watchdog.sh --pr <N>
 ```
 
-The watchdog verifies that an expected run appeared on the pushed head and dispatches the workflow itself if GitHub dropped the event, without double-dispatching when GitHub delivered it. Its default workflow (`ios-swift.yml`) fires only on native-path pushes; pass `--workflow <file>` for other dispatchable workflows.
+The watchdog verifies that an expected run appeared on the pushed head and dispatches the workflow itself if GitHub dropped the event, without double-dispatching when GitHub delivered it. Its default workflow (`ios-swift.yml`) fires only on native-path pushes; pass `--workflow <file>` for other dispatchable workflows, such as `--workflow ci.yml` for a push whose CI run never appeared.
 
 ## Reading every RoboRev surface
 
@@ -53,6 +53,8 @@ Keep review fixes proportional to the change and avoid designing for speculative
 
 ### When an unfixed finding earns a GitHub issue
 
+This bar applies to every review source: `par`, `/simplify-code`, reuse,
+efficiency, and altitude passes, and RoboRev, not only post-PR RoboRev rounds.
 File an issue for an unfixed non-blocking finding **only** when all three hold:
 
 1. **Concrete consequence:** the finding names a user-visible defect, data or work loss, crash/hang, broken contract, or real operational cost verified against current code.
@@ -62,10 +64,10 @@ File an issue for an unfixed non-blocking finding **only** when all three hold:
    - speculative abstractions for future callers or hypothetical next variants (unifying two or three small switches, policy bags over a tiny closed union, meta-frameworks for "the next kind");
    - widening production wire, trace, or config schemas solely to shield a test script or pamper a rare edge case;
    - tests of test harnesses, unobserved theoretical guard windows, or extra machinery around one-time legacy migration paths;
-   - unprofiled micro-optimizations (extra syscalls or a few bytes on a cold path with no measured bottleneck) or wording polish on rare error templates;
+   - unprofiled micro-optimizations (extra syscalls or a few bytes on a cold path with no measured bottleneck) or wording polish on rare error templates; stateful caches and custom decoders need a live profile sample, not just synthetic operation counts;
    - refuted findings (post the refutation comment on the PR and file nothing).
 
-Before opening any issue, search open GitHub issues by symbol, file, and mechanism; if one already tracks the same mechanism, comment there instead of opening a duplicate. When an issue is warranted, include five details: location, reachable trigger, concrete impact, why it was left out of the PR (naming the simplest alternative if a fix would add machinery), and a link to the PR. Because this repository is public, never file details of an exploitable security issue publicly; raise security problems directly with the developer.
+Before opening any issue, search open GitHub issues by symbol, file, and mechanism; if one already tracks the same mechanism, comment there instead of opening a duplicate. When an issue is warranted, include five details: location, reachable trigger, concrete impact, why it was left out of the PR (naming the simplest alternative if a fix would add machinery), and a link to the PR. Never open a public GitHub issue for a defect in code not yet merged to `main`; record deferred non-security branch findings in the PR body and file post-merge only if still live on `main`. Because this repository is public, never file details of an exploitable security issue publicly; raise security problems directly with the developer, including while a fix is pending.
 
 ## Merging through the merge queue
 
@@ -117,6 +119,13 @@ RoboRev never reads rebuttals, so a PR whose only remaining medium-or-above find
 gh pr merge <N> --repo prime-radiant-inc/evener --squash --admin
 ```
 
+## Sequencing parallel and sibling PRs
+
+Open and shepherd each slice against `origin/main` as soon as the symbols and behavior it depends on exist on `main`:
+
+- **Overlapping files:** Hold a PR only when it depends on unmerged code. When two open PRs edit disjoint hunks in the same file, let the merge queue test and land both untouched; merge `origin/main` into the second open PR only if the first PR's landing produces an actual merge conflict or merge-ref failure (avoid rebasing or force-pushing an already-pushed PR without permission).
+- **Local preparation before waiting:** When a slice depends on an unmerged PR to land, build, test, `/simplify-code`, and `par`-review the stacked branch locally in an isolated worktree before yielding on a watch. Once the upstream PR squash-merges, run `git fetch origin main --no-tags` so local `origin/main` includes the squash commit, then replay only the unpushed stacked commits with `git rebase --onto origin/main <old-tip> <branch>` (see below) before pushing and opening the PR.
+
 ## Branching follow-ups after a squash merge
 
 After a squash merge, the feature branch's commits still exist locally and on `origin`, with no ancestry link to `main`'s squash commit. Always branch follow-up work from `origin/main`, never from the merged branch's tip (which re-opens already-landed changes and conflicts with the squash commit).
@@ -124,6 +133,7 @@ After a squash merge, the feature branch's commits still exist locally and on `o
 If a follow-up branch was already cut from the old tip, repair it with:
 
 ```sh
+git fetch origin main --no-tags
 git rebase --onto origin/main <old-tip> <branch>
 git diff --stat origin/main...HEAD
 ```

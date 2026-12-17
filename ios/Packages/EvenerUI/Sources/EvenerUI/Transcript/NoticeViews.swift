@@ -6,7 +6,8 @@ import SwiftUI
 
 // What the system says in a transcript: notices as small captions,
 // warnings as amber chips, what a delegate, a job or a watch delivered as
-// cards, a failed turn's cap, time markers, and the seen divider.
+// rows that go to it, a failed turn's cap, time markers, and the seen
+// divider.
 
 /// A system notice or a steer: a small caption. One that holds
 /// text for the agent opens to it in place.
@@ -20,36 +21,14 @@ struct NoticeView: View {
     let openJob: (String) -> Void
 
     var body: some View {
-        if case .quietYield(let label, let commentary) = notice.event {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    if let label {
-                        SessionMarkdownText(label, style: .caption)
-                    } else { Text("Waiting quietly").textStyle(.caption) }
-                    if commentary != nil {
-                        Button(action: toggle) {
-                            Image(systemName: isOpen ? "chevron.up" : "chevron.down")
-                                .frame(minWidth: Metrics.minimumTarget, minHeight: Metrics.minimumTarget)
-                        }
-                        .accessibilityLabel("Wait note")
-                        .accessibilityValue(foldedValue(isOpen))
-                    }
-                }
-                if isOpen, let commentary {
-                    SessionMarkdownText(commentary, style: .supporting)
-                        .accessibilityIdentifier("transcript.opened")
-                }
-            }
-            .foregroundStyle(Theme.inkSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("transcript.row.notice")
-        } else if let fragments = notice.notifications {
-            VStack(alignment: .leading, spacing: 10) {
+        if let fragments = notice.notifications {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(fragments.enumerated()), id: \.offset) { _, fragment in
                     switch fragment {
                     case .notification(let notification):
-                        NotificationCard(
-                            notification: notification, scope: scope, openDelegate: openDelegate, openJob: openJob)
+                        NotificationRow(
+                            notification: notification, isOpen: isOpen, toggle: toggle, scope: scope,
+                            openDelegate: openDelegate, openJob: openJob)
                     case .text(let text):
                         SessionMarkdownText(text.trimmingCharacters(in: .whitespacesAndNewlines), style: .caption)
                     }
@@ -88,40 +67,16 @@ private struct Caption: View {
 }
 
 /// A caption that may hold more: text it shows under itself, or text it
-/// folds until tapped.
+/// folds until tapped, behind a fold line like a thought's.
 private struct FoldingCaption: View {
     let words: NoticeWords
     let isOpen: Bool
     let toggle: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             if let folded = words.folded {
-                Button(action: toggle) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        words.caption
-                        Image(systemName: "chevron.right")
-                            .font(.system(.caption2, design: .default, weight: .semibold))
-                            .rotationEffect(.degrees(isOpen ? 90 : 0))
-                            .accessibilityHidden(true)
-                    }
-                    .textStyle(.caption)
-                    .foregroundStyle(Theme.inkTertiary)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, minHeight: Metrics.minimumTarget, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityValue(foldedValue(isOpen))
-                if isOpen {
-                    SessionMarkdownText(folded, style: .supporting)
-                        .font(.system(.footnote, design: .serif, weight: .regular))
-                        .lineHeight(.multiple(factor: 1.4))
-                        .foregroundStyle(Theme.inkSecondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("transcript.opened")
-                }
+                FoldedNotice(caption: words.caption, folded: folded, isLiteral: words.foldedIsLiteral, isOpen: isOpen, toggle: toggle)
             } else {
                 Caption(text: words.caption, target: words.target)
                 if let body = words.body {
@@ -131,11 +86,49 @@ private struct FoldingCaption: View {
                         .foregroundStyle(Theme.inkSecondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
                 }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transcript.row.notice")
+    }
+}
+
+/// A notice's fold line, with the text it folds opening beneath it.
+private struct FoldedNotice: View {
+    let caption: Text
+    let folded: String
+    /// Whether the folded text is a command's own output, shown as code.
+    var isLiteral = false
+    let isOpen: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                FoldLine(words: caption, isOpen: isOpen)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(caption)
+            .accessibilityValue(foldedValue(isOpen))
+            if isOpen {
+                Group {
+                    if isLiteral {
+                        Text(verbatim: folded).textStyle(.code)
+                    } else {
+                        SessionMarkdownText(folded, style: .supporting)
+                            .font(.system(.footnote, design: .serif, weight: .regular))
+                            .lineHeight(.multiple(factor: 1.4))
+                    }
+                }
+                .foregroundStyle(Theme.inkSecondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 10)
+                .accessibilityIdentifier("transcript.opened")
+            }
+        }
     }
 }
 
@@ -174,23 +167,50 @@ struct WarningChip: View {
     }
 }
 
-/// What a delegate, a job or a watch delivered, as a card: who, what
-/// happened, and what it said. A card that has more behind it (a delegate's
-/// transcript, a job's log) opens it when tapped.
-struct NotificationCard: View {
+/// What a delegate, a job or a watch delivered, as a row that goes to it: an
+/// agent to its conversation, whose end is its report; a job to its log; a
+/// watch to its details, which reach the job it watches.
+struct NotificationRow: View {
     let notification: SteeringNotification
+    /// The fold state of the notice it is in, which a row that is a notice
+    /// folds by.
+    let isOpen: Bool
+    let toggle: () -> Void
     let scope: SessionScope
     let openDelegate: (InlineAgent) -> Void
     let openJob: (String) -> Void
 
-    /// The session's jobs, read while a watch's card names one.
+    /// The session's jobs, read while a watch's row names one.
     @State private var jobs: ActivityObservation?
+    @Environment(AppModel.self) private var app
 
     var body: some View {
-        let words = NotificationWords(notification, watchedJob: watchedJobTitle)
-        CardBody(words: words, action: action, agentProse: notification.source == .delegate)
+        let words = NotificationWords(notification)
+        let facts = NotificationRowFacts(notification, watchedJobName: watchedJobTitle)
+        let destination = destination
+        let kind = destination?.kind ?? ownKind
+        VStack(alignment: .leading, spacing: 0) {
+            if facts.isNotice, case .words(let folded) = facts.evidence {
+                FoldedNotice(caption: words.event, folded: folded, isOpen: isOpen, toggle: toggle)
+            } else {
+                DestinationRow(
+                    kind: kind, event: words.event, name: facts.name, signal: words.signal,
+                    identifier: identifier(kind), go: destination?.go
+                ) {
+                    NotificationEvidence(evidence: facts.evidence, complete: destination == nil)
+                    ForEach(facts.concerns, id: \.self) { concern in
+                        Text(verbatim: String(MarkdownLinks.inline(concern).characters))
+                            .textStyle(.aside)
+                            .foregroundStyle(Signal.needsYou.ink)
+                            .lineLimit(destination == nil ? nil : 2)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("transcript.notification")
         // A watch's notification names its job only by id; the session's
-        // jobs say what it runs.
+        // jobs say what it runs, and who owns its log.
         .onAppear {
             if watchedJob != nil, jobs == nil { jobs = scope.activity.observe(.jobs) }
         }
@@ -200,14 +220,31 @@ struct NotificationCard: View {
         }
     }
 
-    /// What the job a watch's card is about runs, named as Overview names
+    /// Tests tell a watch's match from its update by these.
+    private func identifier(_ kind: DestinationKind) -> String {
+        switch notification.headline {
+        case .outputMatched: "transcript.watch.match"
+        case .watchProgress: "transcript.watch.progress"
+        default: kind.identifier("transcript")
+        }
+    }
+
+    private var ownKind: DestinationKind {
+        switch notification.source {
+        case .delegate: .agent
+        case .job: .job
+        case .watch, .watchSend, .observerCallback: .watch
+        }
+    }
+
+    /// What the job a watch's row is about runs, named as Overview names
     /// it, when it is one of the session's.
     private var watchedJobTitle: String? {
         guard let watchedJob, case .job(let title) = scope.activity.watchSubject(watchedJob) else { return nil }
         return title
     }
 
-    /// The job a watch's card is about, when it is one of the session's.
+    /// The job a watch's row is about, when it is one of the session's.
     private var watchedJob: String? {
         switch notification.source {
         case .watch, .watchSend, .observerCallback:
@@ -218,144 +255,64 @@ struct NotificationCard: View {
         }
     }
 
-    private var action: (() -> Void)? {
+    private var destination: (kind: DestinationKind, go: () -> Void)? {
         switch notification.source {
         case .delegate:
             guard let agent = scope.inlineAgent(for: notification) else { return nil }
-            return { openDelegate(agent) }
+            return (.agent, { openDelegate(agent) })
         case .job:
             guard let job = notification.jobId, job != "self" else { return nil }
-            return { openJob(job) }
+            return (.job, { openJob(job) })
         case .watch, .watchSend, .observerCallback:
-            return nil
+            if let id = notification.watchId {
+                return (.watch, { app.router.openWatch(id, receiverRef: scope.ref, watchedJob: watchedJob) })
+            }
+            return watchedJobLog.map { (.job, $0) }
         }
+    }
+
+    /// The log of the job a watch with no id of its own reports on.
+    private var watchedJobLog: (() -> Void)? {
+        guard let id = watchedJob else { return nil }
+        if let owner = scope.activity.jobs.rows.first(where: { $0.jobId == id })?.ownerRef, !owner.isEmpty {
+            return { app.router.push(.jobLog(ownerRef: owner, jobId: id)) }
+        }
+        guard let link = SessionEntityLink(id), case .job = link else { return nil }
+        return { Task { await app.router.open(link, from: scope) } }
     }
 }
 
-private struct CardBody: View {
-    let words: NotificationWords
-    let action: (() -> Void)?
-    let agentProse: Bool
+/// The little a notification's row shows of what it delivered: a line of
+/// output, an agent's own words, or what the system said.
+private struct NotificationEvidence: View {
+    let evidence: NotificationRowFacts.Evidence?
+    /// Whether the row goes nowhere, so shows all it has.
+    let complete: Bool
 
     var body: some View {
-        if let action, agentProse {
-            // A link within the report and a long press to select text have their own gestures.
-            card.onTapGesture(perform: action)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("transcript.agentReport")
-        } else {
-            card
+        switch evidence {
+        case .output(let line):
+            Text(verbatim: line)
+                .textStyle(.code)
+                .foregroundStyle(Theme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        case .report(let words):
+            // The agent's voice, so New York; its rendered Markdown, read as
+            // plain words, since the whole row is one target. A row that goes
+            // nowhere is the only place its words can be read, so it shows
+            // them all.
+            Text(verbatim: String(MarkdownLinks.inline(complete ? words : String(words.prefix(1024))).characters))
+                .textStyle(.aside)
+                .foregroundStyle(Theme.inkSecondary)
+                .lineLimit(complete ? nil : 4)
+        case .words(let words):
+            Text(verbatim: words)
+                .textStyle(.supporting)
+                .foregroundStyle(Theme.inkSecondary)
+        case nil:
+            EmptyView()
         }
-    }
-
-    private var card: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
-            if let action {
-                Button(action: action) { header.frame(minHeight: Metrics.minimumTarget).contentShape(Rectangle()) }
-                    .buttonStyle(CardButtonStyle())
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("transcript.card")
-            } else {
-                header.accessibilityElement(children: .combine).accessibilityIdentifier("transcript.card")
-            }
-            if let body = words.body {
-                Group {
-                    if agentProse, action != nil { AgentReportPreview(source: body) }
-                    else if agentProse { SessionMarkdownText(body, style: .supporting) }
-                    else { Text(verbatim: body).textStyle(.supporting) }
-                }
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(8)
-            }
-            ForEach(words.concerns, id: \.self) { concern in
-                SessionMarkdownText(concern, style: .supporting)
-                    .foregroundStyle(Signal.needsYou.ink)
-            }
-            if let excerpt = words.excerpt {
-                Text(verbatim: excerpt)
-                    .textStyle(.code)
-                    .foregroundStyle(Theme.inkSecondary)
-                    .lineLimit(6)
-            }
-        }
-        .multilineTextAlignment(.leading)
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: Metrics.minimumTarget, alignment: .leading)
-        .background(Theme.raised, in: shape)
-        .overlay { shape.strokeBorder(Theme.hairline, lineWidth: 1) }
-        .contentShape(shape)
-    }
-
-    private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                title
-                outcome
-                Spacer(minLength: 8)
-                chevron
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                title
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    outcome
-                    Spacer(minLength: 0)
-                    chevron
-                }
-            }
-        }
-    }
-
-    private var title: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: words.symbol)
-                .font(.system(.footnote, design: .default, weight: .regular))
-                .foregroundStyle(Theme.inkTertiary)
-                .accessibilityHidden(true)
-            Text(verbatim: words.title)
-                .textStyle(.rowTitle)
-                .foregroundStyle(Theme.ink)
-                .lineLimit(2)
-        }
-    }
-
-    private var outcome: some View {
-        HStack(alignment: .center, spacing: 6) {
-            if let signal = words.signal { StatusMark(signal) }
-            words.outcome
-                .textStyle(.state)
-                .foregroundStyle(words.signal?.ink ?? Theme.inkSecondary)
-        }
-    }
-
-    @ViewBuilder private var chevron: some View {
-        if action != nil {
-            Image(systemName: "chevron.right")
-                .font(.system(.caption, design: .default, weight: .semibold))
-                .foregroundStyle(Theme.inkTertiary)
-                .accessibilityHidden(true)
-        }
-    }
-}
-
-/// A short reading sample of the report. The card opens the complete conversation.
-private struct AgentReportPreview: View {
-    let source: String
-    @State private var content = MarkdownContent()
-
-    var body: some View {
-        let excerpt = source.prefix(512)
-        MarkdownView(content, compactHeadings: true, maximumRows: 2)
-            .lineLimit(4)
-            .environment(\.wrapsToolContent, true)
-            .task(id: excerpt) { await content.update(String(excerpt), isStreaming: false).value }
-    }
-}
-
-private struct CardButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.6 : 1)
     }
 }
 

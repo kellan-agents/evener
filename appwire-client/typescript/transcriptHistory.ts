@@ -10,6 +10,7 @@ import { comparePositions, SYSTEM_PRELUDE_TURN_ID } from "./model";
 import { frontierFromCursor, olderFrontierOf, olderHistoryExhausted, withOlderFrontier } from "./olderFrontier";
 import { isQuietYield } from "./quietYield";
 import { parseArgs, str } from "./toolCallText";
+import { liveCodeCallRaw } from "./toolEvidence";
 
 export { comparePositions } from "./model";
 export { frontierFromCursor, olderFrontierOf, olderHistoryExhausted, withOlderFrontier } from "./olderFrontier";
@@ -283,12 +284,16 @@ function turnPosition(turn: TurnModel): ThreadItemPosition | undefined {
 // carry no position at all, where comparePositions reads every such pair as
 // equal — inserts after every item already at that position, preserving
 // arrival order, rather than jumping to the front of the tied run.
-function itemsBefore(items: readonly ItemModel[], position: ThreadItemPosition | undefined): number {
+function itemsBefore(
+  items: readonly ItemModel[],
+  position: ThreadItemPosition | undefined,
+  order?: readonly number[],
+): number {
   let low = 0;
   let high = items.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
-    if (comparePositions(items[mid]?.position, position) <= 0) low = mid + 1;
+    if (comparePositions(items[order?.[mid] ?? mid]?.position, position) <= 0) low = mid + 1;
     else high = mid;
   }
   return low;
@@ -331,6 +336,14 @@ export function wireFragment(
   };
 }
 
+// Slots stay stable through inserts. Only a middle insert needs a separate
+// order, so an ordered read can append directly to the turn's items.
+interface TurnItemMerge {
+  slots?: Map<string, number>;
+  order?: number[];
+  writable?: TurnModel;
+}
+
 // Merges a fragment into recorded turns by version. A turn or item history
 // does not hold is added, unless heldOnly (a daemonless read's `changes`,
 // which refresh held items and never add pages the client did not load).
@@ -343,7 +356,7 @@ export function mergeHistory(
   fullBodyView = true,
 ): TurnModel[] {
   const byId = new Map(turns.map((turn) => [turn.id, turn]));
-  const ownedItems = new Set<string>();
+  const itemMerges = new Map<string, TurnItemMerge>();
   let changed = false;
   for (const incoming of fragment.turns) {
     if (incoming.id === "") continue;
@@ -358,8 +371,23 @@ export function mergeHistory(
     const held = byId.get(incoming.turnId);
     if (!held && heldOnly) continue;
     const turn = held ?? { id: incoming.turnId, status: "inProgress", items: [] };
+    let edit = itemMerges.get(turn.id);
+    // A single update can stop at the first match. Index only on a second lookup.
+    if (!edit) {
+      edit = {};
+      itemMerges.set(turn.id, edit);
+    } else if (!edit.slots) {
+      const slots = new Map<string, number>();
+      turn.items.forEach((item, index) => {
+        const key = itemIdentity(item);
+        if (!slots.has(key)) slots.set(key, index);
+      });
+      edit.slots = slots;
+    }
     const identity = itemIdentity(incoming);
-    const index = turn.items.findIndex((item) => itemIdentity(item) === identity);
+    const index = edit.slots
+      ? (edit.slots.get(identity) ?? -1)
+      : turn.items.findIndex((item) => itemIdentity(item) === identity);
     const heldItem = turn.items[index];
     // One decision, not two. The same function the entry-cache merge uses
     // resolves version precedence, an identity upgrade and the same-version
@@ -377,14 +405,29 @@ export function mergeHistory(
         : mergeTranscriptItemVersioned(heldItem, heldItem.version, incoming, incoming.version ?? 0, fullBodyView);
     if (index === -1 ? heldOnly : merged === heldItem) continue;
     // Copy a turn's items once per merge, then edit the copy in place.
-    const writable = ownedItems.has(turn.id) ? turn : { ...turn, items: [...turn.items] };
-    ownedItems.add(turn.id);
-    if (index === -1) writable.items.splice(itemsBefore(writable.items, incoming.position), 0, incoming);
-    else writable.items[index] = merged;
-    byId.set(turn.id, writable);
-    changed = true;
+    if (!edit.writable) {
+      edit.writable = { ...turn, items: [...turn.items] };
+      byId.set(turn.id, edit.writable);
+      changed = true;
+    }
+    const items = edit.writable.items;
+    if (index === -1) {
+      const slot = items.length;
+      const at = itemsBefore(items, incoming.position, edit.order);
+      if (!edit.slots) {
+        items.splice(at, 0, incoming);
+        continue;
+      }
+      if (at !== slot) edit.order ??= [...items.keys()];
+      edit.order?.splice(at, 0, slot);
+      edit.slots.set(identity, slot);
+      items.push(incoming);
+    } else items[index] = merged;
   }
   if (!changed) return turns;
+  for (const { writable, order } of itemMerges.values()) {
+    if (writable && order) writable.items = order.map((slot) => writable.items[slot] as ItemModel);
+  }
   return [...byId.values()].sort((left, right) => comparePositions(turnPosition(left), turnPosition(right)));
 }
 
@@ -656,12 +699,15 @@ function overlayDisplayItem(overlayItem: OverlayItem, imageSessionRoute: string 
 }
 
 // A tool's execution state laid over its in-progress history item: running
-// output, status and held images. The item keeps its id and version.
+// output, status, held images, and a running code cell's live phase raw. The
+// item keeps its id and version.
 function layOverHistoryItem(item: ItemModel, overlayItem: OverlayItem): ItemModel {
   const source = settledWriteArguments(overlayItem);
+  const liveRaw = liveCodeCallRaw({ toolName: item.toolName, raw: overlayItem.item.raw });
   return copyItemTextPresence(item, {
     ...item,
     ...(source === undefined ? {} : { argumentsJSON: source }),
+    ...(liveRaw === undefined ? {} : { raw: liveRaw }),
     output: overlayItem.item.output ?? item.output,
     status: overlayItem.item.status ?? item.status,
     outputImages: outputImagesToItemImages(overlayItem.item.outputImages) ?? item.outputImages,
@@ -759,12 +805,11 @@ export function buildDisplayTurn(
   const laid = new Map<string, OverlayItem>();
   const trailing: ItemModel[] = [];
   let items = source.recorded?.items ?? [];
-  let noticeItems: ItemModel[] | undefined;
+  let notices: ItemModel[] | undefined;
   for (const overlayItem of source.overlay) {
     if (overlayItem.kind === "notice") {
-      noticeItems ??= [...items];
-      const notice = overlayDisplayItem(overlayItem, imageSessionRoute);
-      noticeItems.splice(itemsBefore(noticeItems, notice.position), 0, notice);
+      notices ??= [];
+      notices.push(overlayDisplayItem(overlayItem, imageSessionRoute));
     } else if (
       overlayItem.kind === "tool" &&
       overlayItem.historyKey &&
@@ -775,7 +820,6 @@ export function buildDisplayTurn(
       trailing.push(overlayDisplayItem(overlayItem, imageSessionRoute));
     }
   }
-  items = noticeItems ?? items;
   if (laid.size > 0) {
     items = items.map((item) => {
       const overlayItem = item.transcriptKey === undefined ? undefined : laid.get(item.transcriptKey);
@@ -787,6 +831,10 @@ export function buildDisplayTurn(
   // Filtering here, before the turn is registered, keeps displayTurnSources
   // pointing at the exact object a reader renders.
   items = withoutIdentityOnly(items);
+  if (notices) {
+    items = [...items];
+    for (const notice of notices) items.splice(itemsBefore(items, notice.position), 0, notice);
+  }
   const turn: TurnModel = {
     ...(source.recorded ?? { id, status: "inProgress" }),
     items: trailing.length > 0 ? [...items, ...trailing] : items,
@@ -795,8 +843,17 @@ export function buildDisplayTurn(
   return turn;
 }
 
+// History merges and body reclamation replace the items array. A streaming
+// reply can reuse its recorded rows without inspecting every tool again.
+const visibleItems = new WeakMap<ItemModel[], ItemModel[]>();
+
 function withoutIdentityOnly(items: ItemModel[]): ItemModel[] {
-  return items.some(itemIsIdentityOnly) ? items.filter((item) => !itemIsIdentityOnly(item)) : items;
+  if (items.length === 0) return items;
+  const cached = visibleItems.get(items);
+  if (cached) return cached;
+  const shown = items.some(itemIsIdentityOnly) ? items.filter((item) => !itemIsIdentityOnly(item)) : items;
+  visibleItems.set(items, shown);
+  return shown;
 }
 
 // The display turns for recorded turns and an overlay: recorded turns in
@@ -1229,7 +1286,16 @@ export function applyReadResponse<M extends ThreadModel>(
       : {}),
     turns,
   };
-  const { runningTurnId: _previous, servingFacts: _previousFacts, ...base } = model;
+  const {
+    runningTurnId: _previous,
+    servingFacts: _previousFacts,
+    pendingAcpPermissions: _previousPermissions,
+    harness: _previousHarness,
+    // Fresh-authoritative with the harness identity: a read without the
+    // title means the serving owner no longer reports a failed generation.
+    failureTitle: _previousFailureTitle,
+    ...base
+  } = model;
   // The spread keeps any field this read omits. A snapshot that no longer
   // advertises a served root (artifacts, scratch) must clear the previous
   // one, or link actions stay aimed at a directory the hub no longer serves.
@@ -1804,7 +1870,16 @@ export function applyReadModel<M extends ThreadModel>(
     runningTurnId: freshRunningTurnId,
     ...fields
   } = fresh;
-  const { runningTurnId: _previous, servingFacts: _previousFacts, ...base } = model;
+  const {
+    runningTurnId: _previous,
+    servingFacts: _previousFacts,
+    pendingAcpPermissions: _previousPermissions,
+    harness: _previousHarness,
+    // Fresh-authoritative with the harness identity: a read without the
+    // title means the serving owner no longer reports a failed generation.
+    failureTitle: _previousFailureTitle,
+    ...base
+  } = model;
   // Same rule as applyReadResponse: a freshly hydrated model that carries no
   // served root (artifacts, scratch) must clear the previous one, or the
   // spread keeps it and link actions stay aimed at a directory the snapshot

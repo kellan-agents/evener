@@ -82,13 +82,14 @@ func TestRetirementAdmissionFailsClosedForUnclassifiedMethod(t *testing.T) {
 
 func TestRetirementAdmissionCatalogCoverage(t *testing.T) {
 	expected := map[string]string{
-		appwire.MethodEvenerThreadActivityRead:  "read",
-		appwire.MethodEvenerThreadDelegatesList: "read",
-		appwire.MethodEvenerThreadJobsList:      "read",
-		appwire.MethodEvenerThreadWatchesList:   "read",
-		appwire.MethodThreadHistoryRead:         "read",
-		appwire.MethodThreadHistoryTurnsList:    "read",
-		appwire.MethodThreadHistoryItemsFetch:   "read",
+		appwire.MethodEvenerThreadActivityRead:   "read",
+		appwire.MethodEvenerThreadDelegatesList:  "read",
+		appwire.MethodEvenerThreadJobsList:       "read",
+		appwire.MethodEvenerThreadWatchesList:    "read",
+		appwire.MethodThreadHistoryRead:          "read",
+		appwire.MethodThreadHistoryTurnsList:     "read",
+		appwire.MethodThreadHistoryItemsFetch:    "read",
+		appwire.MethodEvenerACPPermissionResolve: "mutation",
 
 		appwire.MethodThreadList: "read", appwire.MethodThreadRead: "read", appwire.MethodThreadUnsubscribe: "read", appwire.MethodThreadTurnsList: "read", appwire.MethodEvenerTasksList: "read", appwire.MethodEvenerMutationStatus: "read", appwire.MethodEvenerJobsList: "read", appwire.MethodEvenerJobsOutput: "read", appwire.MethodEvenerJobsGet: "read", appwire.MethodModelList: "read",
 		appwire.MethodThreadClear: "mutation", appwire.MethodThreadModelSet: "mutation", appwire.MethodEvenerThreadNameSet: "mutation", appwire.MethodThreadReasoningEffortSet: "mutation", appwire.MethodThreadVisionModelSet: "mutation", appwire.MethodThreadCompactStart: "mutation", appwire.MethodTurnStart: "mutation", appwire.MethodTurnSteer: "mutation", appwire.MethodTurnInterrupt: "mutation", appwire.MethodTurnQueue: "mutation", appwire.MethodTurnDrainAsSteer: "mutation", appwire.MethodTurnPromoteQueuedAsSteer: "mutation", appwire.MethodTurnCancelQueued: "mutation", appwire.MethodGoalSet: "mutation", appwire.MethodEvenerSandboxEscalationResolve: "mutation", appwire.MethodEvenerDelegateStop: "mutation", appwire.MethodEvenerJobsStop: "mutation", appwire.MethodNotesHumanSet: "mutation", appwire.MethodUrlsRemove: "mutation", appwire.MethodThreadShutdown: "control", appwire.MethodEvenerDaemonStatus: "control", appwire.MethodEvenerDaemonRetire: "control", appwire.MethodEvenerDaemonIdleTimeoutSet: "control",
@@ -257,7 +258,7 @@ func (a *retirementGoalSettlementAdapter) Complete(_ context.Context, req llm.Re
 	case 0:
 		call = llm.ToolCallData{ID: "original-goal-completion", Name: "update_goal", Type: "function", Arguments: []byte(`{"status":"complete","intent":"completing seeded goal"}`)}
 	case 1:
-		call = llm.ToolCallData{ID: "original-goal-report", Name: "communicate", Type: "function", Arguments: []byte(`{"message":"settled","next":"send_and_end_turn","output":{"message":"","data":{},"artifacts":[]}}`)}
+		call = llm.ToolCallData{ID: "original-goal-report", Name: "communicate", Type: "function", Arguments: []byte(`{"content":"settled","next":"send_and_end_turn","output":{"message":"","data":{},"artifacts":[]}}`)}
 	default:
 		return llm.Response{}, errors.New("unexpected provider call after goal settlement")
 	}

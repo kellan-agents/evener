@@ -24,6 +24,13 @@ public struct BoardRow: Identifiable, Hashable, Sendable {
     public var hostId: String { summary.hostId }
     public var band: BoardBand? { state.band }
 
+    /// A waiting session whose running subagents will wake it: work is in
+    /// flight on its behalf, so it shows the working mark and pulse.
+    public var waitsOnRunningSubagents: Bool {
+        guard state == .waiting, case .runningSubagents = reason else { return false }
+        return true
+    }
+
     /// The opening of the agent's last message, when the hub sent one.
     public var lastMessage: String? { summary.lastMessage.isEmpty ? nil : summary.lastMessage }
     /// The first question of a pending ask: its text, options, and how many
@@ -70,14 +77,17 @@ public enum BoardReason: Hashable, Sendable {
     case jobIntent(String)
     /// The command a running job runs, when it stated no intent.
     case jobCommand(String)
+    /// The armed watches that will wake a resting session, by count.
+    case armedWatches(Int)
     /// Working, with nothing more to say.
     case working
 }
 
-/// Live split into its three bands, each in its order.
+/// Live split into its four bands, each in its order.
 public struct BoardBands: Hashable, Sendable {
     public var needsYou: [BoardRow] = []
     public var working: [BoardRow] = []
+    public var waiting: [BoardRow] = []
     public var idle: [BoardRow] = []
 
     public init() {}
@@ -86,6 +96,7 @@ public struct BoardBands: Hashable, Sendable {
         switch band {
         case .needsYou: needsYou
         case .working: working
+        case .waiting: waiting
         case .idle: idle
         }
     }
@@ -133,11 +144,7 @@ struct BoardClassifier {
     func row(_ source: NavigationSessionSummary) -> BoardRow {
         var summary = source
         let sectionApproval = applySectionApproval(to: &summary)
-        var state = Attention.boardState(summary, approval: sectionApproval)
-        if summary.runningJobCount > 0, state == .idle || state == .warning,
-            !summary.askPending, !summary.approvalPending, !summary.awaitingAnswer, !sectionApproval {
-            state = .working
-        }
+        let state = Attention.boardState(summary, approval: sectionApproval)
         let read = activity(summary.ref)
         return BoardRow(
             summary: summary,
@@ -168,9 +175,25 @@ struct BoardClassifier {
             }
         case .failed, .question, .approval, .awaitingAnswer, .warning, .restartNeeded:
             return .attention(state)
+        case .waiting:
+            return waitingReason(row)
         case .idle, .shutDown:
             return nil
         }
+    }
+
+    /// What will wake a resting row, from the evidence the row itself
+    /// carries: the same sources the wake facts read. Running subagents lead
+    /// (a person can watch them finish), then the running job's intent or
+    /// command, then the armed watches; a wake fact the row cannot name says
+    /// only that it waits.
+    private func waitingReason(_ row: NavigationSessionSummary) -> BoardReason? {
+        let running = row.subagents?.running ?? 0
+        if running > 0 { return .runningSubagents(running) }
+        if !row.runningJobIntent.isEmpty { return .jobIntent(row.runningJobIntent) }
+        if !row.runningJobCommand.isEmpty { return .jobCommand(row.runningJobCommand) }
+        if row.armedWatchCount > 0 { return .armedWatches(row.armedWatchCount) }
+        return nil
     }
 
     /// With no activity read, the row's own subagent tally stands in.
@@ -187,10 +210,12 @@ struct BoardClassifier {
         return .working
     }
 
-    /// Splits Live into the three bands. A needs_you row joins when Live's
+    /// Splits Live into the four bands. A needs_you row joins when Live's
     /// loaded pages do not hold it yet, so a session that needs the person is
     /// never hidden behind paging; a row in both keeps its Live copy. Working
-    /// keeps the hub's order except that stuck rows float to the top.
+    /// holds the sessions whose own turn runs, in the hub's order except that
+    /// stuck rows float to the top. Waiting holds the rests that will wake,
+    /// newest finished turn first.
     func bands(live: [NavigationSessionSummary], needsYou: [NavigationSessionSummary]) -> BoardBands {
         var seenRefs: Set<String> = []
         var rows: [NavigationSessionSummary] = []
@@ -199,6 +224,7 @@ struct BoardClassifier {
         }
         var bands = BoardBands()
         var stuck: [BoardRow] = []
+        var waiting: [BoardRow] = []
         var unavailable: [BoardRow] = []
         let liveRefs = Set(live.map(\.ref))
         for summary in rows {
@@ -206,13 +232,20 @@ struct BoardClassifier {
             switch item.band {
             case .needsYou: bands.needsYou.append(item)
             case .working:
-                if isStuck(summary) { stuck.append(item) } else { bands.working.append(item) }
+                if isStuck(summary) {
+                    stuck.append(item)
+                } else {
+                    bands.working.append(item)
+                }
+            // A waiting rest's turn is over, so stuck never lifts it.
+            case .waiting: waiting.append(item)
             case .idle: bands.idle.append(item)
             case nil:
                 if liveRefs.contains(item.ref) { unavailable.append(item) }
             }
         }
         bands.working = stuck + bands.working
+        bands.waiting = waiting.sorted(by: Self.newestEndedFirst)
         bands.needsYou.sort { a, b in
             let rankA = Attention.needsYouRank(a.summary, a.state)
             let rankB = Attention.needsYouRank(b.summary, b.state)
@@ -222,13 +255,15 @@ struct BoardClassifier {
             if timeA != timeB { return timeA < timeB }
             return a.ref < b.ref
         }
-        bands.idle.sort { a, b in
-            let timeA = Attention.ended(a.summary)
-            let timeB = Attention.ended(b.summary)
-            if timeA != timeB { return timeA > timeB }
-            return a.ref < b.ref
-        }
+        bands.idle.sort(by: Self.newestEndedFirst)
         bands.idle += unavailable
         return bands
+    }
+
+    private static func newestEndedFirst(_ a: BoardRow, _ b: BoardRow) -> Bool {
+        let timeA = Attention.ended(a.summary)
+        let timeB = Attention.ended(b.summary)
+        if timeA != timeB { return timeA > timeB }
+        return a.ref < b.ref
     }
 }

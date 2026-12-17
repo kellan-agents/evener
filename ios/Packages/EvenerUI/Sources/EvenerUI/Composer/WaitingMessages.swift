@@ -8,6 +8,12 @@ import SwiftUI
 /// show; it has nothing to decide.
 struct WaitingMessages: View {
     let scope: SessionScope
+    let revealDraft: () -> Void
+
+    static func hasEntries(in scope: SessionScope) -> Bool {
+        scope.transcript.pending.shown.contains { $0.state != .sending }
+            || !scope.composer.heldByStop.isEmpty || !scope.composer.refused.isEmpty
+    }
 
     /// The row an action is running for. One action runs at a time, so a
     /// second press cannot act on a queue the first is still changing.
@@ -97,16 +103,21 @@ struct WaitingMessages: View {
             do {
                 switch (entry.source, action) {
                 case (.row(let row), .steerNow): try composer.steerNow(row)
-                case (.row(let row), .edit): try await composer.edit(row)
+                case (.row(let row), .edit):
+                    try await composer.edit(row)
+                    revealDraft()
                 case (.row(let row), .remove): try await composer.remove(row)
                 case (.held(let id), .steerNow): try composer.sendHeld(id)
                 case (.held(let id), .remove): try composer.discardHeld(id)
-                case (.refused(let id), .edit): try composer.restoreRefused(id)
+                case (.refused(let id), .edit):
+                    try composer.restoreRefused(id)
+                    revealDraft()
                 case (.refused(let id), .remove): try composer.discardRefused(id)
                 case (.held, .edit), (.refused, .steerNow): break
                 }
             } catch WaitingMessageError.movedButStillQueued {
                 problems[entry.id] = .movedButStillQueued
+                revealDraft()
             } catch WaitingMessageError.notRemoved {
                 problems[entry.id] = .notRemoved
             } catch WaitingMessageError.unavailable {
@@ -152,10 +163,14 @@ struct WaitingEntry: Identifiable, Hashable {
         case queued
         /// In the queue of a session a Stop put at rest.
         case parked
+        /// It went out and no read could confirm what became of it.
         case uncertain
         /// It never left the phone: a Stop came first.
         case heldByStop(canSend: Bool)
         case refused(reason: String?, sessionGone: Bool)
+        /// It never left the phone: the read that would have sent it found
+        /// the session could not take it.
+        case notSent(SettleRefusal)
     }
 
     enum Action: Hashable {
@@ -204,7 +219,13 @@ struct WaitingEntry: Identifiable, Hashable {
     init(refused record: MutationRecord) {
         id = "refused:\(record.clientMutationId)"
         source = .refused(clientMutationId: record.clientMutationId)
-        state = .refused(reason: record.recoveryReason, sessionGone: record.recoveryKind == .orphaned)
+        if let refusal = record.settleRefusal {
+            state = .notSent(refusal)
+        } else if record.state == .accepted {
+            state = .uncertain
+        } else {
+            state = .refused(reason: record.recoveryReason, sessionGone: record.recoveryKind == .orphaned)
+        }
         text = Self.text(of: record)
         attachmentCount = record.attachments.count
         actions = record.canRestoreDraft ? [.edit, .remove] : [.remove]
@@ -235,7 +256,7 @@ struct WaitingEntry: Identifiable, Hashable {
     var sendsNow: Bool {
         switch state {
         case .parked, .heldByStop: true
-        case .queued, .uncertain, .refused: false
+        case .queued, .uncertain, .refused, .notSent: false
         }
     }
 }
@@ -246,6 +267,7 @@ private struct WaitingRow: View {
     let disabled: Bool
     let perform: (WaitingEntry.Action) -> Void
 
+    @Environment(\.canRevealDraft) private var canRevealDraft
     @Environment(\.dynamicTypeSize) private var typeSize
     /// The narrowest column a message is still read in beside its buttons.
     @ScaledMetric(relativeTo: .body) private var narrowestMessage: CGFloat = 150
@@ -329,6 +351,14 @@ private struct WaitingRow: View {
             } else {
                 Text("Couldn't send", comment: "Under a message the hub refused without a reason.")
             }
+        case .notSent(.instanceChanged):
+            Text(
+                "Not sent · the session restarted since this iPhone last read it",
+                comment: "Under a message written against a session that has since restarted; it never left the phone.")
+        case .notSent(.notAccepted(let reason)):
+            Text(ComposerWords.blocked(reason))
+        case .notSent(.unsupported(let input)):
+            Text(ComposerWords.unsupported(input))
         }
     }
 
@@ -342,6 +372,7 @@ private struct WaitingRow: View {
                     title(of: first)
                 }
                 .buttonStyle(.quiet)
+                .disabled(first == .edit && !canRevealDraft)
                 .accessibilityIdentifier(identifier(of: first))
                 if entry.actions.count > 1 {
                     Menu {
@@ -355,6 +386,7 @@ private struct WaitingRow: View {
                                     Image(systemName: symbol(of: action))
                                 }
                             }
+                            .disabled(action == .edit && !canRevealDraft)
                             .accessibilityIdentifier(identifier(of: action))
                         }
                     } label: {

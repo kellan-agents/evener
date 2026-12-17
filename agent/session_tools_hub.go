@@ -19,11 +19,19 @@ import (
 	"primeradiant.com/evener/llm"
 )
 
+// withStrictOff marks a composed Manager definition non-strict: its schema
+// carries optional and mutually exclusive ordinary/Manager branches, which
+// strictification would turn into required-everything.
+func withStrictOff(def llm.ToolDefinition) llm.ToolDefinition {
+	strictFalse := false
+	def.Strict = &strictFalse
+	return def
+}
+
 func managerReadDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefinition {
 	var params map[string]any
 	if ordinary {
-		data, _ := json.Marshal(def.Parameters)
-		_ = json.Unmarshal(data, &params)
+		params = tool.CloneSchemaMap(def.Parameters)
 	} else {
 		params = map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}
 	}
@@ -143,10 +151,8 @@ func managerReadDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefini
 	}
 	// Strictification requires every property, breaking optional arguments and
 	// mutually exclusive ordinary/Manager branches. Keep the validated schema.
-	strictFalse := false
-	def.Strict = &strictFalse
 	def.Parameters = params
-	return def
+	return withStrictOff(def)
 }
 
 // composeHubRegistry runs under s.mu. Rebuild from the original registrations
@@ -172,7 +178,7 @@ func (s *Session) composeHubRegistry() {
 	}
 	if s.hubOrdinary == nil {
 		s.hubOrdinary = map[string]*tool.RegisteredTool{}
-		for _, name := range []string{"job_list", "job_status", "read_transcript", "model_list", "job_watch", "delegate_send", "delegate", "job_stop", "session_control"} {
+		for _, name := range []string{"job_list", "job_status", "read_transcript", "model_list", "job_watch", "delegate_send", "delegate", "job_stop", "session_control", "schedule"} {
 			if base := s.reg.Get(name); base != nil {
 				definition := *base
 				s.hubOrdinary[name] = &definition
@@ -224,6 +230,7 @@ func (s *Session) composeHubRegistry() {
 	s.composeHubWatchTool()
 	s.composeHubInputTools()
 	s.composeHubStopTool()
+	s.composeHubScheduleTool()
 	// Recorded once every branch EXCEPT the delegate has registered what it will:
 	// a tool is Manager-only when nothing ordinary supplied it (hubOrdinary's nil
 	// base), core registration never supplied it either, and this composition
@@ -258,9 +265,7 @@ func managerDelegateDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDe
 	// descriptions. The hub-only variant prunes to what hub creation accepts,
 	// so its closed top level declares nothing else; the ordinary variant
 	// keeps the owned-delegate surface for the ordinary arm's branch.
-	var params map[string]any
-	data, _ := json.Marshal(def.Parameters)
-	_ = json.Unmarshal(data, &params)
+	params := tool.CloneSchemaMap(def.Parameters)
 	props := params["properties"].(map[string]any)
 	if !ordinary {
 		for name := range props {
@@ -308,10 +313,8 @@ func managerDelegateDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDe
 		effort["description"] = "Reasoning effort for the created session (low, medium, or high). Absent keeps the hub's launch default."
 	}
 	def.Description += " In a Manager session, hub={cwd,model,watch} creates an independent top-level session, attaches the requested watch and reads its initial state before sending prompt; reasoning_effort sets the created session's reasoning effort, and the other owned-delegate arguments do not apply to hub creation and are refused. hub.host names any host the hub can reach; absent means this hub. Creation, watch and input are reported separately. A failed watch leaves the created session empty; an unknown launch is never retried, and an unknown or unreachable host is refused by the hub. Hub results are not owned delegate reports."
-	strictFalse := false
-	def.Strict = &strictFalse
 	def.Parameters = params
-	return def
+	return withStrictOff(def)
 }
 
 func hubWatchSelectorSchema(extraProperties map[string]any, required []string) map[string]any {
@@ -414,6 +417,9 @@ func (s *Session) composeHubDelegateTool() {
 	registered.Execute = nil
 	registered.Exec = func(ctx context.Context, env execenv.ExecutionEnvironment, args map[string]any) (any, error) {
 		if _, ok := args["hub"]; ok {
+			if ctx.Value(ctxInlineDelegateSpecKey{}) != nil {
+				return nil, appwire.InvalidRequest("hub creation is unavailable for inline agents")
+			}
 			return s.createHubDelegate(ctx, args)
 		}
 		if !ordinary {
@@ -498,11 +504,7 @@ func managerListHubPrevalidator(params map[string]any, previous func(map[string]
 		}
 		if len(extras) > 0 {
 			slices.Sort(extras)
-			accepted := make([]string, 0, len(arm.props))
-			for field := range arm.props {
-				accepted = append(accepted, field)
-			}
-			slices.Sort(accepted)
+			accepted := slices.Sorted(maps.Keys(arm.props))
 			return hubListRefusal(arm, hub, "hub does not accept %s for mode %s; hub.%s accepts %s",
 				strings.Join(extras, ", "), mode, mode, strings.Join(accepted, ", "))
 		}
@@ -888,7 +890,7 @@ func managerSendDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefini
 		"properties": map[string]any{
 			"to":         map[string]any{"type": "string", "description": "Canonical source-qualified session ref, not an owned delegate id."},
 			"input_mode": map[string]any{"type": "string", "enum": []string{"start", "queue", "steer"}},
-			"message":    map[string]any{"type": "string"},
+			"content":    map[string]any{"type": "string"},
 			"input": map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
 				"type": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"}, "url": map[string]any{"type": "string"},
 				"mediaType": map[string]any{"type": "string"}, "data": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"},
@@ -901,7 +903,7 @@ func managerSendDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefini
 			"expected_ask_boot_generation": map[string]any{"type": "string", "pattern": `\S`},
 		},
 		"required": []string{"to", "input_mode", "client_mutation_id", "expected_instance_id"},
-		"oneOf":    []any{map[string]any{"type": "object", "required": []string{"message"}}, map[string]any{"type": "object", "required": []string{"input"}}},
+		"oneOf":    []any{map[string]any{"type": "object", "required": []string{"content"}}, map[string]any{"type": "object", "required": []string{"input"}}},
 		"anyOf": []any{
 			map[string]any{"type": "object", "required": []string{"expected_ask_revision", "expected_ask_boot_generation"}},
 			map[string]any{"type": "object", "not": map[string]any{"type": "object", "anyOf": []any{
@@ -910,11 +912,9 @@ func managerSendDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefini
 			}}},
 		},
 	}
-	def.Description += " To send to a session on your Manager hub, set to to its canonical source-qualified ref and supply input_mode, client_mutation_id, expected_instance_id, and exactly one of message or typed input. Optionally supply both expected_ask_revision (zero is valid) and expected_ask_boot_generation to fence an answer against the observed pending set; omission keeps unfenced input behavior. These ask fields are not accepted on owned-delegate messages. The result is a human input receipt, not an owned delegate report. A notification does not answer a pending question."
+	def.Description += " To send to a session on your Manager hub, set to to its canonical source-qualified ref and supply input_mode, client_mutation_id, expected_instance_id, and exactly one of content or typed input. Optionally supply both expected_ask_revision (zero is valid) and expected_ask_boot_generation to fence an answer against the observed pending set; omission keeps unfenced input behavior. These ask fields are not accepted on owned-delegate messages. The result is a human input receipt, not an owned delegate report. A notification does not answer a pending question."
 	if ordinary {
-		var ordinarySchema map[string]any
-		encoded, _ := json.Marshal(def.Parameters)
-		_ = json.Unmarshal(encoded, &ordinarySchema)
+		ordinarySchema := tool.CloneSchemaMap(def.Parameters)
 		properties := ordinarySchema["properties"].(map[string]any)
 		for key, value := range manager["properties"].(map[string]any) {
 			if _, present := properties[key]; !present {
@@ -924,54 +924,60 @@ func managerSendDefinition(def llm.ToolDefinition, ordinary bool) llm.ToolDefini
 		properties["to"] = map[string]any{"type": "string", "description": "An owned delegate_id (`dlg_...`) for ordinary messages, or a canonical source-qualified session ref with input_mode for Manager input."}
 		ordinarySchema["required"] = []string{"to"}
 		ordinarySchema["anyOf"] = []any{
-			map[string]any{"type": "object", "required": []string{"message"}, "not": map[string]any{"type": "object", "anyOf": []any{map[string]any{"type": "object", "required": []string{"input_mode"}}, map[string]any{"type": "object", "required": []string{"input"}}, map[string]any{"type": "object", "required": []string{"client_mutation_id"}}, map[string]any{"type": "object", "required": []string{"expected_instance_id"}}, map[string]any{"type": "object", "required": []string{"expected_ask_revision"}}, map[string]any{"type": "object", "required": []string{"expected_ask_boot_generation"}}}}},
+			map[string]any{"type": "object", "required": []string{"content"}, "not": map[string]any{"type": "object", "anyOf": []any{map[string]any{"type": "object", "required": []string{"input_mode"}}, map[string]any{"type": "object", "required": []string{"input"}}, map[string]any{"type": "object", "required": []string{"client_mutation_id"}}, map[string]any{"type": "object", "required": []string{"expected_instance_id"}}, map[string]any{"type": "object", "required": []string{"expected_ask_revision"}}, map[string]any{"type": "object", "required": []string{"expected_ask_boot_generation"}}}}},
 			map[string]any{"type": "object", "required": manager["required"], "oneOf": manager["oneOf"], "anyOf": manager["anyOf"], "not": map[string]any{"type": "object", "required": []string{"max_wait_ms"}}},
 		}
 		def.Parameters = ordinarySchema
 	} else {
 		def.Parameters = manager
 	}
-	strictFalse := false
-	def.Strict = &strictFalse
-	return def
+	return withStrictOff(def)
+}
+
+// composeHubSendTool composes delegate_send's Manager branch beside its
+// ordinary one. A definition that cannot be composed is not registered: the
+// tool keeps its ordinary registration rather than a Manager branch built
+// from a failed clone.
+func (s *Session) composeHubSendTool() {
+	const send = "delegate_send"
+	if s.hubToolDenied(send) {
+		s.reg.Remove(send)
+		return
+	}
+	base := s.hubOrdinary[send]
+	var registered tool.RegisteredTool
+	if base != nil {
+		registered = *base
+	} else {
+		registered.Definition = tool.DefDelegateSendNamed(s.resultToolName())
+	}
+	ordinary := s.hubOrdinaryAvailable(send)
+	registered.Definition = managerSendDefinition(registered.Definition, ordinary)
+	registered.Schema = nil
+	registered.Execute = nil
+	registered.UnmarshalArgs = unmarshalManagerQuestionArguments
+	registered.PreValidate = managerQuestionPrevalidator(registered.PreValidate)
+	registered.Exec = func(ctx context.Context, env execenv.ExecutionEnvironment, args map[string]any) (any, error) {
+		to, _ := args["to"].(string)
+		if _, err := appwire.ParseRef(to); err == nil {
+			return s.invokeHubInput(ctx, args)
+		}
+		if !ordinary || strings.Contains(to, ":") {
+			return nil, appwire.InvalidParams("a canonical session ref is required for Manager input")
+		}
+		if _, present := args["expected_ask_revision"]; present {
+			return nil, appwire.InvalidParams("ask identity requires a Manager session ref")
+		}
+		if _, present := args["expected_ask_boot_generation"]; present {
+			return nil, appwire.InvalidParams("ask identity requires a Manager session ref")
+		}
+		return base.Exec(ctx, env, args)
+	}
+	_ = s.reg.Register(registered)
 }
 
 func (s *Session) composeHubInputTools() {
-	const send = "delegate_send"
-	if !s.hubToolDenied(send) {
-		base := s.hubOrdinary[send]
-		var registered tool.RegisteredTool
-		if base != nil {
-			registered = *base
-		} else {
-			registered.Definition = tool.DefDelegateSendNamed(s.resultToolName())
-		}
-		ordinary := s.hubOrdinaryAvailable(send)
-		registered.Definition = managerSendDefinition(registered.Definition, ordinary)
-		registered.Schema = nil
-		registered.Execute = nil
-		registered.UnmarshalArgs = unmarshalManagerQuestionArguments
-		registered.PreValidate = managerQuestionPrevalidator(registered.PreValidate)
-		registered.Exec = func(ctx context.Context, env execenv.ExecutionEnvironment, args map[string]any) (any, error) {
-			to, _ := args["to"].(string)
-			if _, err := appwire.ParseRef(to); err == nil {
-				return s.invokeHubInput(ctx, args)
-			}
-			if !ordinary || strings.Contains(to, ":") {
-				return nil, appwire.InvalidParams("a canonical session ref is required for Manager input")
-			}
-			if _, present := args["expected_ask_revision"]; present {
-				return nil, appwire.InvalidParams("ask identity requires a Manager session ref")
-			}
-			if _, present := args["expected_ask_boot_generation"]; present {
-				return nil, appwire.InvalidParams("ask identity requires a Manager session ref")
-			}
-			return base.Exec(ctx, env, args)
-		}
-		_ = s.reg.Register(registered)
-	} else {
-		s.reg.Remove(send)
-	}
+	s.composeHubSendTool()
 	const control = "session_control"
 	if s.hubToolDenied(control) {
 		return
@@ -1018,7 +1024,7 @@ func (s *Session) composeHubInputTools() {
 func (s *Session) invokeHubInput(ctx context.Context, args map[string]any) (any, error) {
 	for key := range args {
 		switch key {
-		case "to", "input_mode", "message", "input", "client_mutation_id", "expected_instance_id", "expected_ask_revision", "expected_ask_boot_generation", "intent":
+		case "to", "input_mode", "content", "input", "client_mutation_id", "expected_instance_id", "expected_ask_revision", "expected_ask_boot_generation", "intent":
 		default:
 			return nil, appwire.InvalidParams("ordinary delegate arguments cannot be combined with Manager input")
 		}
@@ -1027,10 +1033,10 @@ func (s *Session) invokeHubInput(ctx context.Context, args map[string]any) (any,
 	if _, err := appwire.ParseRef(to); err != nil {
 		return nil, appwire.InvalidParams(err.Error())
 	}
-	_, hasText := args["message"]
+	_, hasText := args["content"]
 	_, hasInput := args["input"]
 	if hasText == hasInput {
-		return nil, appwire.InvalidParams("provide exactly one of message or typed input")
+		return nil, appwire.InvalidParams("provide exactly one of content or typed input")
 	}
 	var fence struct {
 		Revision       *uint64 `json:"expected_ask_revision"`
@@ -1048,9 +1054,9 @@ func (s *Session) invokeHubInput(ctx context.Context, args map[string]any) (any,
 	}
 	var input []appwire.InputItem
 	if hasText {
-		text, ok := args["message"].(string)
+		text, ok := args["content"].(string)
 		if !ok {
-			return nil, appwire.InvalidParams("message must be text")
+			return nil, appwire.InvalidParams("content must be text")
 		}
 		input = []appwire.InputItem{{Type: "text", Text: text}}
 	} else {

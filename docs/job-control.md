@@ -85,7 +85,7 @@ flowchart LR
   Notice --> Check[Inspect outcome and evidence]
 ```
 
-Stopping uses `job_stop(target=...)`. A delegate stop includes its subtree;
+Stopping uses `job_stop(job_id=...)`. A delegate stop includes its subtree;
 shell child stopping is controlled separately. A stop request and terminal
 settlement are different observations: use a bounded wait when you need to know
 that stopping finished. Never substitute a shell job ID for a delegate ID.
@@ -236,7 +236,7 @@ The default model-facing posture is:
 > no such mode and uses a session-owned background job instead.
 > `delegate` creates one durable `dlg_...` and returns after its metadata and
 > initial input are durable; creation has no `max_wait_ms`. Rely on typed
-> notifications plus one-off `job_status(target=...)` / `job_list` orientation.
+> notifications plus one-off `job_status(job_id=...)` / `job_list` orientation.
 > Read shell bytes with `job:<job_id>` and delegate history with its session
 > `transcript_ref`. Do not poll.
 
@@ -256,7 +256,7 @@ The shipped model intentionally does **not** expose:
 - `close_agent`
 - external `agent_id`
 
-Stopping is handled by `job_stop(target=...)`. Retention is policy-based, not
+Stopping is handled by `job_stop(job_id=...)`. Retention is policy-based, not
 model-acknowledgement-based. Waiting, when needed, is bounded —
 `max_wait_ms` on `delegate_send` / `job_stop`, or `mode` on shell — not a
 separate wait tool. Reads never wait.
@@ -304,7 +304,7 @@ This reference contract is not itself the runtime system prompt, but the followi
   `self`, granted `parent`, a stable `dlg_...`, or a visible shell `job_...`.
   Delivery is implicit to the creating session. Use output/progress triggers for
   shell sources and event filters for session/delegate sources.
-- Use `job_status(target=...)` for metadata-only orientation. A shell target
+- Use `job_status(job_id=...)` for metadata-only orientation. A shell target
   reports process/job fields and `job:<job_id>`; a delegate target reports the
   stable aggregate and child session `transcript_ref` without terminal packet
   contents or notification acknowledgement.
@@ -338,14 +338,14 @@ Several tools can wait, but they wait on different things. Pick by intent, and d
 | Learn when a job's output contains X | `job_watch(operation="create", source=<job_id>, output_match=X)` to be notified |
 | Re-observe progress on a long job | `job_watch(operation="create", source=<job_id>, progress_interval_ms=N)` (returns a non-error terminal catch-up if the concrete shell job already finished) |
 | Wake yourself later | `job_watch(operation="create", after_seconds=N)` or `repeat_seconds=N`, with a `note`; source defaults to `self` |
-| Resume an idle delegate and wait for its answer | `delegate_send(to=<delegate_id>, message=..., max_wait_ms=N)` |
-| Steer a running delegate | `delegate_send(to=<delegate_id>, message=...)` with `max_wait_ms` unset or `0` — returns on delivery; a positive `max_wait_ms` on a still-running delegate is refused as `target_busy`, while one that finishes before admission is started and the wait is honored |
+| Resume an idle delegate and wait for its answer | `delegate_send(to=<delegate_id>, content=..., max_wait_ms=N)` |
+| Steer a running delegate | `delegate_send(to=<delegate_id>, content=...)` with `max_wait_ms` unset or `0` — returns on delivery; a positive `max_wait_ms` on a still-running delegate is refused as `target_busy`, while one that finishes before admission is started and the wait is honored |
 
 There is no "steer a running delegate and wait for its next reply" primitive: a
 live steer with `max_wait_ms` unset or `0` returns on delivery, and a positive
 value is refused as `target_busy`. Let the run finish and read the delegate's
 session `transcript_ref`, or resume its next run with
-`delegate_send(to=<delegate_id>, message=..., max_wait_ms=N)` once it is idle.
+`delegate_send(to=<delegate_id>, content=..., max_wait_ms=N)` once it is idle.
 
 Terminal targets differ by watch type: an `output_match`-only `job_watch` performs a one-shot catch-up scan of retained output on an already-terminal owned concrete shell job, and a pure `progress_interval_ms` `job_watch` returns a non-error terminal catch-up (`watching=false`, `terminal_catchup=true`, `fired=false`, terminal `status`, `reason`, and `transcript_ref`) without installing a live watch or emitting a progress tick. `events`, `every`, mixed trigger shapes (such as `output_match` with `progress_interval_ms`), finalizing jobs, and forbidden nested-owned targets still reject a terminal target with `target_terminal`. Use transcript reads for retained terminal output evidence.
 
@@ -421,7 +421,7 @@ The model-facing API must not expose two competing job handles such as `owner_jo
 
 Job-control tools accept purpose-specific handles, not `transcript_ref`.
 `delegate_send` accepts `dlg_...`; `job_status` and `job_stop` accept typed
-`target` values (`job_...` or `dlg_...`); `job_watch(operation="create")`
+`job_id` values (`job_...` or `dlg_...`); `job_watch(operation="create")`
 accepts `self`, granted `parent`, `job_...`, or `dlg_...`; inspect/clear accepts
 `watch_id`. Transcript tools accept refs, with `job:<job_id>` reserved for shell
 output.
@@ -534,7 +534,7 @@ Defaults and timeout semantics:
 - `mode="background"`: Evener starts the command and returns a `job_id` immediately without waiting. The terminal notification fires when it finishes.
 - `mode="detached"`: where the environment can disown a process, Evener starts a disowned process and returns only its PID immediately. A sandboxed environment with a wrapper cannot detach — the mode is absent from the shell schema and `DetachCommand` refuses it — so a process that must keep running there belongs in `mode="background"` and stops with the session. A detached process is not a job, so Evener neither retains output nor sends notifications nor offers job control for it. It also gets no session scratch: the child's environment drops `EVENER_SCRATCH_DIR`, because the scratch is deleted when the root session is archived and the disowned process may outlive that. `TMPDIR` names the world-usable session temp container when provisioned. Otherwise, an unconfined environment keeps its inherited or caller-supplied `TMPDIR` (or leaves it absent); a scratch-naming environment drops `TMPDIR` rather than pointing the detached child at session scratch. Give a detached command absolute paths for its output and for any file it reads.
 - `max_runtime_ms` is an optional process runtime limit for shell jobs. If the process is still running after `max_runtime_ms`, Evener stops it and finalizes the job as `stopped` with reason `run_timeout`. It bounds how long the process may *run*, distinct from the foreground wait.
-- Omitted or zero `max_runtime_ms` sets no process-runtime deadline for streaming shell jobs, whether foreground, promoted, or background. Session shutdown and explicit cancellation can still stop session-owned jobs. Instead of a deadline, Evener reminds the owning session about jobs that have run too long: every 30 minutes, while the session owns shell jobs that have been running for at least 30 minutes, it sends ONE reminder listing all of them (job id, truncated command, age, and time since last output). The cadence is fixed (no backoff, no cap, no acknowledgement); a job that finished is not listed, and delegates are not listed. The model decides whether a listed job is expected or should be stopped with `job_stop`. The model-facing shell schema no longer exposes `max_runtime_ms`; the parser still accepts it for compatibility.
+- Omitted or zero `max_runtime_ms` sets no process-runtime deadline for streaming shell jobs, whether foreground, promoted, or background. Session shutdown and explicit cancellation can still stop session-owned jobs. Instead of a deadline, Evener monitors output silence for background shell jobs: a shell job that keeps producing output emits no reminders until it exits or an explicit `job_watch` matches. If a running shell job produces no output for 55 minutes (aligned just inside a 1-hour KV cache window), Evener sends ONE reminder listing every due silent shell job (job id, truncated command, age, and time since last output). If the job stays silent for another 55 minutes, Evener sends a second and final reminder for that silent stretch with a trailing `<system-notification>` stating that no further automatic silence reminders will fire unless new output arrives or the agent sets a watch with `job_watch`, while exit still wakes automatically. Any new output resets the job's silence counter for a future silent stretch; finished jobs and delegates are never listed. The model decides whether a listed job is expected or should be stopped with `job_stop`. The model-facing shell schema no longer exposes `max_runtime_ms`; the parser still accepts it for compatibility.
 
   The reminder rides the job-notification rail, so an idle session is woken for it and an active turn receives it with its next model request. That rail has one exception. A stable delegate's turn may not present a watch-typed notice without a lease, so when the reminder reaches an unleased stable-delegate turn it is written into the delegate's durable attention transcript instead, where the generation that does hold the lease presents it; a retry of the same reminder reuses its identity and deduplicates. The reminder cadence itself is in memory: a restart ends its jobs as `runtime_lost`, so nothing re-fires a reminder across a restart, and none is owed for jobs the new process does not have. A reminder that already became durable attention outlives the restart as a pending row and is presented by whichever generation next holds the lease.
 - A shell command that completes before the tool returns does not inject a terminal notification; the terminal result is already in the tool result. Return field `timed_out`, when present, means the foreground wait expired; it never means the process hit `max_runtime_ms`.
@@ -1085,12 +1085,17 @@ identical arguments. To replace a timer, clear its `watch_id` and create another
   are not folded; each queues one. A progress tick that carries no new output
   and no state change since the previous delivered tick is coalesced instead:
   it keeps the cadence and the armed watch but delivers no notification, so it
-  counts no delivery. Because a coalesced tick is not a wake, a progress watch
-  that has already delivered and whose target has written nothing since does not
-  hold an active goal as waiting on a future wake; the goal's continuation and
-  its no-progress breaker run, and the next tick that does carry output still
-  wakes the session. A watch that has not delivered its first tick, one whose
-  target has output it has not reported, and a target that is stopping or
+  counts no delivery. Owned background shell jobs hold an active goal as waiting
+  on a future wake while their automatic reminder budget remains (or
+  while stopping or finalizing). While a goal is parked on a background shell,
+  the job timer also delivers bounded check-ins on the same 55-minute cadence
+  even when ongoing output keeps resetting the silence clock, while non-goal
+  sessions keep silence-only reminders. Once a shell exhausts its automatic
+  reminder budget, a coalesced progress watch that has already delivered over
+  a quiet target does not hold the goal; the goal's continuation and its
+  no-progress breaker run, and the next tick that carries output (or job exit)
+  still wakes the session. A watch that has not delivered its first tick, one
+  whose target has output it has not reported, and a target that is stopping or
   finalizing all still hold. As a backstop, the condition delivery that
   takes a watch past 60 within the last hour (for a send watch, delivered frames,
   so matches folded into one frame count once, and the notice rides whichever
@@ -1149,7 +1154,7 @@ stateDiagram-v2
 
 ### `job_status`
 
-`job_status` inspects one typed resource by required `target`: shell `job_...`
+`job_status` inspects one typed resource by required `job_id`: shell `job_...`
 or stable delegate `dlg_...`. It is metadata-only orientation: identity,
 lifecycle, timing, resumability, and the transcript ref that names evidence. It
 does not return a delegate terminal packet or acknowledge delegate attention.
@@ -1364,7 +1369,7 @@ Return shape:
 
 Rows are lean for scanning: inapplicable fields are omitted,
 `visible_to_session_id` stays internal, and `owner_session_id` matters mostly in
-tree walks. Detail comes from `job_status(target=...)`, then the typed transcript
+tree walks. Detail comes from `job_status(job_id=...)`, then the typed transcript
 ref (`job:` for shell, session ref for delegate).
 
 - `delegation_allowance` reports the calling session's current recursive-delegation budget: the largest value it may grant a child is one less (see Delegation allowance). It is reported exactly when some legal grant lets the child delegate — the default grant `max(0, own-1)` is positive — and omitted otherwise (a leaf with no `delegate` tool, or a budget that can only grant `0`, a no-op knob), so an agent sees a meaningful budget without re-reading its system prompt and the field's presence matches the roster and the delegate schema.
@@ -1384,19 +1389,19 @@ fresh activity, which is the signal the quiet watchdog acts on. A per-action
 
 `exit_code` is the process's own exit status only for a job that exited on its own (`completed`/`command_exited_nonzero`). A `command_killed`, `cancelled`, `stopped`, or `run_timeout` job was signalled rather than exiting cleanly, so it has no real exit status: `exit_code` is `-1` (a sentinel, not a shell code). Interpret a job that did not exit on its own from its `status` + `reason`, never from `exit_code`.
 
-`job_list` returns a collection. Status/stop operate on one typed `target` (`job_...` or `dlg_...`). Both shell and delegate `job_status` results provide consistent top-level `id` and `type` fields (alongside legacy `job_id` and `kind` on shell targets), plus observable `phase` on delegates.
+`job_list` returns a collection. Status/stop operate on one typed `job_id` (`job_...` or `dlg_...`). Both shell and delegate `job_status` results provide consistent top-level `id` and `type` fields (alongside legacy `job_id` and `kind` on shell targets), plus observable `phase` on delegates.
 
 ### `job_stop`
 
 `job_stop` requests cancellation of a shell job or stable delegate by typed
-`target`. Use it only when the desired outcome is to stop work; it does not
+`job_id`. Use it only when the desired outcome is to stop work; it does not
 acknowledge results, delete history, or free retained output.
 
 Target shape:
 
 ```json
 {
-  "target": "job_... or dlg_...",
+  "job_id": "job_... or dlg_...",
   "max_wait_ms": 5000,
   "include_children": false
 }
@@ -1436,7 +1441,7 @@ Delegate stop (always cascades into the stable subtree):
 
 ```json
 {
-  "target": "dlg_coordinator"
+  "job_id": "dlg_coordinator"
 }
 ```
 
@@ -1448,7 +1453,7 @@ Shell stop with `include_children`:
 
 ```json
 {
-  "target": "job_parent_shell",
+  "job_id": "job_parent_shell",
   "include_children": true
 }
 ```
@@ -1576,9 +1581,9 @@ Replacement mapping:
 | --- | --- | --- |
 | `spawn_agent(blocking=false)` | `delegate` | starts a new delegate conversation and returns its stable `delegate_id` |
 | `spawn_agent(blocking=true)` | `delegate`, then await its automatic completion notification | creation has no inline-wait option |
-| `resume_agent` / `send_input` | `delegate_send(to=<delegate_id>, message=...)` | steers if running; starts or resumes the delegate's next job automatically when idle; model-facing footer elides status when equal to action (e.g. `[delegate_id <id> · completed]`) |
+| `resume_agent` / `send_input` | `delegate_send(to=<delegate_id>, content=...)` | steers if running; starts or resumes the delegate's next job automatically when idle; model-facing footer elides status when equal to action (e.g. `[delegate_id <id> · completed]`) |
 | `wait` / `wait_job` | no direct replacement; wait for the automatic terminal notification | no read blocks; `job_watch` is the only way to be told about a condition |
-| `cancel_agent` / `job_kill` | `job_stop(target=<delegate_id>)` | recursively stops current work while retaining the delegate resource |
+| `cancel_agent` / `job_kill` | `job_stop(job_id=<delegate_id>)` | recursively stops current work while retaining the delegate resource |
 | `close_agent` | none | retention automatic; transcript remains accessible |
 | `subagent_output` | `read_transcript(transcript_ref=<delegate transcript_ref>)` | the conversation is the durable evidence |
 | `list_agents` | `job_list(type=["delegate"])` | one row per stable delegate, never per generation |
@@ -2038,7 +2043,7 @@ Rules:
 - If routing is unavailable after restart, Evener reports terminal `stopped/runtime_lost` according to restart reconciliation.
 - If routing fails while the owner runtime is believed live, an active control attempt may fail or finalize according to the status matrix by failing synchronously with `not_controllable`.
 - For a shell job, `job_stop` is not recursive by default; `job_stop(shell_job_id, include_children=true)` recursively stops visible active nested jobs.
-- `job_stop(target=dlg_...)` always cascades into the stable delegate subtree;
+- `job_stop(job_id=dlg_...)` always cascades into the stable delegate subtree;
   `include_children` has no effect. The controller fences that subtree before
   signalling runtimes, owned shells, watch/delivery work, and exact receipts.
   Delegates remain retained and resumable after the stop unless a separate
@@ -2061,8 +2066,8 @@ Example flow:
 2. Delegate dlg_A starts shell job job_B.
 3. Parent sees job_B in job_list(include_nested=true) with parent_delegate_id="dlg_A".
 4. Parent reads shell output with read_transcript(transcript_ref="job:job_B").
-5. Parent stops just job_B with job_stop(target="job_B"), or stops the stable
-   subtree with job_stop(target="dlg_A").
+5. Parent stops just job_B with job_stop(job_id="job_B"), or stops the stable
+   subtree with job_stop(job_id="dlg_A").
 6. Stopping dlg_A fences the delegate and recursively stops job_B and all live
    descendant work before the subtree-stop operation completes.
 ```
@@ -2073,7 +2078,7 @@ flowchart TD
     ChildShellJob -->|shell event forwarded| ParentVisible
     ParentVisible -->|read_transcript job:job_id| ParentCanRead
     ParentVisible -->|job_watch stable dlg or shell job| ParentCanWatch
-    StableDelegate -->|job_stop target=dlg recursively fences| ParentCanStop
+    StableDelegate -->|job_stop job_id=dlg recursively fences| ParentCanStop
 ```
 
 ## Observer and sidecar composition
@@ -2132,8 +2137,8 @@ Decision table:
 | Delegate report, conversation, and tool history | `read_transcript(transcript_ref=<delegate transcript_ref>)` |
 | Trigger observer/sidecar review | Parent: `delegate(watch_parent:true)`; observer: `job_watch(operation="create", source="parent", ...)`; callback: `communicate` (`next="send_and_end_turn"`) |
 | Start a fresh delegate conversation | `delegate(...)` |
-| Follow up on an existing delegate conversation | `delegate_send(to=<delegate_id>, message=...)` |
-| Start an idle delegate's next turn | `delegate_send(to=<delegate_id>, message=...)` |
+| Follow up on an existing delegate conversation | `delegate_send(to=<delegate_id>, content=...)` |
+| Start an idle delegate's next turn | `delegate_send(to=<delegate_id>, content=...)` |
 
 Canonical model-facing delegate conversation field is `transcript_ref`.
 `child_session_id` is descriptive metadata, never a control identity, and there

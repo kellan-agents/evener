@@ -38,6 +38,8 @@ func TestDelegateForkContext_OptInHistory(t *testing.T) {
 			completed.Usage = llm.Usage{TotalTokens: 999}
 			root.recordTurn(completed, completed)
 			root.appendTurn(schema.TurnTool, llm.ToolResult("completed", "parent-result-sentinel", true))
+			root.steerToolRoundSchemaDisclosures(toolRoundDisclosures{needReadTranscript: true})
+			recordDrainedSteering(t, root, root.drainSteeringForCommunicate())
 			root.appendTurn(schema.TurnUserInput, llm.User("current-input-sentinel"))
 			root.appendTurn(schema.TurnAssistant, forkContextToolCall("pending-spawn", "delegate"))
 			// A model setting can change while a tool is still executing.
@@ -92,6 +94,15 @@ func TestDelegateForkContext_OptInHistory(t *testing.T) {
 				t.Errorf("inherited image = %v, want %v", foundImage, wantHistory)
 			}
 			child := root.getSub(result.ChildSessionID).sess
+			inherited := len(requestNoticeSchemas(request, "read_transcript"))
+			child.steerToolRoundSchemaDisclosures(toolRoundDisclosures{needReadTranscript: true})
+			fresh := 0
+			for _, notice := range child.SteeringQueueSnapshot() {
+				fresh += len(schemaItemsInText(notice.Text, "read_transcript"))
+			}
+			if (inherited == 1) != wantHistory || inherited+fresh != 1 {
+				t.Errorf("fork_context=%v: inherited %d definitions, queued %d", option, inherited, fresh)
+			}
 			meta := child.Meta()
 			if !meta.IsSubagent || meta.OriginalPrompt != "child-assignment-sentinel" || meta.CumulativeUsage.TotalTokens != 0 {
 				t.Errorf("child identity or accounting inherited: %+v", meta)
@@ -162,7 +173,7 @@ func TestDelegateForkContext_RejectsMismatchedSourceTranscript(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := root.snapshotDelegateContext(); err == nil {
+	if _, err := root.snapshotDelegateContextWithWorkspace(); err == nil {
 		t.Fatal("fork accepted another session's transcript")
 	}
 }
@@ -346,7 +357,7 @@ func TestDelegateContextPreservesQuietCompanionAndQuietYield(t *testing.T) {
 			Role: llm.RoleAssistant,
 			Content: []llm.ContentPart{
 				{Kind: llm.ContentText, Text: companionProse},
-				{Kind: llm.ContentToolCall, ToolCall: &llm.ToolCallData{ID: "call_quiet", Name: "communicate", Arguments: json.RawMessage(`{"message":"Waiting","next":"log_quietly_and_end_turn"}`)}},
+				{Kind: llm.ContentToolCall, ToolCall: &llm.ToolCallData{ID: "call_quiet", Name: "communicate", Arguments: json.RawMessage(`{"content":"Waiting","next":"log_quietly_and_end_turn"}`)}},
 			},
 		}},
 		{Format: schema.TurnFormatIdentity, TurnID: "turn_quiet", TurnKind: schema.TurnSpanExecution, Kind: schema.TurnToolResults, Authorship: author.Clone(), Timestamp: ts.Add(2 * time.Second), Message: llm.Message{

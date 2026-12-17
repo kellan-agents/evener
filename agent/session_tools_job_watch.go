@@ -1,12 +1,13 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,9 +16,7 @@ import (
 )
 
 func managerWatchDefinition(def llm.ToolDefinition) llm.ToolDefinition {
-	var params map[string]any
-	encoded, _ := json.Marshal(def.Parameters)
-	_ = json.Unmarshal(encoded, &params)
+	params := tool.CloneSchemaMap(def.Parameters)
 	target := hubWatchSelectorSchema(map[string]any{"ref": map[string]any{"type": "string"}}, []string{"ref"})
 	params["properties"].(map[string]any)["hub"] = map[string]any{
 		"type": "object",
@@ -200,12 +199,7 @@ func (s *Session) watchListToolResultWithDescendantReceivers(local jobWatchListT
 	// share that manager, so the merge can duplicate a watch. Collapse by
 	// WatchID (a watch has one ID across every projection).
 	local.Watches = dedupeWatchRowsByID(local.Watches)
-	sort.SliceStable(local.Watches, func(i, j int) bool {
-		if local.Watches[i].Source != local.Watches[j].Source {
-			return local.Watches[i].Source < local.Watches[j].Source
-		}
-		return local.Watches[i].WatchID < local.Watches[j].WatchID
-	})
+	slices.SortStableFunc(local.Watches, compareWatchInspectRows)
 	// The recent-watch rows come from several managers, each with its own
 	// latest-first, capped ring; merge them into one latest-first, capped list so
 	// the aggregate keeps the single-manager contract.
@@ -240,18 +234,20 @@ func dedupeWatchRowsByID(rows []jobWatchInspectToolResult) []jobWatchInspectTool
 // with WatchID as a deterministic tie-breaker. A row whose EndedAt does not
 // parse sorts after every parseable one.
 func sortWatchHistoryLatestFirst(rows []jobWatchInspectToolResult) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		left, leftErr := time.Parse(time.RFC3339Nano, rows[i].EndedAt)
-		right, rightErr := time.Parse(time.RFC3339Nano, rows[j].EndedAt)
+	slices.SortStableFunc(rows, func(a, b jobWatchInspectToolResult) int {
+		left, leftErr := time.Parse(time.RFC3339Nano, a.EndedAt)
+		right, rightErr := time.Parse(time.RFC3339Nano, b.EndedAt)
 		switch {
-		case leftErr == nil && rightErr == nil && !left.Equal(right):
-			return left.After(right)
-		case leftErr == nil && rightErr != nil:
-			return true
-		case leftErr != nil && rightErr == nil:
-			return false
+		case leftErr == nil && rightErr == nil:
+			if c := right.Compare(left); c != 0 {
+				return c
+			}
+		case leftErr == nil:
+			return -1
+		case rightErr == nil:
+			return 1
 		}
-		return rows[i].WatchID < rows[j].WatchID
+		return cmp.Compare(a.WatchID, b.WatchID)
 	})
 }
 
@@ -417,7 +413,7 @@ func (s *Session) liveWatchesDeliveringToDelegate(delegateID string) []watchList
 			entries = append(entries, holder.jobManager.liveWatchSummariesForReceiver(key.sessionID, key.delegateID)...)
 		}
 	}
-	sort.SliceStable(entries, watchListEntryLess(entries))
+	slices.SortStableFunc(entries, compareWatchListEntries)
 	return entries
 }
 
@@ -719,22 +715,45 @@ func watchIntArg(args map[string]any, key string) (int, bool, error) {
 	}
 }
 
+// job_watch derives its receiver from the watcher session, so an explicit
+// receiver argument is refused instead of silently ignored. Prevalidation
+// surfaces the same refusals before generic repair can drop the keys.
+var (
+	errJobWatchSendNotPublic   = errors.New("invalid_request: job_watch delivers to the watcher automatically; send is not a public argument")
+	errJobWatchDerivesReceiver = errors.New("invalid_request: job_watch derives its receiver from the watcher session")
+)
+
+// refuseJobWatchReceiverArgs surfaces the handler's receiver refusals before
+// generic repair can drop the keys: healing an aliased source must not turn
+// a call that names its own receiver into a watch that silently delivers to
+// the caller instead of the intended observer. Neutral values (null send,
+// blank receiver_*) are treated as omitted, matching the hub handler's
+// reading of the same fields.
+func refuseJobWatchReceiverArgs(args map[string]any) error {
+	if v, ok := args["send"]; ok && v != nil {
+		return errJobWatchSendNotPublic
+	}
+	for _, key := range []string{"receiver_session_id", "receiver_delegate_id"} {
+		if v, ok := args[key]; ok && !emptyStringArgument(v) {
+			return errJobWatchDerivesReceiver
+		}
+	}
+	return nil
+}
+
 func watchArgsFromToolArgs(args map[string]any) (watchArgs, error) {
 	operation := strings.TrimSpace(stringArg(args, "operation"))
 	if operation == "" {
 		return watchArgs{}, errors.New("invalid_request: operation is required")
 	}
 	if _, ok := args["target"]; ok {
-		return watchArgs{}, errors.New("invalid_request: job_watch uses source, not target")
+		return watchArgs{}, errors.New("invalid_request: job_watch uses source, not target or job_id")
 	}
-	if _, ok := args["send"]; ok {
-		return watchArgs{}, errors.New("invalid_request: job_watch delivers to the watcher automatically; send is not a public argument")
+	if _, ok := args["job_id"]; ok {
+		return watchArgs{}, errors.New("invalid_request: job_watch uses source, not target or job_id")
 	}
-	if _, ok := args["receiver_session_id"]; ok {
-		return watchArgs{}, errors.New("invalid_request: job_watch derives its receiver from the watcher session")
-	}
-	if _, ok := args["receiver_delegate_id"]; ok {
-		return watchArgs{}, errors.New("invalid_request: job_watch derives its receiver from the watcher session")
+	if err := refuseJobWatchReceiverArgs(args); err != nil {
+		return watchArgs{}, err
 	}
 	// A present non-string source is rejected rather than coerced: empty is not a
 	// neutral source, since a create that names none and asks for a timer

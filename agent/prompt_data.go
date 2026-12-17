@@ -60,10 +60,10 @@ type promptData struct {
 	Today           string
 	Model           string // from profile, not EnvironmentInfo
 	KnowledgeCutoff string
-	// ResourceCapsJSON is an omitted-when-empty machine payload for the environment
-	// section. It is derived from the trusted structured environment snapshot.
+	// ResourceCapsJSON carries the shared host limits from the trusted environment
+	// snapshot. The launch prompt omits this block when the limits are unknown.
 	ResourceCapsJSON string
-	// Sandbox is the pre-rendered environment-section sandbox line for a sandboxed
+	// Sandbox is the pre-rendered workspace sandbox line for a sandboxed
 	// session ("<mode> (network on|off) — fixed for this session", plus the
 	// scratch directory path when one has been provisioned); empty when the
 	// session is unsandboxed, so the line is omitted (byte-identical to today).
@@ -111,6 +111,14 @@ type promptData struct {
 	// never names a tool the session cannot call (ruled 2026-08-06) — the
 	// prompt-side twin of Session.canInstructTool.
 	CallableTools map[string]bool
+
+	// DirectReader reports whether the session's direct tool interface
+	// admits read_transcript as a plain tool call. The shell bullet words its
+	// reader recipe as a direct call only under this and routes through
+	// run_code in the HasTool-only branch: on the code_mode_only surface
+	// CallableTools keeps run_code-bridge tools whose plain calls the
+	// interface rejects.
+	DirectReader bool
 
 	// HasAskUser gates the ask-user prompt section (spec §4.5): true exactly
 	// when ask_user is registered, i.e. an interactive root session (spec §7).
@@ -239,6 +247,21 @@ func unavailableToolNames(profileDefs, actualDefs []llm.ToolDefinition) []string
 	missing := make([]string, 0)
 	for _, td := range profileDefs {
 		if td.Name == "" || actual[td.Name] {
+			continue
+		}
+		missing = append(missing, td.Name)
+	}
+	return missing
+}
+
+func unavailableToolNamesWithCallable(profileDefs, actualDefs []llm.ToolDefinition, callable map[string]bool, nameMap map[string]string) []string {
+	actual := toolNameSetFromDefinitions(actualDefs)
+	missing := make([]string, 0)
+	for _, td := range profileDefs {
+		if td.Name == "" || actual[td.Name] {
+			continue
+		}
+		if callable[canonicalToolName(td.Name, nameMap)] {
 			continue
 		}
 		missing = append(missing, td.Name)

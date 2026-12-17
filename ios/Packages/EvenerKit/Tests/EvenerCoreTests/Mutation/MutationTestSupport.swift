@@ -89,13 +89,17 @@ func historyRead(
     queued: [String] = [],
     pending: [String] = [],
     recorded: [String] = [],
-    resumeRequired: Bool = false
+    resumeRequired: Bool = false,
+    harness: String = "",
+    capabilities: ThreadCapabilities = ThreadCapabilities()
 ) -> ThreadHistoryReadResponse {
     var evener = EvenerThread()
     evener.ref = ref
     evener.instanceId = "instance-1"
+    evener.capabilities = capabilities
     evener.mutationStateAuthoritative = authoritative
     evener.resumeRequired = resumeRequired
+    evener.harness = harness
     evener.queue = QueueState(clientMutationIds: queued)
     evener.pendingMutations = pending.map { PendingMutation(clientMutationId: $0) }
     var thread = WireThread()

@@ -46,6 +46,7 @@ var (
 // and the layer closes itself once retired AND drained, whichever of the two
 // comes last (retire, release).
 type sandboxFS struct {
+	apps   *os.File // Borrowed pinned root, kept live while this layer is in use.
 	policy *sandbox.ResolvedPolicy
 
 	// grant, when its path is non-empty, is a single per-invocation grant (M7
@@ -59,6 +60,12 @@ type sandboxFS struct {
 	// (WithSandboxInvocationGrant) used for one tool re-dispatch, never on a
 	// durable env, so it cannot outlive the invocation.
 	grant invocationGrant
+
+	// canonicalRecheck mirrors canonicalRecheckRequired by default and lives
+	// per-instance so tests exercising case/normalization-insensitive rechecks
+	// on Linux never mutate a package global (which would race under
+	// parallel go test -race runs).
+	canonicalRecheck bool
 
 	mu      sync.Mutex
 	rootFds map[string]int // canonical root path → cached O_DIRECTORY fd
@@ -152,7 +159,7 @@ func newSandboxFS(p *sandbox.ResolvedPolicy, scratchDir string) *sandboxFS {
 		granted := p.WithSessionScratch(scratchDir)
 		policy = &granted
 	}
-	return &sandboxFS{policy: policy, rootFds: map[string]int{}}
+	return &sandboxFS{policy: policy, canonicalRecheck: canonicalRecheckRequired, rootFds: map[string]int{}}
 }
 
 // newScratchSandboxFS builds the narrow fd-anchored layer used by an
@@ -423,6 +430,54 @@ func (s *sandboxFS) underProtected(abs string) bool {
 		}
 	}
 	return false
+}
+
+// equalOrUnderFold reports whether p equals or lies beneath root under Unicode
+// case folding without allocating path-segment slices.
+func equalOrUnderFold(p, root string) bool {
+	const sep = string(filepath.Separator)
+	p, root = filepath.Clean(p), filepath.Clean(root)
+	if strings.EqualFold(p, root) {
+		return true
+	}
+	if root == sep {
+		return strings.HasPrefix(p, sep)
+	}
+	for {
+		pSeg, pRest, pMore := strings.Cut(p, sep)
+		rSeg, rRest, rMore := strings.Cut(root, sep)
+		if !strings.EqualFold(pSeg, rSeg) {
+			return false
+		}
+		if !rMore {
+			return true
+		}
+		if !pMore {
+			return false
+		}
+		p, root = pRest, rRest
+	}
+}
+
+func (s *sandboxFS) denyPathPolicy(tool, orig, target string, fold, subtree bool) error {
+	t := sandbox.StripDataVolumeAlias(filepath.Clean(target))
+	match := func(paths []string) bool {
+		for _, p := range paths {
+			cp := sandbox.StripDataVolumeAlias(filepath.Clean(p))
+			if t == cp || identifier.PathUnder(t, cp) || (fold && equalOrUnderFold(t, cp)) ||
+				(subtree && (identifier.PathUnder(cp, t) || (fold && equalOrUnderFold(cp, t)))) {
+				return true
+			}
+		}
+		return false
+	}
+	if match(s.policy.MaskedPaths) {
+		return s.deny(tool, orig, denyReasonMasked)
+	}
+	if match(s.policy.Git.ProtectedPaths) {
+		return s.deny(tool, orig, denyReasonProtected)
+	}
+	return nil
 }
 
 // ---- shared, platform-independent primitives ----

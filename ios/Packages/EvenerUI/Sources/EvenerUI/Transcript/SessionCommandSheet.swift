@@ -27,6 +27,14 @@ extension SessionCommand {
     }
 }
 
+func reasoningEffortName(_ effort: String) -> String {
+    effort.capitalized
+}
+
+func reasoningEffortLabel(_ effort: String) -> Text {
+    effort.isEmpty ? Text("Model default") : Text(verbatim: reasoningEffortName(effort))
+}
+
 extension AppModel {
     @MainActor
     func fork(_ scope: SessionScope, at sourceItemKey: String?) async throws {
@@ -69,7 +77,7 @@ struct SessionCommandSheet: View {
     }
 }
 
-/// Slash commands present this editor in a sheet; session settings push it onto their stack.
+/// Slash commands present this editor in a sheet; Session info pushes it onto its stack.
 struct SessionCommandEditor: View {
     let command: SessionCommand
     let scope: SessionScope
@@ -129,21 +137,36 @@ struct SessionCommandEditor: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                Text("Applies from the next turn; switching models can resume a quota wait.", comment: "Note under the model picker: the change takes effect on the next turn, and switching models can resume a turn waiting on quota.")
+                    .textStyle(.caption)
+                    .foregroundStyle(Theme.inkSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(Theme.paper)
+            }
         } else {
             PaperForm {
                 switch command {
                 case .model: EmptyView()
                 case .effort:
-                    ForEach([""] + (scope.thread.model?.reasoningEffortLevels ?? []).filter { !$0.isEmpty }, id: \.self) { level in
-                        Button {
-                            perform { try await scope.setEffort(level) }
-                        } label: {
-                            HStack {
-                                if level.isEmpty { Text("Model default") } else { Text(verbatim: level.capitalized) }
-                                Spacer()
-                                if level == (scope.thread.model?.reasoningEffort ?? "") { Image(systemName: "checkmark") }
+                    Section {
+                        ForEach([""] + (scope.thread.model?.reasoningEffortLevels ?? []).filter { !$0.isEmpty }, id: \.self) { level in
+                            let selected = level == (scope.thread.model?.reasoningEffort ?? "")
+                            Button {
+                                perform { try await scope.setEffort(level) }
+                            } label: {
+                                HStack {
+                                    reasoningEffortLabel(level)
+                                    Spacer()
+                                    if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                }
                             }
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier(level.isEmpty ? "session.effort.default" : "session.effort.option.\(level)")
                         }
+                    } footer: {
+                        Text("Applies from the next model request.", comment: "Footer under the effort picker: the change takes effect on the next model request.")
                     }
                 case .goal:
                     TextField("What should this session accomplish?", text: $goal, axis: .vertical).lineLimit(2...8)

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -32,15 +31,32 @@ func projectKeyForStateDir(stateDir string) string {
 
 var (
 	hubBuildNavigationTree       = hubcore.BuildTree
-	hubDeriveNavigationAttention = hubcore.DeriveAttention
+	hubDeriveNavigationAttention = hubcore.DeriveAttentionFromRoots
 	hubNavigationInputs          = (*WebServer).navigationSnapshotInputs
 )
 
 type navigationSnapshot struct {
-	ownershipErr      error
-	metas             []schema.SessionMeta
-	live              []hubcore.LiveEntry
-	projects          map[string]identifier.Project
+	ownershipErr error
+	metas        []schema.SessionMeta
+	live         []hubcore.LiveEntry
+	// resolvedLive is the live slice as project resolution saw it: each row
+	// still carrying its own reported project, before the selected winner
+	// overwrote it. The snapshot wake's drift probe re-runs the resolution
+	// over these rows.
+	resolvedLive []hubcore.LiveEntry
+	// acpThreadIDs names the threads a foreign harness owns, keyed by session
+	// ID: neither the saved archive nor the live owner accepts their rename,
+	// so every navigation row for one must not offer it.
+	acpThreadIDs map[string]bool
+	// deletesChildren names the ACP roots whose delete removes child transcripts.
+	deletesChildren map[string]bool
+	projects        map[string]identifier.Project
+	// resolvedProjects is the raw ResolveProjectMap result for this capture's
+	// working directories, before the state-dir fallback and remote
+	// candidates merge into projects. The snapshot wake retains it to detect
+	// identity drift: resolution reads the filesystem, and no hub store
+	// bumps when a checkout moves under a live session.
+	resolvedProjects  map[string]identifier.Project
 	projectIdentities map[string][]identifier.Project
 	projectConflicts  map[string]bool
 	// reportedProjects carries each remote thread's own project identity,
@@ -48,9 +64,10 @@ type navigationSnapshot struct {
 	// the path-keyed projects map cannot say which host's project a row
 	// belongs to.
 	reportedProjects    map[string]identifier.Project
+	remoteRenameable    []string
 	remoteOwnership     map[string]favoriteRemoteOwnership
 	remoteRoots         *hubcore.RootIndex
-	remoteSources       map[string]hubcore.RemoteSourceSnapshot
+	remoteMembers       map[appwire.Ref]bool
 	remoteIncompleteIDs map[string]struct{}
 	remoteGeneration    uint64
 	// resolveDuration is the time ResolveProjectMap took inside this capture.
@@ -207,6 +224,14 @@ func projectFavoriteKey(source, id string) string {
 // holds a favorite decision for it. A project with no recorded sources is the
 // controller's own, so it is checked under the bare key.
 func projectFavoriteForSources(favorites map[string]bool, project hubcore.TreeProject) bool {
+	if len(project.Members) > 0 {
+		for _, member := range project.Members {
+			if favorites[projectFavoriteKey(member.Source, member.Key)] {
+				return true
+			}
+		}
+		return false
+	}
 	sources := project.Sources
 	if len(sources) == 0 {
 		sources = []string{""}
@@ -222,18 +247,14 @@ func projectFavoriteForSources(favorites map[string]bool, project hubcore.TreePr
 type navigationProjectBucket struct {
 	active   []hubcore.TreeProject
 	archived []hubcore.TreeProject
-	testRuns []hubcore.TreeProject
 }
 
 func navigationProjectBuckets(tree hubcore.Tree) navigationProjectBucket {
 	buckets := navigationProjectBucket{}
 	for _, p := range append(append([]hubcore.TreeProject(nil), tree.Projects...), tree.ArchivedProjects...) {
-		switch {
-		case p.IsTestRun:
-			buckets.testRuns = append(buckets.testRuns, p)
-		case p.IsArchived:
+		if p.IsArchived {
 			buckets.archived = append(buckets.archived, p)
-		default:
+		} else {
 			buckets.active = append(buckets.active, p)
 		}
 	}
@@ -241,10 +262,9 @@ func navigationProjectBuckets(tree hubcore.Tree) navigationProjectBucket {
 }
 
 func (b navigationProjectBucket) all() []hubcore.TreeProject {
-	projects := make([]hubcore.TreeProject, 0, len(b.active)+len(b.archived)+len(b.testRuns))
+	projects := make([]hubcore.TreeProject, 0, len(b.active)+len(b.archived))
 	projects = append(projects, b.active...)
 	projects = append(projects, b.archived...)
-	projects = append(projects, b.testRuns...)
 	return projects
 }
 
@@ -256,7 +276,7 @@ func (s *WebServer) navigationSnapshot(ctx context.Context) navigationSnapshot {
 // snapshot assembly to the pure navigation projector. It accepts every row
 // decoration explicitly: the projector never reaches back into WebServer,
 // Roster, or a decision store while walking a node tree.
-func navigationBuildInputsFromTreeSnapshot(generationID string, revision uint64, tree hubcore.Tree, sources []hubapi.Source, attention hubapi.AttentionSummary, live []hubcore.LiveEntry, sessionFavorites, projectFavorites map[hubcore.ArchiveKey]bool, pinSections []hubcore.PinSection, pinAssignments map[hubcore.ArchiveKey]hubcore.SessionPin) navigationBuildInputs {
+func navigationBuildInputsFromTreeSnapshot(generationID string, revision uint64, tree hubcore.Tree, sources []hubapi.Source, attention hubapi.AttentionSummary, live []hubcore.LiveEntry, sessionFavorites, projectFavorites map[hubcore.ArchiveKey]bool, pinSections []hubcore.PinSection, pinAssignments map[hubcore.ArchiveKey]hubcore.SessionPin, acpThreadIDs map[string]bool) navigationBuildInputs {
 	liveBySession := make(map[string]bool, len(live))
 	renameable := make(map[string]bool)
 	for _, entry := range live {
@@ -281,7 +301,7 @@ func navigationBuildInputsFromTreeSnapshot(generationID string, revision uint64,
 	var indexRenameable func([]hubcore.TreeNode)
 	indexRenameable = func(rows []hubcore.TreeNode) {
 		for _, row := range rows {
-			if isLocalRouteID(row.ID) {
+			if isLocalRouteID(row.ID) && !acpThreadIDs[row.ID] {
 				renameable[row.ID] = true
 			}
 			indexRenameable(row.Children)
@@ -305,7 +325,7 @@ func navigationBuildInputsFromTreeSnapshot(generationID string, revision uint64,
 			aliases = append(aliases, favoriteSessionAliases(entry.WorkspaceRef)...)
 		}
 		for _, alias := range aliases {
-			renameable[alias] = isLocalRouteID(alias) && entry.Status != appwire.ThreadStatusRestartRequired
+			renameable[alias] = isLocalRouteID(alias) && !acpThreadIDs[entry.SessionID] && entry.Status != appwire.ThreadStatusRestartRequired
 		}
 	}
 	return navigationBuildInputs{
@@ -351,9 +371,10 @@ func sessionsUnderIncompatibleDaemons(past []hubcore.PastEntry, live []hubcore.L
 	}
 	linked := make(map[string][]string, len(past))
 	for _, entry := range past {
-		for _, owner := range []string{entry.Meta.ParentSessionID, entry.Meta.JobTreeRootSessionID} {
+		row := entry.Row()
+		for _, owner := range []string{row.ParentSessionID, row.JobTreeRootSessionID} {
 			if owner != "" {
-				linked[owner] = append(linked[owner], entry.Meta.ID)
+				linked[owner] = append(linked[owner], row.ID)
 			}
 		}
 	}
@@ -369,13 +390,21 @@ func sessionsUnderIncompatibleDaemons(past []hubcore.PastEntry, live []hubcore.L
 	}
 	var affected []hubcore.PastEntry
 	for _, entry := range past {
-		if reached[entry.Meta.ID] {
+		if reached[entry.Row().ID] {
 			affected = append(affected, entry)
 		}
 	}
 	return affected
 }
 
+// navigationSnapshotInputs deep-captures the roster snapshot, the past
+// index, the remote-thread fetch and project resolution into the inputs
+// both the navigation tree and the attention wake derive from. The wake
+// skips a rebuild on an unchanged navigation source revision
+// (runHubAttention's wakeRevisionGate), and that revision moves only
+// through the change hooks in wireNavigationInvalidation: an input added
+// here that the wake derives from needs a hook there that bumps it, or the
+// wake reads the change only when something else bumps.
 func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnapshot {
 	var live []hubcore.LiveEntry
 	var unconfirmedOwnership bool
@@ -388,15 +417,22 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 		live = roster.Live
 		unconfirmedOwnership = len(roster.Unconfirmed) > 0
 	}
-	var metas []schema.SessionMeta
 	var pastEntries []hubcore.PastEntry
+	var pastGen uint64
 	if s.cfg.Past != nil {
-		pastEntries = s.cfg.Past.All()
-		metas = make([]schema.SessionMeta, 0, len(pastEntries))
-		for _, entry := range pastEntries {
-			metas = append(metas, entry.Meta)
+		pastEntries, pastGen = s.cfg.Past.Installed()
+	}
+	// The indexed harness label is the row-scope ownership fact the archived
+	// read also labels with; a snapshot walks every row, so it pays no journal
+	// read for the sessions the index has not labeled.
+	acpThreadIDs := make(map[string]bool, len(pastEntries))
+	for _, entry := range pastEntries {
+		row := entry.Row()
+		if row.ACPHarness != "" {
+			acpThreadIDs[row.ID] = true
 		}
 	}
+	deletesChildren := deletedSessionChildIDs(pastEntries)
 	// Healthy navigation snapshots need no persisted ownership scan.
 	if unconfirmedOwnership || slices.ContainsFunc(live, func(entry hubcore.LiveEntry) bool {
 		return !entry.Crashed && entry.Status == appwire.ThreadStatusRestartRequired
@@ -410,29 +446,50 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 			roots = s.cfg.Past.RootIndex()
 		}
 		for _, past := range sessionsUnderIncompatibleDaemons(pastEntries, live, unconfirmed) {
-			if roots.IsSubagent(past.Meta.ID) || running[past.Meta.ID] {
+			row := past.Row()
+			if roots.IsSubagent(row.ID) || running[row.ID] {
 				continue
 			}
-			owner, incompatible, err := restartRequiredDaemon(ctx, s.cfg, "", past.Meta.ID)
+			owner, incompatible, err := restartRequiredDaemon(ctx, s.cfg, "", row.ID)
 			if err != nil {
 				if ownershipErr == nil {
 					ownershipErr = err
 				}
 				continue
 			}
-			if !incompatible || owner.SessionID == past.Meta.ID || localSpawnWorkspaceRef(owner.Entry) == localAppRef(past.Meta.ID) {
+			if !incompatible || owner.SessionID == row.ID || localSpawnWorkspaceRef(owner.Entry) == localAppRef(row.ID) {
 				continue
 			}
 			entry := owner.Entry
-			entry.ThreadID = past.Meta.ID
-			entry.WorkspaceRef = localAppRef(past.Meta.ID)
-			entry.WorkingDir = hubcore.EffectiveWorkingDir(past.Meta)
-			child := hubcore.LiveEntry{Entry: entry, SessionID: past.Meta.ID, Status: owner.Status}
+			entry.ThreadID = row.ID
+			entry.WorkspaceRef = localAppRef(row.ID)
+			entry.WorkingDir = hubcore.EffectiveWorkingDir(row.Meta())
+			child := hubcore.LiveEntry{Entry: entry, SessionID: row.ID, Status: owner.Status}
 			live = append(live, child)
 		}
 
 	}
 	fetch := s.remoteThreadFetch(ctx)
+	// The projection below is a pure function of the past index's generation
+	// and the remote fetch's generation, so an unchanged pair reuses the slice
+	// a previous capture published instead of rebuilding one metas value per
+	// row. A hub with no published remote cache assigns a fresh generation per
+	// fetch (remoteThreadFetch), so it has no pair to reuse and builds always.
+	cacheable := s.cfg.RemoteThreadCache != nil
+	var metas []schema.SessionMeta
+	shared := false
+	if cacheable {
+		metas, shared = s.navigationMetas.lookup(pastGen, fetch.generation)
+	}
+	if !shared {
+		// One metas value per past row and per remote thread, built at the
+		// size the capture will read: a slice sized before the fetch would
+		// grow once the remote rows land, copying every past row.
+		metas = make([]schema.SessionMeta, 0, len(pastEntries)+len(fetch.threads))
+		for _, entry := range pastEntries {
+			metas = append(metas, entry.Row().Meta())
+		}
+	}
 	tombstoned := func(sourceID string) bool {
 		_, isTombstone := fetch.tombstones[strings.TrimSpace(sourceID)]
 		return isTombstone
@@ -440,12 +497,15 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 	carriedProjectCandidates := make(map[string]map[string]identifier.Project)
 	reportedProjects := make(map[string]identifier.Project)
 	var remoteMetas []schema.SessionMeta
+	var remoteRenameable []string
 	for _, thread := range fetch.threads {
 		meta, entry, ok := appThreadTreeEntries(thread)
 		if !ok {
 			continue
 		}
-		metas = append(metas, meta)
+		if !shared {
+			metas = append(metas, meta)
+		}
 		remoteMetas = append(remoteMetas, meta)
 		if entry.Project.ID != "" {
 			reportedProjects[meta.ID] = entry.Project
@@ -468,15 +528,30 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 		// active rows straight back to live (spec 08 §15 names exactly that
 		// defect). The row keeps its metadata for display; only liveness and
 		// capabilities are withheld.
-		if !tombstoned(thread.Source) && appThreadTreeLive(thread) && s.sourceOnline(thread.Source) {
+		if tombstoned(thread.Source) || !s.sourceOnline(thread.Source) {
+			continue
+		}
+		if thread.Evener.Capabilities.Rename {
+			remoteRenameable = append(remoteRenameable, meta.ID)
+		}
+		if appThreadTreeLive(thread) {
 			live = append(live, entry)
+		}
+	}
+	if !shared {
+		// The slice is published for the next capture to read, so it carries no
+		// capacity past its length: an append then allocates instead of
+		// writing memory another capture reads.
+		metas = slices.Clip(metas)
+		if cacheable {
+			s.navigationMetas.publish(pastGen, fetch.generation, metas)
 		}
 	}
 	// Resolve live working directories once at ingestion. BuildTree and the
 	// orphan-live projection reuse this carried identity rather than resolving
 	// in grouping or rendering loops.
 	resolveStart := time.Now()
-	resolvedProjects := hubcore.ResolveProjectMap(metas, live)
+	resolvedProjects := s.cfg.ProjectMapCache.ResolveProjectMap(metas, live)
 	resolveDuration := time.Since(resolveStart)
 	projectCandidates := make(map[string]map[string]identifier.Project, len(resolvedProjects)+len(carriedProjectCandidates))
 	for path, project := range resolvedProjects {
@@ -492,7 +567,7 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 	// resolution failed on. A path that did resolve keeps its resolved
 	// identity; the fallback never overrides it.
 	for _, entry := range pastEntries {
-		path := hubcore.EffectiveWorkingDir(entry.Meta)
+		path := hubcore.EffectiveWorkingDir(entry.Row().Meta())
 		if path == "" {
 			continue
 		}
@@ -509,6 +584,8 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 		}
 	}
 	projects, projectIdentities, projectConflicts := selectNavigationProjects(projectCandidates)
+	resolvedLive := live
+	live = slices.Clone(live)
 	for i := range live {
 		if project, ok := projects[live[i].WorkingDir]; ok {
 			live[i].Project = project
@@ -524,17 +601,47 @@ func (s *WebServer) navigationSnapshotInputs(ctx context.Context) navigationSnap
 		ownershipErr:        ownershipErr,
 		metas:               metas,
 		live:                live,
+		resolvedLive:        resolvedLive,
+		acpThreadIDs:        acpThreadIDs,
+		deletesChildren:     deletesChildren,
 		projects:            projects,
+		resolvedProjects:    resolvedProjects,
 		projectIdentities:   projectIdentities,
 		projectConflicts:    projectConflicts,
 		reportedProjects:    reportedProjects,
+		remoteRenameable:    remoteRenameable,
 		remoteOwnership:     favoriteRemoteOwnerships(fetch.threads),
 		remoteRoots:         hubcore.NewRootIndex(remoteMetas),
-		remoteSources:       fetch.sources,
+		remoteMembers:       favoriteRemoteMembers(fetch.sources),
 		remoteIncompleteIDs: incompleteIDs,
 		remoteGeneration:    fetch.generation,
 		resolveDuration:     resolveDuration,
 	}
+}
+
+// deletedSessionChildIDs names the ACP roots whose single-session delete expands
+// to delegated child transcripts (sessionDelete, app_session_delete.go).
+func deletedSessionChildIDs(entries []hubcore.PastEntry) map[string]bool {
+	owners := make(map[string]bool)
+	for _, entry := range entries {
+		row := entry.Row()
+		if !row.IsSubagent {
+			continue
+		}
+		for _, owner := range []string{row.ParentSessionID, row.JobTreeRootSessionID} {
+			if owner != "" {
+				owners[owner] = true
+			}
+		}
+	}
+	deletesChildren := make(map[string]bool)
+	for _, entry := range entries {
+		row := entry.Row()
+		if row.ACPHarness != "" && !row.IsSubagent && owners[row.ID] {
+			deletesChildren[row.ID] = true
+		}
+	}
+	return deletesChildren
 }
 
 func addNavigationProjectCandidate(candidates map[string]map[string]identifier.Project, path string, project identifier.Project) {
@@ -570,7 +677,7 @@ func selectNavigationProjects(candidates map[string]map[string]identifier.Projec
 		for key := range byKey {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, key := range keys {
 			identities[path] = append(identities[path], byKey[key])
 		}
@@ -761,7 +868,7 @@ func (s *WebServer) refreshRemoteThreadSnapshot(ctx context.Context) remoteThrea
 		for id := range incompleteIDs {
 			invalid = append(invalid, id)
 		}
-		sort.Strings(invalid)
+		slices.Sort(invalid)
 		sources[source.ID()] = hubcore.RemoteSourceSnapshot{
 			Threads:       append([]appwire.Thread(nil), normalized...),
 			Complete:      listComplete,
@@ -1005,7 +1112,9 @@ func appThreadTreeEntries(thread appwire.Thread) (schema.SessionMeta, hubcore.Li
 		LastMessage: thread.Evener.LastMessage,
 		// The role comes from the same remote thread projection, so an ended or
 		// offline host's last-known row keeps the badge its live row showed.
-		Manager: thread.Evener.Manager,
+		Manager:            thread.Evener.Manager,
+		TurnCount:          thread.Evener.TurnCount,
+		AcceptedInputTurns: thread.Evener.AcceptedInputTurns,
 	}
 	// Issue #152: a hub-synthesized fork (parent set, not a subagent) must
 	// stamp DivergenceTurn so the 96cp invariant (ParentSessionID != "" &&
@@ -1223,7 +1332,7 @@ func referencedSessionAuthorities(ids []string, snapshot navigationSnapshot, loc
 			Aliases:  favoriteSessionAliases(id),
 			TopLevel: topLevel,
 			Lineage:  hubcore.FavoriteAuthorityComplete,
-			Source:   favoriteSessionSourceQuality(id, snapshot.remoteOwnership, snapshot.remoteSources, snapshot.remoteIncompleteIDs),
+			Source:   favoriteSessionSourceQuality(id, snapshot.remoteOwnership, snapshot.remoteMembers, snapshot.remoteIncompleteIDs),
 		})
 	}
 	return sessions, subagents
@@ -1254,7 +1363,7 @@ func favoriteSessionAliases(id string) []string {
 	return uniqueStrings(aliases)
 }
 
-func favoriteSessionSourceQuality(id string, remoteOwnership map[string]favoriteRemoteOwnership, remoteSources map[string]hubcore.RemoteSourceSnapshot, incompleteIDs map[string]struct{}) hubcore.FavoriteAuthorityQuality {
+func favoriteSessionSourceQuality(id string, remoteOwnership map[string]favoriteRemoteOwnership, remoteMembers map[appwire.Ref]bool, incompleteIDs map[string]struct{}) hubcore.FavoriteAuthorityQuality {
 	if strings.TrimSpace(id) == "" {
 		return hubcore.FavoriteAuthorityIncomplete
 	}
@@ -1272,23 +1381,29 @@ func favoriteSessionSourceQuality(id string, remoteOwnership map[string]favorite
 	if err != nil {
 		return hubcore.FavoriteAuthorityIncomplete
 	}
-	if ownership.sourceID != ref.SourceID {
+	if ownership.sourceID != ref.SourceID || !remoteMembers[ref] {
 		return hubcore.FavoriteAuthorityIncomplete
 	}
-	source, sourceKnown := remoteSources[ownership.sourceID]
-	if !sourceKnown || !source.Complete {
-		return hubcore.FavoriteAuthorityIncomplete
-	}
-	for _, thread := range source.Threads {
-		if sourceID := strings.TrimSpace(thread.Source); sourceID != "" && sourceID != ref.SourceID {
+	return hubcore.FavoriteAuthorityComplete
+}
+
+// Flat thread ownership alone does not prove membership in a complete source.
+func favoriteRemoteMembers(sources map[string]hubcore.RemoteSourceSnapshot) map[appwire.Ref]bool {
+	members := make(map[appwire.Ref]bool)
+	for id, source := range sources {
+		if !source.Complete {
 			continue
 		}
-		threadRef, ok := favoriteRemoteThreadRef(thread)
-		if ok && threadRef == ref {
-			return hubcore.FavoriteAuthorityComplete
+		for _, thread := range source.Threads {
+			if sourceID := strings.TrimSpace(thread.Source); sourceID != "" && sourceID != id {
+				continue
+			}
+			if ref, ok := favoriteRemoteThreadRef(thread); ok && ref.SourceID == id {
+				members[ref] = true
+			}
 		}
 	}
-	return hubcore.FavoriteAuthorityIncomplete
+	return members
 }
 
 func favoriteRemoteOwnerships(threads []appwire.Thread) map[string]favoriteRemoteOwnership {
@@ -1421,7 +1536,7 @@ type favoriteProjectOwnerEvidence struct {
 func favoriteProjectOwnerEvidenceAdd(owners map[string]favoriteProjectOwnerEvidence, id string, snapshot navigationSnapshot) {
 	source := favoriteProjectSourceClaim(id, snapshot)
 	evidence := owners[source]
-	quality := favoriteSessionSourceQuality(id, snapshot.remoteOwnership, snapshot.remoteSources, snapshot.remoteIncompleteIDs)
+	quality := favoriteSessionSourceQuality(id, snapshot.remoteOwnership, snapshot.remoteMembers, snapshot.remoteIncompleteIDs)
 	if evidence.hasEvidence {
 		evidence.quality = mergeFavoriteAuthorityQuality(evidence.quality, quality)
 	} else {

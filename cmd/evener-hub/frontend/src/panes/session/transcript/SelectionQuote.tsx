@@ -95,6 +95,10 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
   // own textRef, kept live without being a dependency).
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
+  const hasActions = actions.length > 0;
+  useEffect(() => {
+    if (!hasActions) setSelection(null);
+  }, [hasActions]);
   // Mirrors `selection` state, read (never written) by the selection.quote
   // action - see that registration's own comment for why it reads this ref
   // instead of the setSelection updater's own current-value argument.
@@ -134,7 +138,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
     // the rest.
     return keybindingsRegistry.getState().registerAction(ACTIONS.selectionQuote, () => {
       const current = selectionRef.current;
-      if (!current) return false;
+      if (!current || actionsRef.current.length === 0) return false;
       actionsRef.current[0]?.onInvoke(current.text);
       setSelection(null);
       return true;
@@ -143,7 +147,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
 
   const evaluate = useCallback(() => {
     const container = containerRef.current;
-    if (!container) {
+    if (!container || actionsRef.current.length === 0) {
       setSelection(null);
       return;
     }
@@ -231,7 +235,7 @@ export function SelectionQuote({ containerRef, actions }: SelectionQuoteProps) {
   }, [selection, containerRef]);
 
   const shown = shownRef.current;
-  if (!pointerBarSupported || !mounted || shown === null) return null;
+  if (!pointerBarSupported || !mounted || shown === null || actions.length === 0) return null;
   const closing = phase === "closing";
 
   return (

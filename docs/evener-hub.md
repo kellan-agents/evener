@@ -39,10 +39,20 @@ credential: anyone holding it has full hub access.
 
 Daemons spawned by the hub authenticate to it with a separate per-hub bearer
 token recorded in their rendezvous file, and are forced to loopback. Direct
-`evener serve` also defaults to loopback, but `--addr` can override it. The hub
-serves a strict content security policy. When you expose it further, put it
-behind an SSH tunnel, VPN or private-network firewall, or an authenticated
-reverse proxy — the token is a bearer capability, not a per-user login system.
+`evener serve` also defaults to loopback. When `EVENER_HUB_TOKEN` is unset it
+mints a per-daemon token and records that in its rendezvous file; a
+non-loopback `--addr` requires an explicit token and refuses to start without
+one. The hub serves a strict content security policy. When you expose it
+further, put it behind an SSH tunnel, VPN or private-network firewall, or an
+authenticated reverse proxy — the token is a bearer capability, not a per-user
+login system.
+
+A daemon's shutdown takes its listener's exclusive dial lock before closing the
+listener and holds it until the session's ownership proof is released, so no
+dial can verify the old owner and reach a replacement listener. The hub holds
+the same lock shared across an admitted daemon dial; a concurrent shutdown and
+connection therefore either reaches the daemon that owns the listener or
+receives a retryable session-unavailable result while shutdown holds the lock.
 
 ### Rotate a leaked token or revoke a lost device
 
@@ -168,9 +178,11 @@ unset, the corresponding defaults are under `$HOME/.local/state` and
   how to reach and authenticate to that daemon — plus per-daemon logs.
 - `${XDG_STATE_HOME:-$HOME/.local/state}/evener/projects/*` is durable per-project
   Evener state and saved transcripts.
-- `${XDG_STATE_HOME:-$HOME/.local/state}/evener/index.db` is the hub's SQLite
-  past-session index, including user archive/favorite/pin/seen state. It is not
-  the disposable full-text `search.db` under `hub_state_root`.
+- `${XDG_STATE_HOME:-$HOME/.local/state}/evener/index.db` holds durable
+  past-session state: user archive/favorite/pin/seen decisions and hub
+  identity. Its rebuildable session-search mirror is the sibling
+  `index.db.session-search.db`. Neither is the message-search `search.db`
+  under `hub_state_root`.
 - `${XDG_STATE_HOME:-$HOME/.local/state}/evener/auth-token` is the hub's
   capability token (see Trust Boundary).
 - `${XDG_CONFIG_HOME:-$HOME/.config}/evener/skills` and
@@ -206,6 +218,10 @@ directory described above, `state_glob` =
 `${XDG_STATE_HOME:-$HOME/.local/state}/evener/index.db`. Missing config does not
 create a default launch stanza; launch defaults still come from the layered
 launch files described below.
+
+The hub matches a relative `state_glob` from its working directory. Preview reads,
+forks and deletion use the matched project directory, even when the working
+directory name contains glob characters such as brackets.
 
 Create `hub.toml` when you need to override those paths or the listen
 address. If it already exists, preserve a private copy and edit only the intended fields rather than running this file-creation recipe over it. The shell expands `hub_config` and `hub_state_root` in the heredoc
@@ -294,6 +310,7 @@ field is absent.
 | `host_probe_timeout` | `"10s"` | Deadline for one remote-host health probe; also bounds how long a hung remote holds a deploy gate. |
 | `host_min_free_space_bytes` | 512 MiB | Free space each state root needs before the hub reports itself healthy. |
 | `host_tombstone_retention` | `"168h"` | How long a removed host's tombstone is retained before pruning. |
+| `navigation_cache_bytes` | 64 MiB | Byte budget for the navigation delta history kept for clients holding an older base; a representation the budget cannot hold is not retained, so the client's next read returns a full snapshot. |
 | `public_url` | unset | HTTP(S) origin advertised for pairing and browser login; otherwise use the observed browser origin for pairing and the bound listener for startup login. |
 
 Write every duration as a TOML string, such as `"30s"` or `"1h"`. A bare integer
@@ -474,9 +491,9 @@ that survived the restart is left running. A session that comes back does so
 through the ordinary resume path, and what happens to an interrupted turn
 follows how the daemon died: a turn still running when a hard kill took the
 daemon is reclaimed by the replacement daemon and continues on its own,
-while the turn a SIGTERM interrupted — the supervised restart itself —
-settles as cleanly interrupted and waits for the next message, because a
-graceful shutdown finalizes the turn rather than leaving it in flight. The knob is off by default, because an
+while a turn interrupted by the serving daemon's supervisor SIGTERM is
+likewise preserved for the replacement daemon to reclaim and continue; an
+explicit Stop still settles the turn as cleanly interrupted. The knob is off by default, because an
 unattended resume can repeat a side-effectful tool call whose external effect
 already happened ([handle completion, cancellation and
 retries](automation.md#handle-completion-cancellation-and-retries)). The

@@ -352,6 +352,46 @@ func TestStripToOutlineCommandArgumentsAndOutput(t *testing.T) {
 	}
 }
 
+func TestStripToOutlineShortSkillAndMemoryTargets(t *testing.T) {
+	request := func(fields map[string]any) string {
+		fields["intent"] = strings.Repeat("i", 2200)
+		encoded, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	for _, tc := range []struct {
+		name       string
+		tool       string
+		args       string
+		wantTarget string
+		wantDetail string
+	}{
+		{"read file control", "read_file", request(map[string]any{"file_path": "note.md"}), "note.md", ""},
+		{"skill activation", "use_skill", request(map[string]any{"skill_name": "test-skill", "doc": "checks.md"}), "test-skill", "checks.md"},
+		{"memory read", "memory_read", request(map[string]any{"scope": "project", "file_path": "note.md"}), "project/note.md", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StripToOutline(appwire.ThreadItem{
+				Type:          "commandExecution",
+				ToolName:      tc.tool,
+				ArgumentsJSON: tc.args,
+				Status:        appwire.TurnStatusCompleted,
+			})
+			if !got.BodyOmitted || got.ArgumentsJSON != "" {
+				t.Fatalf("outline stripped=%t args=%d, want body omitted and arguments cleared", got.BodyOmitted, len(got.ArgumentsJSON))
+			}
+			if got.OutlineMeta == nil {
+				t.Fatal("OutlineMeta = nil")
+			}
+			if got.OutlineMeta.SummaryTarget != tc.wantTarget || got.OutlineMeta.SummaryDetail != tc.wantDetail {
+				t.Fatalf("outline target/detail = %q/%q, want %q/%q", got.OutlineMeta.SummaryTarget, got.OutlineMeta.SummaryDetail, tc.wantTarget, tc.wantDetail)
+			}
+		})
+	}
+}
+
 func TestStripToOutlineAskUserKeepsLargerArguments(t *testing.T) {
 	questions := make([]map[string]any, 0, 2)
 	questions = append(questions,
@@ -602,8 +642,9 @@ func TestStripToOutlineBinaryAndImages(t *testing.T) {
 		{"edit_file", `{"file_path":"docs/guide.md","old_string":"a","new_string":"b"}`, "edited docs/guide.md -> docs/screenshot.png\n", "docs/guide.md", nil},
 		{"grep", `{"pattern":"screenshot"}`, "docs/guide.md:3: docs/screenshot.png\n", `"screenshot"`, nil},
 		{"web_fetch", `{"url":"https://example.test/guide"}`, "<img src=\"/img/hero.png\">\n", "https://example.test/guide", nil},
-		{"exec_command", `{"command":"cp fixture.png plot.png"}`, "created plot.png\n", "exec_command", []string{"plot.png"}},
-		{"run_shell_command", `{"command":"cp fixture.png plot.png"}`, "created plot.png\n", "run_shell_command", []string{"plot.png"}},
+		{"exec_command", `{"command":"cp fixture.png plot.png"}`, "created plot.png\n", "cp fixture.png plot.png", []string{"plot.png"}},
+		{"run_shell_command", `{"cmd":"cp fixture.png plot.png\nls"}`, "created plot.png\n", "cp fixture.png plot.png", []string{"plot.png"}},
+		{"shell", `{}`, "created plot.png\n", "", []string{"plot.png"}},
 		{"apply_patch", `{"patch":"*** Begin Patch\n*** Add File: plot.txt\n+x\n*** End Patch"}`, "wrote docs/chart.png\n", "plot.txt", []string{"docs/chart.png"}},
 	}
 	for _, m := range cases {
@@ -983,6 +1024,92 @@ func TestExtractOutlineMetaTaskSummaryUsesRecordedStart(t *testing.T) {
 	}
 }
 
+func TestExtractOutlineMetaTaskCardVisibilityAndSummary(t *testing.T) {
+	largeNote := strings.Repeat("n", 4096)
+	inProgress := json.RawMessage(`[{"id":1,"description":"Ship it","status":"in_progress","started":true}]`)
+	reasserted := json.RawMessage(`[{"id":1,"description":"Ship it","status":"in_progress","started":false}]`)
+	settledReasserted := json.RawMessage(`[{"id":1,"description":"Ship it","status":"done","settled":false}]`)
+	open := json.RawMessage(`[{"id":1,"description":"Ship it","status":"open"}]`)
+	autoAdvance := json.RawMessage(`[{"id":1,"description":"Ship it","status":"done","settled":true},{"id":2,"description":"Next task","status":"in_progress","started":true}]`)
+	cases := []struct {
+		name        string
+		args        string
+		raw         json.RawMessage
+		wantVisible bool
+		wantDetail  string
+	}{
+		{
+			name:        "real status change",
+			args:        `{"update":[{"id":1,"status":"in_progress","notes":"` + largeNote + `"}]}`,
+			raw:         inProgress,
+			wantVisible: true,
+			wantDetail:  "→ Ship it",
+		},
+		{
+			name:        "status reassertion with large note",
+			args:        `{"update":[{"id":1,"status":"in_progress","notes":"` + largeNote + `"}]}`,
+			raw:         reasserted,
+			wantVisible: false,
+		},
+		{
+			name:        "settled reassertion with large note",
+			args:        `{"update":[{"id":1,"status":"done","notes":"` + largeNote + `"}]}`,
+			raw:         settledReasserted,
+			wantVisible: false,
+		},
+		{
+			name:        "statusless note",
+			args:        `{"update":[{"id":1,"notes":"` + largeNote + `"}]}`,
+			raw:         open,
+			wantVisible: true,
+			wantDetail:  "✎ Ship it",
+		},
+		{
+			name:        "note paired with suppressed status",
+			args:        `{"update":[{"id":1,"notes":"` + largeNote + `"},{"id":1,"status":"in_progress"}]}`,
+			raw:         reasserted,
+			wantVisible: false,
+		},
+		{
+			name:        "completion with auto-start",
+			args:        `{"update":[{"id":1,"status":"done"}]}`,
+			raw:         autoAdvance,
+			wantVisible: true,
+			wantDetail:  "→ Next task",
+		},
+		{
+			name:        "append",
+			args:        `{"action":"append","tasks":[{"description":"Added task"}]}`,
+			wantVisible: true,
+			wantDetail:  "☐ Added task",
+		},
+		{
+			name:        "read",
+			args:        `{"action":"view"}`,
+			wantVisible: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := ExtractOutlineMeta(appwire.ThreadItem{
+				Type:          "commandExecution",
+				ToolName:      "task_list",
+				ArgumentsJSON: tc.args,
+				Raw:           tc.raw,
+			})
+			if meta == nil || meta.TaskMutation == nil {
+				t.Fatalf("outline meta = %+v, want task mutation visibility", meta)
+			}
+			if got := *meta.TaskMutation; got != tc.wantVisible {
+				t.Fatalf("TaskMutation = %v, want %v", got, tc.wantVisible)
+			}
+			if meta.SummaryDetail != tc.wantDetail {
+				t.Fatalf("SummaryDetail = %q, want %q", meta.SummaryDetail, tc.wantDetail)
+			}
+		})
+	}
+}
+
 func TestExtractOutlineMetaWatchListSummaryCounts(t *testing.T) {
 	twoActive := appwire.ThreadItem{
 		Type:          "commandExecution",
@@ -1091,7 +1218,7 @@ func TestExtractOutlineMetaDelegateResultState(t *testing.T) {
 	pending := appwire.ThreadItem{
 		Type:          "commandExecution",
 		ToolName:      "delegate_send",
-		ArgumentsJSON: `{"to":"dlg_8","message":"wait for me","run_in_background":true}`,
+		ArgumentsJSON: `{"to":"dlg_8","content":"wait for me","run_in_background":true}`,
 	}
 	pendingMeta := ExtractOutlineMeta(pending)
 	if pendingMeta == nil || pendingMeta.Delegate == nil {
@@ -1099,6 +1226,9 @@ func TestExtractOutlineMetaDelegateResultState(t *testing.T) {
 	}
 	if pendingMeta.Delegate.DelegateID != "dlg_8" || !pendingMeta.Delegate.RunningInBackground {
 		t.Fatalf("pending delegate = %+v", pendingMeta.Delegate)
+	}
+	if pendingMeta.Delegate.PromptPreview == "" {
+		t.Fatal("PromptPreview is empty for a pending content send")
 	}
 
 	create := appwire.ThreadItem{
@@ -1249,5 +1379,55 @@ func TestScanOutputImagePaths(t *testing.T) {
 	capped := ScanOutputImagePaths(many.String(), 8)
 	if len(capped) != 8 {
 		t.Fatalf("capped paths=%v, want 8", capped)
+	}
+}
+
+func TestExtractOutlineMetaRunCodeCountsAndPhase(t *testing.T) {
+	raw := json.RawMessage(`{"code_call":{` +
+		`"duration_ms":140,` +
+		`"phases":[{"phase":"load","timestamp_ms":1},{"phase":"verify","timestamp_ms":2}],` +
+		`"tool_calls":[{"tool":"read_file","ok":true},{"tool":"shell","ok":false},{"tool":"grep","ok":true}],` +
+		`"llm_calls":[{"actual_route":"openai/gpt-mini","status":"ok"},{"intent":"Checking","status":"error"}],` +
+		`"agent_calls":[{"delegate_id":"dlg_1","status":"completed"}],` +
+		`"omitted_calls":2}}`)
+	meta := ExtractOutlineMeta(appwire.ThreadItem{Type: "commandExecution", ToolName: "run_code", Raw: raw})
+	if meta == nil {
+		t.Fatal("run_code outline meta is nil")
+	}
+	if want := "3 tools (1 failed), 2 sub-LM calls (1 failed), 1 agent, 2 records omitted"; meta.SummaryDetail != want {
+		t.Fatalf("SummaryDetail = %q, want %q", meta.SummaryDetail, want)
+	}
+	if want := "verify"; meta.SummaryTarget != want {
+		t.Fatalf("SummaryTarget = %q, want %q", meta.SummaryTarget, want)
+	}
+	// Omissions are their own segment, and the singular form is a record too;
+	// a cell with only omissions still has a count line.
+	singular := ExtractOutlineMeta(appwire.ThreadItem{
+		Type:     "commandExecution",
+		ToolName: "run_code",
+		Raw:      json.RawMessage(`{"code_call":{"omitted_calls":1}}`),
+	})
+	if singular == nil || singular.SummaryDetail != "1 record omitted" {
+		t.Fatalf("omitted-only meta = %+v, want 1 record omitted", singular)
+	}
+	// A cell with neither a phase nor nested calls has no display target; the
+	// tool name is never a phase.
+	empty := ExtractOutlineMeta(appwire.ThreadItem{
+		Type:     "commandExecution",
+		ToolName: "run_code",
+		Raw:      json.RawMessage(`{"code_call":{}}`),
+	})
+	if empty != nil {
+		t.Fatalf("empty code_call meta = %+v, want nil", empty)
+	}
+	// Malformed or foreign raw state degrades like an item with no evidence.
+	for _, bad := range []string{`{"code_call":`, `{"ok":true}`, ``} {
+		if got := ExtractOutlineMeta(appwire.ThreadItem{
+			Type:     "commandExecution",
+			ToolName: "run_code",
+			Raw:      json.RawMessage(bad),
+		}); got != nil {
+			t.Fatalf("malformed raw %q meta = %+v, want nil", bad, got)
+		}
 	}
 }

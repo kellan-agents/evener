@@ -1,12 +1,14 @@
 // actions.ts wraps the application mutations the rail's row menu drives.
 // Navigation pinning, favorite, archive, project deletion, and session
-// deletion use the typed AppWire client. No optimistic UI: callers await the
-// response's exact navigation targets before removing their overlay.
+// deletion use the typed AppWire client.
 
 import type {
   AppwireClientLike,
   FavoriteSetResponse,
   NavigationMutation,
+  NavigationProjectMember,
+  NavigationSessionLocation,
+  NavigationSessionSummary,
   PinSectionDeleteResponse,
   PinSectionRenameResponse,
   ProjectDeleteResponse,
@@ -15,9 +17,13 @@ import type {
   SessionPinUnpinResponse,
 } from "@evener/appwire-client";
 import { WireError } from "@evener/appwire-client";
+import { NAVIGATION_INVALIDATION_TIMEOUT_MS, type NavigationStoreState } from "@evener/appwire-client/state/navigation";
 import { refreshLoadedArchivedLists } from "../../stores/archivedList";
 import { connectionStore } from "../../stores/connection";
-import type { NavigationPinSectionSummary } from "../../stores/navigation/selectors";
+import { type NavigationPinSectionSummary, selectLocation } from "../../stores/navigation/selectors";
+import { navigationStore } from "../../stores/navigation/store";
+import { syncOutlineCacheArchived } from "../../stores/outlineTranscriptSync";
+import { withDeadline } from "../../stores/withDeadline";
 import { markDeletedSessionCaches } from "../deletedSessionPanes";
 
 export type PinSectionSummary = NavigationPinSectionSummary;
@@ -141,21 +147,75 @@ function fanOutOwners(ownership: ProjectOwnership): string[] {
  * wire's "local", a remote owner its host name. */
 const ownerName = (owner: string) => (owner === "" ? "local" : owner);
 
+/** One request in a project mutation fan-out: the owner it addresses (the
+ * decision store's key, "" for this hub), the project ID that owner knows the
+ * project by, and the path the local leg validates. A coalesced project's
+ * members each carry their own ID, so the synthetic project key is never sent
+ * instead of a member's key. */
+interface FanOutTarget {
+  owner: string;
+  id: string;
+  workingDir?: string;
+}
+
+/** Fan-out targets derived from a summary's owning sources: every owner is
+ * asked with the same project ID, and workingDir rides the local leg only. */
+function fanOutTargets(id: string, workingDir: string | undefined, owners: readonly string[]): FanOutTarget[] {
+  return owners.map((owner) => ({
+    owner,
+    id,
+    ...(owner === "" && workingDir !== undefined ? { workingDir } : {}),
+  }));
+}
+
+/** Fan-out targets for a coalesced project: one per member, addressed by the
+ * member's own key and source. For a project archive, the local member leg
+ * names the path its project lives at, falling back to the project's own
+ * working_dir; remote legs omit workingDir because the host validates the ID
+ * against the path it reported. */
+function memberFanOutTargets(
+  members: readonly NavigationProjectMember[],
+  workingDir: string | undefined,
+): FanOutTarget[] {
+  return members.map((member) => {
+    const owner = normalizeDecisionSource(member.source);
+    const localDir = owner === "" ? (member.working_dir ?? workingDir) : undefined;
+    return {
+      owner,
+      id: member.key,
+      ...(localDir === undefined ? {} : { workingDir: localDir }),
+    };
+  });
+}
+
+/** Failed owner names in first-failure order, each named once. */
+function failedOwnerNames(failures: ReadonlyArray<{ owner: string; error: unknown }>): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const failure of failures) {
+    const name = ownerName(failure.owner);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
+}
+
 /** settleFanOut issues every owner's request and waits for all of them: a
  * rejection is recorded against its owner rather than aborting the fan-out,
  * so a failing controller request cannot leave a reachable remote owner
  * unasked and an answer that committed is never lost. */
 async function settleFanOut<Receipt>(
-  owners: readonly string[],
-  request: (owner: string) => Promise<Receipt>,
+  targets: readonly FanOutTarget[],
+  request: (target: FanOutTarget) => Promise<Receipt>,
 ): Promise<SettledFanOut<Receipt>> {
-  const settled = await Promise.allSettled(owners.map((owner) => request(owner)));
+  const settled = await Promise.allSettled(targets.map((target) => request(target)));
   const receipts: Receipt[] = [];
   const failures: Array<{ owner: string; error: unknown }> = [];
-  owners.forEach((owner, index) => {
+  targets.forEach((target, index) => {
     const result = settled[index];
     if (result?.status === "fulfilled") receipts.push(result.value);
-    else if (result) failures.push({ owner, error: result.reason });
+    else if (result) failures.push({ owner: target.owner, error: result.reason });
   });
   return { receipt: receipts.length === 0 ? undefined : finalReceipt(receipts), answered: receipts.length, failures };
 }
@@ -167,7 +227,7 @@ function fanOutFailure(failures: ReadonlyArray<{ owner: string; error: unknown }
   if (first === undefined) return new Error("project fan-out: no owner was asked");
   if (failures.length === 1) return first.error instanceof Error ? first.error : new Error(String(first.error));
   const reason = first.error instanceof Error ? first.error.message : String(first.error);
-  return new Error(`${reason} (failed for ${failures.map((failure) => ownerName(failure.owner)).join(", ")})`, {
+  return new Error(`${reason} (failed for ${failedOwnerNames(failures).join(", ")})`, {
     cause: first.error,
   });
 }
@@ -196,7 +256,9 @@ export function partialFanOutNotice(failedSources: readonly string[]): string | 
  * truthful as the caller's knowledge of the project, and the fan-out cannot tell
  * an owner that held a favorite from one that never did without it. Pass the
  * summary's own sources (or undefined when it reports none) and the favorite the
- * read side presented for the row. */
+ * read side presented for the row. When `members` lists a coalesced project's
+ * underlying per-source projects, each request addresses that member's own key
+ * and source instead of the synthetic project key. */
 export async function setFavorite(
   client: AppwireClientLike,
   kind: "project",
@@ -204,15 +266,24 @@ export async function setFavorite(
   favorited: boolean,
   sources: readonly string[] | undefined,
   options: FavoriteFanOutOptions,
+  members?: readonly NavigationProjectMember[],
 ): Promise<FavoriteFanOutReceipt> {
-  const ownership = projectOwnership(sources);
-  const settled = await settleFanOut(fanOutOwners(ownership), (owner) =>
-    client.request("evener/favorite/set", { kind, id, favorited, ...sourceParams(owner) }),
+  const targets =
+    members && members.length > 0
+      ? memberFanOutTargets(members, undefined)
+      : fanOutTargets(id, undefined, fanOutOwners(projectOwnership(sources)));
+  const settled = await settleFanOut(targets, (target) =>
+    client.request("evener/favorite/set", {
+      kind,
+      id: target.id,
+      favorited,
+      ...sourceParams(target.owner),
+    }),
   );
   if (!settled.receipt) throw fanOutFailure(settled.failures);
   return {
     ...settled.receipt,
-    failedSources: settled.failures.map((failure) => ownerName(failure.owner)),
+    failedSources: failedOwnerNames(settled.failures),
     favorite: settledFavorite(favorited, settled, options.favoritedBefore),
   };
 }
@@ -266,31 +337,114 @@ export async function deletePinSection(client: AppwireClientLike, id: string): P
  * validated against the path that host reported for the ID
  * (validateHostProjectArchive) and the controller's path would fail every
  * remote leg of a project whose owners use different paths. The (source, ID)
- * key is what makes a remote leg unambiguous. */
+ * key is what makes a remote leg unambiguous. Pass `members` for a coalesced
+ * project to address each member's own key and source; the local member's
+ * workingDir falls back to the passed workingDir when the member omits one. */
 export async function setArchived(
   kind: "session" | "project",
   id: string,
   archived: boolean,
   workingDir?: string,
   sources?: readonly string[],
+  members?: readonly NavigationProjectMember[],
 ): Promise<SourceFanOutReceipt<NavigationMutationReceipt>> {
   const client: AppwireClientLike | null = connectionStore.getState().client;
   if (!client) {
     throw new Error("archive action: no client connected; call connectionStore.connect(client) first");
   }
   const ownership = kind === "project" ? projectOwnership(sources) : { local: true, hosts: [] };
-  const settled = await settleFanOut(fanOutOwners(ownership), (owner) =>
+  const targets =
+    kind === "project" && members && members.length > 0
+      ? memberFanOutTargets(members, workingDir)
+      : fanOutTargets(id, workingDir, fanOutOwners(ownership));
+  const settled = await settleFanOut(targets, (target) =>
     client.request("evener/archive/set", {
       kind,
-      id,
+      id: target.id,
       archived,
-      ...(owner === "" && workingDir !== undefined ? { workingDir } : {}),
-      ...sourceParams(owner),
+      ...(target.owner === "" && target.workingDir !== undefined ? { workingDir: target.workingDir } : {}),
+      ...sourceParams(target.owner),
     }),
   );
   if (!settled.receipt) throw fanOutFailure(settled.failures);
   void refreshLoadedArchivedLists();
-  return { ...settled.receipt, failedSources: settled.failures.map((failure) => ownerName(failure.owner)) };
+  return { ...settled.receipt, failedSources: failedOwnerNames(settled.failures) };
+}
+
+/** Only a rejected write fails the action. A failed read stays in navigation for normal recovery. */
+export async function setSessionArchived(
+  ref: string,
+  archived: boolean,
+  notify: (kind: "info", message: string) => void,
+  id = ref,
+): Promise<void> {
+  const client = connectionStore.getState().client;
+  const { navigation } = await setArchived("session", id, archived);
+  const current = () =>
+    client === connectionStore.getState().client &&
+    navigationStore.getState().clientGenerationID === navigation.generation_id;
+  if (!current()) return;
+  const state = navigationStore.getState();
+  const release = state.retainLocation(ref);
+  const location = selectLocation(ref);
+  let expired = false;
+  let unsubscribe: (() => void) | undefined;
+  const convergence = new AbortController();
+  const confirm = async () => {
+    await state.applyNavigationMutation(navigation, { signal: convergence.signal });
+    // A deferred receipt predates the rebuild, so even a settled location may be old.
+    if (expired || !current() || navigation.deferred) return false;
+    const existing = location(navigationStore.getState());
+    if (!existing || existing.loading) {
+      await state.lookupLocation(ref, "retained");
+      if (expired || !current()) return false;
+    }
+    if (navigation.targets.length) return true;
+    // A broadcast can start refreshing the row on either side of an empty receipt.
+    // Join only its visible owners, without refetching or waiting on unrelated locations.
+    const latest = navigationStore.getState();
+    const owners = [...latest.visibleResourceKeys].filter((id) => {
+      const page = latest.resources.get(id);
+      if (!page?.normalized || page.key.kind === "location" || !(page.loading || page.stale || page.error))
+        return false;
+      return [...page.normalized.graph.entities.values()].some(
+        (entity) => entity.kind === "session" && (entity.value as NavigationSessionSummary).ref === ref,
+      );
+    });
+    if (!owners.length) return true;
+    return new Promise<boolean>((resolve) => {
+      const check = ({ resources, visibleResourceKeys }: NavigationStoreState) => {
+        const pages = owners.filter((id) => visibleResourceKeys.has(id)).map((id) => resources.get(id));
+        if (!pages.some((page) => page?.loading)) resolve(pages.every((page) => !page?.error && !page?.stale));
+      };
+      unsubscribe = navigationStore.subscribe(check);
+      check(navigationStore.getState());
+    });
+  };
+  try {
+    if (
+      await withDeadline(confirm(), NAVIGATION_INVALIDATION_TIMEOUT_MS, () => {
+        expired = true;
+        convergence.abort();
+      })
+    ) {
+      const settled = location(navigationStore.getState());
+      const placement = settled?.data as NavigationSessionLocation | undefined;
+      const known = placement?.session || (placement?.top_level && placement.tier !== undefined);
+      if (current() && known && settled && !settled.error && !settled.loading && !settled.stale) {
+        void syncOutlineCacheArchived(ref, archived);
+        return;
+      }
+    }
+  } catch {
+    // The archive decision is already durable. Never replay it to repair a read.
+  } finally {
+    expired = true;
+    convergence.abort();
+    unsubscribe?.();
+    release();
+  }
+  if (current()) notify("info", "Archive change saved. The sidebar is still updating.");
 }
 
 /** Deletes every removable session in a path-validated local project through
@@ -319,10 +473,19 @@ export async function deleteProject(
 }
 
 /** Deletes one ended or crashed local session through the typed hub method.
- * Live or concurrently reserved targets resolve in `skipped`; validation and
- * server failures reject through AppWire. */
-export async function deleteSession(client: AppwireClientLike, ref: string): Promise<SessionDeleteResponse> {
-  const response = await client.request("evener/session/delete", { ref });
+ * `includeChildren` is sent only after the caller showed the tree-delete
+ * confirmation for an ACP root; every other row deletes just itself. Live or
+ * concurrently reserved targets resolve in `skipped`; validation and server
+ * failures reject through AppWire. */
+export async function deleteSession(
+  client: AppwireClientLike,
+  ref: string,
+  options: { includeChildren?: boolean } = {},
+): Promise<SessionDeleteResponse> {
+  const response = await client.request("evener/session/delete", {
+    ref,
+    ...(options.includeChildren ? { includeChildren: true } : {}),
+  });
   markDeletedSessionCaches(response.deleted);
   void refreshLoadedArchivedLists();
   return response;

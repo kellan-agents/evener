@@ -1179,8 +1179,7 @@ describe("background outline warm-up", () => {
   test("reads and persists the fence-verified outline for a Live peer", async () => {
     const REF = "local:outline-warm";
     world.pages = onePage([liveRow(REF)]);
-    // A complete row answers the background owner locally; the refresh read
-    // (with the held snapshot) is what an incomplete row still needs.
+    // Older pages can be missing even when the cached snapshot is current.
     await seedCachedOutline(outlinePort, REF, false);
     outlinePort.writes.length = 0;
     fake = connectFake(1, true);
@@ -1205,7 +1204,7 @@ describe("background outline warm-up", () => {
     }
   });
 
-  test("a complete cached outline paints immediately and subscribes with heldSnapshot during background warm-up", async () => {
+  test("a complete cached outline paints immediately and subscribes during background warm-up", async () => {
     const REF = "local:outline-complete";
     world.pages = onePage([liveRow(REF)]);
     await seedCachedOutline(outlinePort, REF);

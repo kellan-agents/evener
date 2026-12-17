@@ -50,9 +50,9 @@ struct SettingsSheet: View {
                              comment: "What the Open at unread setting does.")
                     }
                     NavigationLink {
-                        SessionAlertSettings(settings: settings)
-                    } label: { Label("Session alerts", systemImage: "bell") }
-                    .accessibilityIdentifier("settings.alerts")
+                        NotificationSettings(app: app)
+                    } label: { Label("Notifications", systemImage: "bell") }
+                    .accessibilityIdentifier("settings.notifications")
                 }
                 if let hub = app.hub {
                     CurrentHubSection(app: app, hub: hub)
@@ -63,16 +63,8 @@ struct SettingsSheet: View {
             .navigationTitle(Text("Settings", comment: "Title of the Settings sheet."))
             .toolbarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        app.router.dismissSheet()
-                    } label: {
-                        Label {
-                            Text("Done", comment: "Button that closes a sheet.")
-                        } icon: {
-                            Image(systemName: "checkmark")
-                        }
-                    }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark") { app.router.dismissSheet() }
                     .accessibilityIdentifier("sheet.settings.done")
                     .cancelShortcut(.closeSettings, in: app.hub?.keyboardShortcuts)
                 }
@@ -85,32 +77,141 @@ struct SettingsSheet: View {
     }
 }
 
-private struct SessionAlertSettings: View {
-    @Bindable var settings: AppSettings
+/// What Evener tells the person about, and how: one switch per kind of
+/// event, for the notification and, while the app is open, the banner.
+private struct NotificationSettings: View {
+    let app: AppModel
 
     var body: some View {
+        @Bindable var settings = app.settings
         PaperForm {
             Section {
-                Toggle("Session failures", isOn: $settings.failureAlerts)
-                    .accessibilityIdentifier("settings.failureAlerts")
-                Toggle("Questions, replies and approvals", isOn: $settings.questionAlerts)
-                    .accessibilityIdentifier("settings.questionAlerts")
+                NotificationPermissionRow(app: app)
+                kindToggle(.needsYou, "settings.needsYouAlerts") {
+                    Text("When a session needs you", comment: "Setting: notify when a session asks, waits for approval or a reply.")
+                }
+                kindToggle(.failed, "settings.failureAlerts") {
+                    Text("When a session fails", comment: "Setting: notify when a session's turn fails.")
+                }
+                kindToggle(.stopped, "settings.stopAlerts") {
+                    Text("When a session stops", comment: "Setting: notify when a working session finishes its turn.")
+                }
             } footer: {
-                Text("Evener shows a banner when another conversation needs you while the app is open.")
-                    .settingsCaption()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(
+                        "Notifications arrive when iOS next lets Evener check, which can be a while after the app has been closed.",
+                        comment: "How promptly notifications arrive, under the notification settings.")
+                        .settingsCaption()
+                    BackgroundRefreshNotice()
+                }
             }
             Section {
                 SettingToggle(isOn: $settings.holdAlerts, identifier: "settings.holdAlerts") {
-                    Text("Hold alerts while reading or typing")
+                    Text("Hold banners while reading or typing")
                 } explanation: {
-                    Text("Alerts wait until you leave the document or finish editing.")
+                    Text("Banners wait until you leave the document or finish editing.")
                 }
-                Toggle("Alert haptics", isOn: $settings.alertHaptics)
+                Toggle("Banner haptics", isOn: $settings.alertHaptics)
                     .accessibilityIdentifier("settings.alertHaptics")
+            } footer: {
+                Text("While Evener is open, a banner shows instead of a notification.",
+                     comment: "Under the banner settings: what replaces a notification while the app is open.")
+                    .settingsCaption()
             }
         }
         .tint(Theme.accentFill)
-        .navigationTitle("Session alerts")
+        .navigationTitle(Text("Notifications", comment: "Title of the notification settings."))
+    }
+
+    private func kindToggle(_ kind: SessionEventKind, _ identifier: String, title: () -> Text) -> some View {
+        Toggle(isOn: Binding(get: { app.settings.notifies(kind) }, set: { app.setNotifies(kind, $0) })) { title() }
+            .accessibilityIdentifier(identifier)
+    }
+}
+
+/// Whether iOS lets Evener notify, when it does not: a way to ask while
+/// the person has not been asked, and the way to iOS Settings once they
+/// said no. Allowed says nothing.
+private struct NotificationPermissionRow: View {
+    let app: AppModel
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        switch app.notificationPermission {
+        case .undetermined:
+            Button {
+                app.requestNotificationPermission()
+            } label: {
+                Label {
+                    Text("Allow notifications", comment: "Settings button that asks iOS to allow Evener's notifications.")
+                } icon: {
+                    Image(systemName: "bell.badge")
+                }
+            }
+            .accessibilityIdentifier("settings.notifications.allow")
+        case .denied:
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Notifications are turned off for Evener in iOS Settings.",
+                     comment: "Settings: the person denied Evener's notifications.")
+                    .textStyle(.supporting)
+                    .foregroundStyle(Theme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.notifications.denied")
+                Button {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                } label: {
+                    Text("Open iOS Settings", comment: "Settings button that opens Evener's notification settings in iOS.")
+                }
+                .accessibilityIdentifier("settings.notifications.openSystemSettings")
+            }
+            .padding(.vertical, 4)
+        case .allowed, nil:
+            EmptyView()
+        }
+    }
+}
+
+/// Says so when iOS will not let Evener check in the background, which
+/// leaves notifications to the times Evener is open. Says nothing otherwise.
+private struct BackgroundRefreshNotice: View {
+    @State private var status = UIApplication.shared.backgroundRefreshStatus
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Group {
+            if lowPower {
+                Text("Low Power Mode turns off Background App Refresh, so notifications arrive only while Evener is open.",
+                     comment: "Under the notification settings, while Low Power Mode is on.")
+                    .settingsCaption()
+                    .accessibilityIdentifier("settings.notifications.backgroundRefreshOff")
+            } else if status != .available {
+                Text("Background App Refresh is off for Evener, so notifications arrive only while Evener is open.",
+                     comment: "Under the notification settings, when iOS will not run Evener in the background.")
+                    .settingsCaption()
+                    .accessibilityIdentifier("settings.notifications.backgroundRefreshOff")
+                // Someone else, such as a parent, controls a restricted
+                // setting; there is nothing for this person to open.
+                if status == .denied {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    } label: {
+                        Text("Open iOS Settings", comment: "Settings button that opens Evener's settings in iOS, where Background App Refresh is.")
+                    }
+                    .accessibilityIdentifier("settings.notifications.openRefreshSettings")
+                }
+            }
+        }
+        .task {
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.backgroundRefreshStatusDidChangeNotification) {
+                status = UIApplication.shared.backgroundRefreshStatus
+            }
+        }
+        .task {
+            for await _ in NotificationCenter.default.notifications(named: .NSProcessInfoPowerStateDidChange) {
+                lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+        }
     }
 }
 
@@ -152,9 +253,9 @@ private struct DownloadedHistorySection: View {
             Text("Storage").settingsCaption()
         } footer: {
             if hub.isDemo {
-                Text("Clears the demo’s downloaded conversations.").settingsCaption()
+                Text("Clears the demo’s downloaded conversations until you open one or return to Evener.").settingsCaption()
             } else {
-                Text("Removes this iPhone’s copies of conversations from all paired hubs. Your drafts and queued messages stay here.")
+                Text("Removes this iPhone’s copies of conversations from all paired hubs. Your drafts and queued messages stay here. A conversation downloads again when you open it, and Board sessions download again the next time you return to Evener.")
                     .settingsCaption()
             }
         }

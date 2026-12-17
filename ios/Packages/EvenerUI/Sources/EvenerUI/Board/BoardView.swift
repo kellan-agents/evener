@@ -30,13 +30,16 @@ struct BoardView: View {
     /// What the search field holds, as typed. The store keeps the query.
     @State private var searchText = ""
     @State private var isSearching = false
+    @FocusState private var searchFocused: Bool
     @State private var masthead = BoardMastheadPosition()
 
     var body: some View {
         let name = app.hubName ?? hub.hub.name
         ScrollViewReader { scroll in
             ScrollView {
-                BoardScrollContent(hub: hub, name: name, isSearching: isSearching, scroll: scroll)
+                BoardScrollContent(hub: hub, name: name, isSearching: isSearching, scroll: scroll) {
+                    searchFocused = false
+                }
             }
             .swipeActionsContainer()
             .scrollEdgeEffectStyle(.soft, for: .top)
@@ -49,11 +52,16 @@ struct BoardView: View {
         .background(Theme.paper, ignoresSafeAreaEdges: .all)
         .searchable(
             text: $searchText, isPresented: $isSearching,
-            prompt: Text("Search sessions and projects", comment: "Prompt of the Board's search field."))
+            prompt: Text("Search sessions and messages", comment: "Prompt of the Board's search field."))
+        .searchFocused($searchFocused)
         .searchToolbarBehavior(.minimize)
         .onChange(of: searchText) { hub.board.search.setQuery(searchText) }
         .onChange(of: isSearching) {
-            if !isSearching { searchText = "" }
+            if !isSearching {
+                searchText = ""
+                hub.board.search.setQuery("")
+                hub.board.search.setIncludesSubagents(false)
+            }
         }
         .onAppear {
             hub.board.search.setQuery(searchText)
@@ -127,10 +135,11 @@ private struct BoardScrollContent: View {
     let name: String
     let isSearching: Bool
     let scroll: ScrollViewProxy
+    let stopEditingSearch: () -> Void
 
     var body: some View {
         if isSearching, !hub.board.search.query.isEmpty {
-            BoardSearchResults(hub: hub)
+            BoardSearchResults(hub: hub, stopEditingSearch: stopEditingSearch)
         } else {
             BoardContent(hub: hub, name: name, scroll: scroll)
                 .id(ObjectIdentifier(hub))
@@ -187,7 +196,8 @@ private struct BoardContent: View {
     var body: some View {
         let board = hub.board
         let bands = board.bands
-        let hasLive = !(bands.needsYou.isEmpty && bands.working.isEmpty && bands.idle.isEmpty)
+        let hasLive = !(bands.needsYou.isEmpty && bands.working.isEmpty && bands.waiting.isEmpty
+            && bands.idle.isEmpty)
         let catalogs = board.manifest?.catalogs
         let projectCount = max((catalogs?.projects.count ?? 0) + (catalogs?.testRuns.count ?? 0)
             + (catalogs?.archivedProjects.count ?? 0), board.projects.rows.count)
@@ -219,6 +229,7 @@ private struct BoardContent: View {
             if board.loaded || hasLive {
                 BoardIndex(
                     needsYou: hub.deck.cards.count, working: bands.working.count,
+                    waiting: bands.waiting.count,
                     recent: bands.idle.count, projects: projectCount,
                     hasMoreLiveSessions: board.live.remaining > 0, scroll: scroll)
                 BoardDeck(hub: hub, saysWhenEmpty: hasLive)
@@ -226,8 +237,10 @@ private struct BoardContent: View {
                 if !hasLive {
                     BoardInvitation(hasEarlierSessions: projectCount > 0)
                 }
-                BoardWorkingSection(hub: hub)
+                BoardBandSection(hub: hub, destination: .working, rows: bands.working)
                     .id(BoardDestination.working)
+                BoardBandSection(hub: hub, destination: .waiting, rows: bands.waiting)
+                    .id(BoardDestination.waiting)
                 BoardRecentSection(hub: hub)
                     .id(BoardDestination.recent)
                 BoardPinnedSections(hub: hub)

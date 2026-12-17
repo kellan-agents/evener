@@ -23,6 +23,7 @@ import (
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostprovision"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hostreg"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
+	"primeradiant.com/evener/internal/testwait"
 )
 
 type provisionRunFixture struct {
@@ -98,27 +99,25 @@ func provisionRunParams(operationID string) appwire.HostProvisionRunParams {
 
 func awaitProvisionSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
+	timer := time.NewTimer(testwait.Budget(t))
+	defer timer.Stop()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-timer.C:
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
 
 func waitHostGateReleased(t *testing.T, gate hostops.Gate, host string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	testwait.UntilSeen(t, fmt.Sprintf("host gate %s to be released", host), func() (bool, string) {
 		release, err := gate.TryAcquire(host, hostops.Holder{Kind: hostops.HolderManager, Activity: "test"})
 		if err == nil {
 			release()
-			return
+			return true, ""
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("provisioning worker still holds host gate: %v", err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return false, fmt.Sprintf("provisioning worker still holds host gate: %v", err)
+	})
 }
 
 func unexpectedMethodReply(method string) hostAdminReply {
@@ -208,25 +207,20 @@ func runProvisionSelections(
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	return waitProvisionTerminal(t, fixture.store, resp.ID)
-}
-
-func waitProvisionTerminal(t *testing.T, store *hostops.Store, id string) hostops.Record {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		record, ok := store.Record(id)
-		if ok {
-			switch record.State {
-			case hostops.StateComplete, hostops.StateFailed, hostops.StateInterrupted:
-				return record
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("provision operation %s did not settle; last record = %+v", id, record)
-		}
-		time.Sleep(5 * time.Millisecond)
+	// The worker writes the terminal record and releases the host gate before
+	// its tracked goroutine exits; waiting on that goroutine is the completion
+	// signal rather than a polling deadline around store.Record.
+	fixture.manager.cfg.opsWG.Wait()
+	record, ok := fixture.store.Record(resp.ID)
+	if !ok {
+		t.Fatalf("provision operation %s has no record after its worker exited", resp.ID)
 	}
+	switch record.State {
+	case hostops.StateComplete, hostops.StateFailed, hostops.StateInterrupted:
+	default:
+		t.Fatalf("provision operation %s exited with non-terminal state %q: %+v", resp.ID, record.State, record)
+	}
+	return record
 }
 
 func workerResult(id string, category appwire.ProvisionCategory, label string, action appwire.ProvisionResultAction) appwire.ProvisionItemResult {
@@ -569,6 +563,106 @@ func TestProvisionRun_WorkerLifetime(t *testing.T) {
 		}
 		waitHostGateReleased(t, fixture.manager.cfg.gate, fixture.entry.Name)
 	})
+}
+
+// gateReleaseProbe wraps the per-host gate so a test can observe the exact
+// instant the provisioning worker releases it: the first release of the host's
+// gate reads the operation record the gate's holder promotion names. The worker
+// must release the gate before that record's terminal state is written, so no
+// client that observes a terminal record can still be refused busy by the
+// finishing run's teardown.
+type gateReleaseProbe struct {
+	inner hostops.Gate
+	store *hostops.Store
+	host  string
+
+	mu       sync.Mutex
+	opID     string
+	released bool
+	state    hostops.State
+	observed bool
+}
+
+func (g *gateReleaseProbe) TryAcquire(host string, holder hostops.Holder) (func(), error) {
+	release, err := g.inner.TryAcquire(host, holder)
+	if err != nil || host != g.host {
+		return release, err
+	}
+	return func() {
+		// The release is idempotent: the worker may call it once explicitly
+		// and once more through its deferred backstop, and only the first
+		// call observes the release instant.
+		g.mu.Lock()
+		first := !g.released
+		g.released = true
+		opID := g.opID
+		g.mu.Unlock()
+		if first && opID != "" {
+			if record, ok := g.store.Record(opID); ok {
+				g.mu.Lock()
+				g.state, g.observed = record.State, true
+				g.mu.Unlock()
+			}
+		}
+		release()
+	}, nil
+}
+
+func (g *gateReleaseProbe) HoldAs(host string, holder hostops.Holder) error {
+	if host == g.host && holder.Kind == hostops.HolderOperation && strings.TrimSpace(holder.OperationID) != "" {
+		g.mu.Lock()
+		g.opID = holder.OperationID
+		g.mu.Unlock()
+	}
+	return g.inner.HoldAs(host, holder)
+}
+
+func TestProvisionRun_ReleasesHostGateBeforeTerminalRecord(t *testing.T) {
+	fixture := newProvisionRunFixture(t, true)
+	probe := &gateReleaseProbe{inner: fixture.manager.cfg.gate, store: fixture.store, host: fixture.entry.Name}
+	fixture.manager.cfg.gate = probe
+
+	resp, err := fixture.provisioner.Run(context.Background(), provisionRunParams("op-gate-order"))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	waitOperationState(t, fixture.store, resp.ID, hostops.StateComplete)
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if !probe.observed {
+		t.Fatal("the probe never observed the worker's gate release")
+	}
+	if probe.state.Terminal() {
+		t.Fatalf("the worker released the host gate after the record reached %q; a client that observed the terminal record could still be refused busy", probe.state)
+	}
+}
+
+// The production worker path holds the same ordering the testOnly branch pins
+// above: finish() releases the gate before it writes the completion record,
+// so a client that polls the record to completion and immediately starts the
+// next run is never refused busy by the finishing run's teardown.
+func TestProvisionWorker_ReleasesHostGateBeforeCompletionRecord(t *testing.T) {
+	fixture, _ := newProvisionWorkerFixture(t, func(method string, _ json.RawMessage) hostAdminReply {
+		return unexpectedMethodReply(method)
+	})
+	if err := os.Remove(filepath.Join(fixture.configRoot, agent.UserDocFile)); err != nil {
+		t.Fatal(err)
+	}
+	probe := &gateReleaseProbe{inner: fixture.manager.cfg.gate, store: fixture.store, host: fixture.hostEntry.Name}
+	fixture.manager.cfg.gate = probe
+
+	rec := runProvisionSelections(t, fixture, "worker-gate-order", []appwire.ProvisionSelection{{ID: "agents-doc", Overwrite: true}})
+	assertRecordOutcome(t, rec, hostops.StateComplete, map[string]appwire.ProvisionResultAction{"agents-doc": appwire.ProvisionResultSkipped})
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if !probe.observed {
+		t.Fatal("the probe never observed the worker's gate release")
+	}
+	if probe.state.Terminal() {
+		t.Fatalf("the worker released the host gate after the record reached %q; a client that observed the terminal record could still be refused busy", probe.state)
+	}
 }
 
 func TestProvisionWorker_ExecutesInDependencyOrderAndSkipsFailedPrerequisites(t *testing.T) {

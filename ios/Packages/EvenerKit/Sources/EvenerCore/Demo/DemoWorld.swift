@@ -38,6 +38,15 @@ final class DemoWorld {
     /// Directories the person created from the new-session form.
     var createdDirectories: Set<String> = []
     var agentInstructions = "Run the focused tests before submitting a change."
+    var delegatePageSize: Int?
+    /// Whether a session row says its delete also removes its delegated
+    /// child transcripts: an ACP root's whole tree.
+    var deletesChildTranscripts = false
+    /// The child whose transcript cleanup the partial-delete fixture scripts
+    /// to fail after ownership succeeded.
+    var cleanupFailureChildID: String?
+    /// Why the partial-delete fixture's scripted cleanup fails.
+    static let simulatedCleanupFailureReason = "simulated cleanup failure"
     var transcriptDefaults = TranscriptDisplayDefaults(desktop: .init(config: .tools), mobile: .init(config: .intent))
     var globalLaunchLayer = LaunchConfigLayer()
     var projectLaunchLayers: [String: LaunchConfigLayer] = [:]

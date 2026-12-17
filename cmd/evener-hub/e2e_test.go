@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 	"primeradiant.com/evener/internal/e2ecap"
 
 	"primeradiant.com/evener/appwire"
-	"primeradiant.com/evener/cmd/evener-hub/internal/launchconfig"
+	"primeradiant.com/evener/internal/launchconfig"
 	"primeradiant.com/evener/rendezvous"
 	"primeradiant.com/evener/test/e2e/fakellm"
 )
@@ -262,16 +263,18 @@ func TestE2E_DaemonExitTellsSubscriberToReread(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rendezvous list: %v", err)
 	}
-	var address string
-	for _, entry := range entries {
-		if entry.SessionID == threadID {
-			address = entry.Address
+	var entry rendezvous.Entry
+	for _, candidate := range entries {
+		if candidate.SessionID == threadID {
+			entry = candidate
 		}
 	}
-	if address == "" {
+	if entry.Address == "" {
 		t.Fatalf("no rendezvous entry for %s among %d entries", threadID, len(entries))
 	}
-	transport, err := appwire.DialWebSocket(ctx, "ws://"+address+"/rpc", nil)
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+entry.HubToken)
+	transport, err := appwire.DialWebSocketWithHeaders(ctx, "ws://"+entry.Address+"/rpc", nil, header)
 	if err != nil {
 		t.Fatalf("dial daemon: %v", err)
 	}

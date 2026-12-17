@@ -263,11 +263,9 @@ func docSessionScope(ctx context.Context, cfg hubcore.WebConfig, ref string) (st
 		return "", "", false
 	}
 	session := ref
-	if cfg.Roster != nil {
-		if live, liveOK := liveDaemonForThread(cfg.Roster, ref); liveOK && !live.Crashed {
-			if live.SessionID != "" {
-				session = live.SessionID
-			}
+	if live, liveOK := hubThreadFactsFor(ctx, cfg).liveForThread(ref); liveOK && !live.Crashed {
+		if live.SessionID != "" {
+			session = live.SessionID
 		}
 	}
 	stateDir = sessionStateDir(ctx, cfg, session)
@@ -286,24 +284,24 @@ func sessionStateDir(ctx context.Context, cfg hubcore.WebConfig, session string)
 	if ctx.Err() != nil {
 		return ""
 	}
-	if cfg.Roster != nil {
-		if live, ok := cfg.Roster.Find(session); ok && !live.Crashed {
-			if stateDir := strings.TrimSpace(live.StateDir); stateDir != "" {
-				return stateDir
-			}
+	facts := hubThreadFactsFor(ctx, cfg)
+	if live, ok := facts.find(session); ok && !live.Crashed {
+		if stateDir := strings.TrimSpace(live.StateDir); stateDir != "" {
+			return stateDir
 		}
-		if owner, ok := cfg.Roster.SubagentOwner(session); ok {
-			return strings.TrimSpace(owner.StateDir)
-		}
+	}
+	if owner, ok := facts.subagentOwner(session); ok {
+		return strings.TrimSpace(owner.StateDir)
 	}
 	if cfg.Past == nil {
 		return ""
 	}
 	entry, ok := cfg.Past.Find(session)
-	if !ok {
+	root, err := filepath.Abs(strings.TrimSpace(entry.StateDir))
+	if !ok || strings.TrimSpace(entry.StateDir) == "" || err != nil {
 		return ""
 	}
-	return strings.TrimSpace(entry.StateDir)
+	return root
 }
 
 // The representations /doc/file serves: the capped head a pane renders, and
@@ -333,7 +331,7 @@ func parseDocFormat(w http.ResponseWriter, r *http.Request) (string, bool) {
 //   - download: the whole file, as an attachment, streamed through
 //     http.ServeContent so Range and HEAD work and a large file resumes.
 //
-// Both modes share one guard chain: session/path presence, then cwd
+// Both modes share one guard chain: session/path presence, then served-root
 // containment, so an unknown session or an escaping path is refused identically
 // whatever the format. Containment runs before the format gate for exactly that
 // reason; the gate then runs before the file is opened or hashed.
@@ -345,11 +343,13 @@ func parseDocFormat(w http.ResponseWriter, r *http.Request) (string, bool) {
 // id reads this hub's own filesystem.
 //
 // Security: the only file paths we serve are ones that resolve to a location
-// inside the session's cwd. We clean the request path, reject any residual
-// traversal, and confirm the symlink-resolved absolute path is contained by
-// the symlink-resolved cwd. Anything that escapes the cwd is refused. The
-// read itself opens through an os.Root at the cwd (openDocInRoot), so a
-// symlink swapped in after the check cannot lead it out either.
+// inside the session's served roots (its working directory, its retained
+// artifacts directory, and its named scratch directory). We clean the request
+// path, reject any residual traversal, and confirm the symlink-resolved
+// absolute path is contained by the symlink-resolved accepting root. Anything
+// that escapes every root is refused. The read itself opens through an os.Root
+// at that root (openDocInRoot), so a symlink swapped in after the check cannot
+// lead it out either.
 func (s *WebServer) handleDocFile(w http.ResponseWriter, r *http.Request) {
 	// HEAD is the download representation answering its own metadata; raw keeps
 	// GET, checked once the representation is known.
@@ -670,7 +670,7 @@ func sessionCWD(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.R
 		return "", appwire.ResourceNotFound("session not found")
 	}
 	return withDeletionTargetOwnership(ctx, cfg, ref, session, "", func() (string, error) {
-		meta, err := schema.LoadSessionMeta(entry.StateDir, entry.ID)
+		meta, err := schema.LoadSessionMeta(entry.StateDir, entry.Row().ID)
 		if errors.Is(err, os.ErrNotExist) {
 			return "", appwire.ResourceNotFound("session not found")
 		}

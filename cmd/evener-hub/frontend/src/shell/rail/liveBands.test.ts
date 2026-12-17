@@ -7,6 +7,7 @@ import {
   liveBandNodes,
   liveBandRefs,
   liveCycleRefs,
+  RAIL_BAND_ORDER,
   railLiveBands,
 } from "./liveBands";
 import type { BandRailNode, RailNode, RailSession, SessionRailNode } from "./railNodes";
@@ -42,7 +43,7 @@ const sources: Source[] = [
 ];
 
 describe("railLiveBands", () => {
-  test("orders Needs you by urgency then age, keeps the hub's Working order, and rests Idle newest first", () => {
+  test("orders each band by the default newest-created order, keeping untimestamped Working order", () => {
     const live = [
       row("local:warn", { state: "warning", updated_at: at(1) }),
       row("local:ask-new", { state: "awaiting", ask_pending: true, updated_at: at(9) }),
@@ -50,14 +51,51 @@ describe("railLiveBands", () => {
       row("local:failed", { state: "errored", updated_at: at(8) }),
       row("local:work-b", { state: "active" }),
       row("local:work-a", { state: "active" }),
-      row("local:idle-old", { turn_ended_at: at(3) }),
-      row("local:idle-new", { turn_ended_at: at(7) }),
+      row("local:idle-old", { created_at: at(3) }),
+      row("local:idle-new", { created_at: at(7) }),
     ];
     const bands = railLiveBands(live, []);
-    expect(refsOf(bands.needsYou)).toEqual(["local:failed", "local:ask-old", "local:ask-new", "local:warn"]);
+    expect(refsOf(bands.needsYou)).toEqual(["local:ask-new", "local:failed", "local:ask-old", "local:warn"]);
     expect(refsOf(bands.working)).toEqual(["local:work-b", "local:work-a"]);
     expect(refsOf(bands.idle)).toEqual(["local:idle-new", "local:idle-old"]);
-    expect(liveBandRefs(bands)).toEqual([...refsOf(bands.needsYou), ...refsOf(bands.working), ...refsOf(bands.idle)]);
+    expect(liveBandRefs(bands)).toEqual([
+      ...refsOf(bands.needsYou),
+      ...refsOf(bands.working),
+      ...refsOf(bands.waiting),
+      ...refsOf(bands.idle),
+    ]);
+  });
+
+  test("orders each band by the chosen session order", () => {
+    const olderCreatedRecentActivity = row("local:a", {
+      state: "active",
+      created_at: at(1),
+      updated_at: at(9),
+    });
+    const newerCreatedOlderActivity = row("local:b", {
+      state: "active",
+      created_at: at(8),
+      updated_at: at(2),
+    });
+    const live = [olderCreatedRecentActivity, newerCreatedOlderActivity];
+    expect(refsOf(railLiveBands(live, [], undefined, "createdAt").working)).toEqual(["local:b", "local:a"]);
+    expect(refsOf(railLiveBands(live, [], undefined, "lastActivity").working)).toEqual(["local:a", "local:b"]);
+  });
+
+  test("breaks equal title and timestamp ties by session ref for display and cycling", () => {
+    const first = row("local:a", {
+      title: "Shared",
+      created_at: at(1),
+      row_id: "navigation:zeta:local:a",
+    });
+    const second = row("local:b", {
+      title: "Shared",
+      created_at: at(1),
+      row_id: "navigation:alpha:local:b",
+    });
+    const live = [second, first];
+    expect(refsOf(railLiveBands(live, []).idle)).toEqual(["local:a", "local:b"]);
+    expect(liveCycleRefs(live, [], false)).toEqual(["local:a", "local:b"]);
   });
 
   test("a needs-you row beyond Live's loaded pages still shows, once", () => {
@@ -67,14 +105,79 @@ describe("railLiveBands", () => {
     expect(liveBandRefs(bands)).toHaveLength(3);
   });
 
-  test("a resting session with a job still running sits in Working, after the sessions mid-turn", () => {
+  test("waiting rests form their own band between working and idle", () => {
     const bands = railLiveBands(
-      [row("local:job", { state: "idle", running_job_count: 1 }), row("local:turn", { state: "active" })],
+      [
+        row("local:turn", { state: "active" }),
+        row("local:watch", { state: "idle", wake_pending: true }),
+        row("local:dead", { state: "idle" }),
+      ],
       [],
     );
-    expect(refsOf(bands.working)).toEqual(["local:turn", "local:job"]);
-    expect(bands.working[1]?.state).toBe("working");
+    expect(RAIL_BAND_ORDER).toEqual(["needsYou", "working", "waiting", "idle"]);
+    expect(bands.working.map((row) => row.session.ref)).toEqual(["local:turn"]);
+    expect(bands.waiting.map((row) => row.session.ref)).toEqual(["local:watch"]);
+    expect(bands.idle.map((row) => row.session.ref)).toEqual(["local:dead"]);
+  });
+
+  test("liveBandRefs walks Working, then Waiting, then Idle", () => {
+    const bands = railLiveBands(
+      [
+        row("local:turn", { state: "active" }),
+        row("local:watch", { state: "idle", wake_pending: true }),
+        row("local:dead", { state: "idle" }),
+      ],
+      [],
+    );
+    expect(liveBandRefs(bands)).toEqual(["local:turn", "local:watch", "local:dead"]);
+  });
+
+  test("liveCycleRefs follows the chosen Live session order", () => {
+    const olderCreatedRecentActivity = row("local:a", {
+      state: "active",
+      created_at: at(1),
+      updated_at: at(9),
+    });
+    const newerCreatedOlderActivity = row("local:b", {
+      state: "active",
+      created_at: at(8),
+      updated_at: at(2),
+    });
+    const live = [olderCreatedRecentActivity, newerCreatedOlderActivity];
+    expect(liveCycleRefs(live, [], false, "createdAt")).toEqual(["local:b", "local:a"]);
+    expect(liveCycleRefs(live, [], false, "lastActivity")).toEqual(["local:a", "local:b"]);
+  });
+
+  test("a resting session with a job still running waits in Waiting, after the running turns", () => {
+    const bands = railLiveBands(
+      [
+        row("local:job", { state: "idle", running_job_count: 1, turn_ended_at: at(2) }),
+        row("local:turn", { state: "active" }),
+        row("local:dead", { state: "idle", turn_ended_at: at(9) }),
+      ],
+      [],
+    );
+    expect(bands.working.map((item) => [item.session.ref, item.state])).toEqual([["local:turn", "working"]]);
+    expect(bands.waiting.map((item) => [item.session.ref, item.state])).toEqual([["local:job", "waiting"]]);
+    expect(refsOf(bands.idle)).toEqual(["local:dead"]);
+  });
+
+  test("a rest waits in Waiting whatever wake source it owns, keeping its waiting class", () => {
+    const bands = railLiveBands(
+      [
+        row("local:agents", { state: "awaiting", subagents: { running: 1, failed: 0, done: 0 } }),
+        row("local:watched", { state: "idle", armed_watch_count: 1 }),
+        row("local:flagged", { state: "idle", wake_pending: true }),
+      ],
+      [],
+    );
+    expect(refsOf(bands.working)).toEqual([]);
     expect(bands.idle).toEqual([]);
+    expect(bands.waiting.map((item) => [item.session.ref, item.state])).toEqual([
+      ["local:agents", "waiting"],
+      ["local:flagged", "waiting"],
+      ["local:watched", "waiting"],
+    ]);
   });
 
   test("a warning that blocks nothing yields to a job still running, and a blocking one does not", () => {
@@ -111,7 +214,7 @@ describe("railLiveBands", () => {
       ],
       [],
     );
-    expect(refsOf(bands.needsYou)).toEqual(["local:answer-job", "local:answer-agent"]);
+    expect(refsOf(bands.needsYou)).toEqual(["local:answer-agent", "local:answer-job"]);
     expect(bands.needsYou.map((item) => item.state)).toEqual(["awaitingAnswer", "awaitingAnswer"]);
     expect(bands.working).toEqual([]);
   });
@@ -168,6 +271,18 @@ describe("railLiveBands", () => {
     expect(liveBandRefs(after)).not.toContain("local:gone");
   });
 
+  test("while held, a waiting row keeps its band, with its fresh facts", () => {
+    const before = railLiveBands([row("local:watch", { state: "idle", wake_pending: true })], []);
+    const after = railLiveBands(
+      [row("local:watch", { state: "idle", wake_pending: true, running_job_command: "make test" })],
+      [],
+    );
+    const held = holdLiveBands(before, after);
+    expect(refsOf(held.waiting)).toEqual(["local:watch"]);
+    expect(held.waiting[0]?.state).toBe("waiting");
+    expect(held.waiting[0]?.session.running_job_command).toBe("make test");
+  });
+
   test("a live row the shared model bands nowhere rests at the end of Idle instead of leaving Live", () => {
     const live = [
       row("buildbox:gone", { host_id: "buildbox", state: "active", offline: true }),
@@ -205,6 +320,22 @@ describe("liveBandNodes", () => {
     );
     expect(idle?.expanded).toBe(false);
     expect(idle?.children).toHaveLength(1);
+  });
+
+  test("waiting rows draw their own band between Working and Idle", () => {
+    const bands = railLiveBands(
+      [
+        row("local:turn", { state: "active" }),
+        row("local:watch", { state: "idle", wake_pending: true }),
+        row("local:dead", { state: "idle" }),
+      ],
+      [],
+    );
+    const nodes = bandsOf(liveBandNodes(bands, sources, open));
+    expect(nodes.map((node) => node.band)).toEqual(["working", "waiting", "idle"]);
+    const [, waiting, idle] = nodes;
+    expect(waiting && sessionsOf(waiting).map((child) => child.session.ref)).toEqual(["local:watch"]);
+    expect(idle && sessionsOf(idle).map((child) => child.session.ref)).toEqual(["local:dead"]);
   });
 
   test("names no host while Live sits on one host", () => {

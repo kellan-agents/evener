@@ -11,9 +11,14 @@ changes; keep implementation history in Git and pull requests.
 - [Product principles](principles.md): the experience changes should produce.
 - [Subsystem map](subsystems.md): responsibilities, sources of truth, entry
   points, dependencies, and recovery ownership across the product.
+- [Browser data flows](browser-data-flows.md): what the web client keeps locally,
+  what it asks the hub for, and what triggers each update.
 - [Lifecycles](lifecycles.md): the declared state machine for sessions, turns,
   jobs, delegates, watches, tasks, goals, host operations and client mutations,
   with owners, legal transitions and client classes.
+- [ACP harnesses](acp-harnesses.md): register a runtime on its workspace host,
+  qualify the installation, give its sessions Evener's MCP tools, and recover a
+  foreign thread.
 - [Session activity](session-activity.md): scoped delegate, job and watch reads,
   navigation boundaries, pagination and shared recovery ownership.
 - [Attention navigation](attention-navigation.md): the Needs-you tier's
@@ -35,11 +40,15 @@ changes; keep implementation history in Git and pull requests.
   boundary between the controller and that host.
 - [History content](history-content.md): selectable conversation, reasoning, tool,
   intent, system and diagnostics content on reads, pages and subscriptions.
+- [HTML app storage](html-app-storage.md) and [viewer policy](html-viewer.md): how a display survives edits and which clients may execute it.
 - [Device pairing protocol](../device-pairing.md): self-hosted invitations, device comparison, encrypted credential delivery, QR and acoustic wire formats.
 - [Playdate client](playdate-client.md): direct session browsing, chat transcripts,
   voice review, acoustic setup, native enrollment and device-owned draft recovery.
 - [Memory](memory.md): host-owned personal/project files, lower-trust indexes,
   scoped tools, gardening, recovery and per-session opt-out.
+- [Scheduled jobs](scheduled-jobs.md): hub-global cron definitions, versioned
+  run state, atomic `RequireIdle` dispatch, `/schedules` page, Manager tool,
+  and offline `evener doctor schedules` diagnostics.
 - [Friction punchlist](friction.md): open, evidence-backed gaps, with unresolved
   proposals, agreed outcomes and deferred work identified separately. Discuss
   unresolved choices individually; an agreed outcome still needs implementation

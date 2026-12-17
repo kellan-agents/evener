@@ -245,16 +245,14 @@ function TabletBoardColumn({
 // (paneFor) and the SAME PaneProps contract every pane component already
 // implements for DockHost - a pane never knows which host is showing it
 // (Global Constraints: "panes never ask 'am I mobile?'").
-function StackedPane({ pane }: { pane: OpenPaneRecord }) {
+function StackedPane({ pane, focused = true }: { pane: OpenPaneRecord; focused?: boolean }) {
   const Component = paneFor(pane.type).component;
   return (
-    <PaneVisibilityContext.Provider value>
-      <Suspense fallback={null}>
-        <ConversationHandoffBoundary generation={conversationHandoffGeneration("mobile")} paneId={pane.id}>
-          <Component params={pane.params} paneId={pane.id} focused />
-        </ConversationHandoffBoundary>
-      </Suspense>
-    </PaneVisibilityContext.Provider>
+    <Suspense fallback={null}>
+      <ConversationHandoffBoundary generation={conversationHandoffGeneration("mobile")} paneId={pane.id}>
+        <Component params={pane.params} paneId={pane.id} focused={focused} />
+      </ConversationHandoffBoundary>
+    </Suspense>
   );
 }
 
@@ -951,12 +949,24 @@ export function StackHost({ railSlot, routeDeferred = false, singlePane = false 
       if (retained) {
         wentBackRef.current = true;
         if (retained.origin && panes.includes(retained.origin)) {
+          if (background) workspaceStore.getState().closePane(focusedPane.id);
           workspaceStore.getState().focusPane(retained.origin.id);
         } else {
           const session = (focusedPane.params as { session?: unknown }).session;
           if (typeof session === "string" && session !== "") openSessionByRef(session);
           else workspaceStore.getState().openPane("welcome");
         }
+        return;
+      }
+      // A snapshot tab restored from a saved layout has no in-memory opener,
+      // and its pane never records one. Its serialized params still name the
+      // source session, so Back returns there instead of falling through to
+      // the stack and stranding the tab behind Welcome.
+      const params = focusedPane.params as { kind?: unknown; session?: unknown };
+      if (params.kind === "snapshot" && typeof params.session === "string" && params.session !== "") {
+        wentBackRef.current = true;
+        workspaceStore.getState().closePane(focusedPane.id);
+        openSessionByRef(params.session);
         return;
       }
     }
@@ -1097,11 +1107,19 @@ export function StackHost({ railSlot, routeDeferred = false, singlePane = false 
   const panelPaneTypes = new Set(["sessionTasks", "sessionDetails"]);
   const isPanelPane = focusedPane !== null && panelPaneTypes.has(focusedPane.type);
   const focusedSessionRef = focusedPane?.type === "session" ? (refParam(focusedPane.params) ?? undefined) : undefined;
+  const origin =
+    focusedPane?.type === "doc" && (focusedPane.params as { kind?: string }).kind === "snapshot"
+      ? documentPaneState(focusedPane)?.origin
+      : undefined;
+  const retained = origin !== undefined && panes.includes(origin) ? origin : undefined;
+  const background = retained !== undefined;
+  const slotKey = retained?.id ?? focusedPane?.id;
   // The focused session's notes card attaches to the solid bar's seam
   // (topnotespanel.module.css), so expanding it restores a floating bar: the
   // reveal is chrome, not a scroll gesture, and the capsules would otherwise
   // sit over the card's header row. The empty string matches no session ref.
-  const focusedNotesExpanded = useTopNotesExpanded(readerSessionRef(focusedPane) ?? "");
+  const readerRef = readerSessionRef(focusedPane);
+  const focusedNotesExpanded = useTopNotesExpanded(readerRef ?? "");
   const headerPinned = focusedNotesExpanded || readerControlsPinned;
   headerPinnedRef.current = headerPinned;
   useLayoutEffect(() => {
@@ -1332,9 +1350,16 @@ export function StackHost({ railSlot, routeDeferred = false, singlePane = false 
           <div ref={stackBodyRef} className={styles.stackBody} data-stacked-pane-type={focusedPane?.type}>
             {focusedPane && (
               // Only a distinct pane id detaches the outgoing pane's last frame.
-              <div key={focusedPane.id} ref={paneSlotRef} className={styles.paneSlot} data-stack-pane={focusedPane.id}>
+              <div key={slotKey} ref={paneSlotRef} className={styles.paneSlot} data-stack-pane={focusedPane.id}>
                 <ReaderHeaderPinContext.Provider value={setReaderControlsPinned}>
-                  <StackedPane pane={focusedPane} />
+                  <PaneVisibilityContext.Provider value={!activityOpen || readerRef === null}>
+                    <div className={background ? styles.leavingUnder : styles.paneSlot} inert={background || undefined}>
+                      <PaneVisibilityContext.Provider value={!background && (!activityOpen || readerRef === null)}>
+                        <StackedPane pane={retained ?? focusedPane} focused={!background} />
+                      </PaneVisibilityContext.Provider>
+                    </div>
+                    {background && <StackedPane pane={focusedPane} />}
+                  </PaneVisibilityContext.Provider>
                 </ReaderHeaderPinContext.Provider>
               </div>
             )}

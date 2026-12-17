@@ -66,24 +66,82 @@ extension DemoWorld {
             markSeen(loadTest)
         }
 
-        let roster: [JSONValue] = session.delegates.map { delegate in
+        addFinishedJob(to: session, command: "go vet ./...", intent: "Vet the dispatcher package", minutesAgo: 34,
+                       output: "", exitCode: 0)
+        let check = session.jobs.last!.row
+        var roster: [JSONValue] = session.delegates.map { delegate in
             let row = delegate.row
             return .object(["type": .string("delegate"), "id": .string(row.delegateId), "name": .string(row.name),
                             "description": .string(row.description), "status": .string(row.status),
                             "transcript_ref": .string(row.childRef)])
         }
-        let list = DemoTool(name: "job_list", arguments: "{}", intent: "Check the survey and load test",
-                            output: session.delegates.map { $0.row.name + " · " + $0.row.status }.joined(separator: "\n"),
+        let shell: JSONValue = .object(["type": "shell", "id": .string(check.jobId), "description": .string(check.description),
+                                       "status": .string(check.status), "owner_session_id": .string(check.ownerSessionId),
+                                       "transcript_ref": .string(check.transcriptRef)])
+        roster.insert(shell, at: 1)
+        let list = DemoTool(name: "job_list", arguments: "{}", intent: "Check the survey, vet run, and load test",
+                            output: roster.map { ($0["name"]?.stringValue ?? $0["description"]?.stringValue ?? "") + " · " + ($0["status"]?.stringValue ?? "") }
+                                .joined(separator: "\n"),
                             raw: .object(["items": .array(roster), "count": .int(Int64(roster.count)), "total": .int(Int64(roster.count))]))
+        let recipient = session.delegates[1].row
+        let message = "Check all **40 endpoints**. Does any receiver use up another receiver’s retry budget?"
+        let send = DemoTool(name: "delegate_send",
+                            arguments: String(decoding: DemoWire.encode(["to": recipient.delegateId, "content": message]), as: UTF8.self),
+                            intent: "Check that each receiver has its own budget",
+                            output: "[delegate_id \(recipient.delegateId) · steered · running in background]",
+                            raw: ["delegate_id": .string(recipient.delegateId), "name": .string(recipient.name),
+                                  "type": "delegate", "action": "steered", "running_in_background": true])
+        let progress = """
+        The retry budget is in place for each receiver.
+        Now: Testing how the dispatcher handles a failing receiver.
+        Next: Check the retry count for each endpoint.
+        Next: Document the ten-minute window.
+        """
+        let note = DemoTool(name: "notes_agent_set", arguments: String(decoding: DemoWire.encode(["content": progress]), as: UTF8.self),
+                            intent: "Record the load test plan", output: "Updated the whiteboard.", raw: ["agentNote": .string(progress)])
         addHistory(session, [DemoTurnScript(input: .user("""
         Add a per-endpoint retry budget to the dispatcher so one failing receiver can't use up all our retry \
-        capacity. Plan it as tasks, and use delegates for the survey and the load test.
+        capacity. The [delivery runbook](https://docs.harbor.example/delivery) explains the retry envelope.
+
+        Plan it as tasks, and use delegates for the survey and the load test.
         """), rounds: [
-            DemoRound(thinking: "Survey first, then design the budget type, then wire it in and load test it.",
+            DemoRound(thinking: """
+                      Survey first, so the budget lands where webhooks *actually* retry:
+
+                      - find every caller of `ScheduleRetry`
+                      - design a `Budget` type keyed by endpoint
+                      - wire it in, then **load test** it against a failing receiver
+                      """,
                       prose: "I'll plan this as five tasks and start a delegate on the survey.", tools: [
                         DemoTools.delegate("retry-survey", prompt: "List every place harbor retries an outbound request.",
                                            id: session.delegates[0].row.delegateId, child: survey.id,
                                            "Survey retry call sites"),
+                      ]),
+            // Thoughts and calls with no prose between them: one stretch of
+            // machinery, which Intent lists under one action group.
+            DemoRound(thinking: "While the survey runs, check what a delivery calls its endpoint; the budget keys on it.",
+                      tools: [
+                        DemoTools.grep("EndpointID", in: "internal/dispatch", glob: "*.go", "Find the endpoint key",
+                                       """
+                                       internal/dispatch/delivery.go:14:\tEndpointID string
+                                       internal/dispatch/queue.go:38:\tkey := d.EndpointID + "/" + d.ID
+
+                                       """),
+                        DemoTools.read("internal/dispatch/retry.go", "Read the retry scheduler", """
+                        func (s *Scheduler) ScheduleRetry(d Delivery) error {
+                        \tif d.Attempt >= s.maxAttempts {
+                        \t\treturn s.deadLetters.Put(d)
+                        \t}
+                        \tdelay := backoff.Next(d.Attempt)
+                        \treturn s.queue.EnqueueAt(d.Next(), time.Now().Add(delay))
+                        }
+
+                        """),
+                      ]),
+            DemoRound(thinking: "Endpoint IDs are stable strings, so the budget can be a map of sliding windows.",
+                      tools: [
+                        DemoTools.grep("SlidingWindow", in: "internal", glob: "*.go",
+                                       "Look for a sliding window to reuse", ""),
                       ]),
             DemoRound(preface: [Self.delegateReport(
                 id: session.delegates[0].row.delegateId, name: "retry-survey",
@@ -91,9 +149,10 @@ extension DemoWorld {
                       prose: """
                       The survey is back. Only the scheduler retries webhooks, so the budget goes there.
 
-                      The [retry survey](session:\(survey.ref)) is ready. Next I'll add a `Budget` type keyed by endpoint
+                      The [retry survey](session:\(survey.ref)) is ready. The [receiver signing guide](session:\(DemoHub.ref(of: .ended)))
+                      covers the envelope these retries ride in. Next I'll add a `Budget` type keyed by endpoint
                       and [load test the budget](task:4) with a sliding ten-minute window.
-                      """, tools: (live ? [] : [list]) + [
+                      """, tools: (live ? [] : [list, send, note]) + [
                         DemoTool(name: "write_file", arguments: DemoToolArguments.writeFile("docs/retry-budget.md",
                             content: "# Retry budget\n\nDefault window: 10 minutes.\n"),
                             intent: "Record the retry window", output: "Wrote docs/retry-budget.md."),
@@ -116,8 +175,6 @@ extension DemoWorld {
         session.humanNote = "Keep the default generous; ops will tune it per customer."
         session.urls = [SessionURL(id: "url_1", url: "https://git.harbor.example/harbor/harbor/pulls/412",
                                    label: "Draft pull request", addedBy: "agent", addedAt: nowMs - 30 * 60_000)]
-        addFinishedJob(to: session, command: "go vet ./...", intent: "Vet the dispatcher package", minutesAgo: 34,
-                       output: "", exitCode: 0)
         guard live else {
             markSeen(session)
             return
@@ -136,33 +193,36 @@ extension DemoWorld {
             ownerRef: session.ref, sourceRef: session.ref, receiverRef: session.ref, state: .armed,
             watch: EvenerWatchInfo(id: watchID,
                                    source: job.jobId, target: "self", note: "Tell me if the race run fails",
-                                   outputMatch: "FAIL|DATA RACE", deliveries: 0,
+                                   outputMatch: #"(?m)^(?:--- FAIL:|WARNING: DATA RACE)[^\n]*"#, deliveries: 0,
                                    createdAt: DemoTime.rfc3339(nowMs - 2 * 60_000), active: true))]
-        keepWorking(session, retryBudgetTurns(watchFire: Self.watchFire(jobID: job.jobId, watchID: watchID)))
+        keepWorking(session, retryBudgetTurns(
+            progress: Self.watchFire(jobID: job.jobId, watchID: watchID, reason: "progress_tick"),
+            match: Self.watchFire(jobID: job.jobId, watchID: watchID,
+                                  reason: "output_match: --- FAIL: TestRetryBudget/endpoint_07 (0.00s)")))
     }
 
-    /// A watch's progress tick as it reaches its receiver: a job
-    /// notification that names its job only by id (agent/job_notify.go).
-    static func watchFire(jobID: String, watchID: String) -> ThreadItem {
+    /// The daemon sends the matched bytes in the reason even when it sends no separate excerpt.
+    static func watchFire(jobID: String, watchID: String, reason: String,
+                          note: String = "Tell me if the race run fails") -> ThreadItem {
         ThreadItem(
             type: DemoValue.steering,
             text: """
-                <job-notification job_id="\(jobID)" event="watch" status="watch" reason="progress_tick" watch_id="\(watchID)">
+                <job-notification job_id="\(jobID)" event="watch" status="watch" reason="\(reason)" output_bytes="0" watch_id="\(watchID)">
                 Job \(jobID) watch.
-                Note: Tell me if the race run fails
+                Note: \(note)
                 </job-notification>
                 """,
             status: DemoValue.completed, steeringKind: SteeringKind.notification.rawValue)
     }
 
-    private func retryBudgetTurns(watchFire: ThreadItem) -> [DemoTurnScript] {
+    private func retryBudgetTurns(progress: ThreadItem, match: ThreadItem) -> [DemoTurnScript] {
         let goal = DemoInput.steering(
             "Continue toward the goal: every outbound webhook respects a per-endpoint retry budget.",
             kind: .goalObjective)
         return [
             DemoTurnScript(input: goal, rounds: [
-                DemoRound(preface: [watchFire], prose: "The race run is still going, and nothing has failed yet."),
-                DemoRound(thinking: "The scheduler needs to ask the budget before it enqueues a retry.",
+                DemoRound(preface: [progress], prose: "The race run is still going, and nothing has failed yet."),
+                DemoRound(preface: [match], thinking: "The scheduler needs to ask the budget before it enqueues a retry.",
                           prose: "Wiring the budget check into the retry scheduler.", tools: [
                             DemoTools.read("internal/dispatch/retry.go", "Read the retry scheduler", """
                             func (s *Scheduler) ScheduleRetry(d Delivery) error {
@@ -329,6 +389,36 @@ extension DemoWorld {
         ])
     }
 
+    /// tidewater: a session whose turn ended after it started two delegates
+    /// that still run, so it waits on them.
+    func addColdStartProfiling() {
+        let session = addSession(.waiting, minutesAgo: 16, model: Self.models[0])
+        let launch = addDelegate(
+            to: session, name: "launch-trace", description: "Trace launch on an iPhone 12",
+            task: "Record a launch trace on the iPhone 12 simulator and list the slowest work before first frame.",
+            running: true, minutesAgo: 12, report: "")
+        let tables = addDelegate(
+            to: session, name: "table-load", description: "Time the tide table load",
+            task: "Measure how long loading the bundled tide tables takes at launch, cold and warm.",
+            running: true, minutesAgo: 12, report: "")
+        session.delegates[0].row.latestIntent = "Record a launch trace on the iPhone 12 simulator"
+        session.delegates[1].row.latestIntent = "Time a cold load of the bundled tide tables"
+        addHistory(session, [DemoTurnScript(
+            input: .user("Cold start takes over four seconds on older phones. Find out where the time goes."),
+            rounds: [
+                DemoRound(prose: "I'll profile launch and the tide table load in parallel.", tools: [
+                    DemoTools.delegate("launch-trace", prompt: session.delegates[0].row.task,
+                                       id: session.delegates[0].row.delegateId, child: launch.id,
+                                       "Trace launch on an iPhone 12"),
+                    DemoTools.delegate("table-load", prompt: session.delegates[1].row.task,
+                                       id: session.delegates[1].row.delegateId, child: tables.id,
+                                       "Time the tide table load"),
+                ]),
+                DemoRound(prose: "Both delegates are running. I'll pick this up when their reports arrive."),
+            ])])
+        markSeen(session)
+    }
+
     /// orchard: a busy-hub working session.
     func addRollupBackfillSession() {
         let session = addSession("Backfill daily rollups for March", in: DemoProjects.orchard, minutesAgo: 14,
@@ -344,14 +434,17 @@ extension DemoWorld {
                             ]),
                             DemoRound(prose: "The first ten days are backfilled."),
                            ]),
+            // The next day's backfill fails: a session whose turn fails
+            // while the app is open.
             DemoTurnScript(input: day, rounds: [
                 DemoRound(prose: "Backfilling March 11 to 20.", tools: [
                     DemoTools.shell("python -m orchard.rollups backfill --start 2026-03-11 --end 2026-03-20",
                                     "Backfill March 11 to 20",
                                     (11...20).map { "2026-03-\($0)  rows=\(121_000 + $0 * 503)  \(DemoANSI.green("done"))\n" }.joined()),
                 ]),
-                DemoRound(prose: "Twenty days done; the row counts match the repaired source tables."),
-            ]),
+            ], ending: .failed(DemoFailure(
+                title: "The model provider timed out", message: "meridian did not answer within 120 seconds.",
+                hint: "Retry when the provider is back.", provider: "meridian", status: 504))),
         ])
     }
 
@@ -380,14 +473,20 @@ extension DemoWorld {
                 ]),
                 DemoRound(prose: "The spec has 23 paths. I'll generate one page per tag."),
             ]),
+            // The next turn ends on a question: a session that starts
+            // needing the person while the app is open.
             DemoTurnScript(input: nudge, rounds: [
                 DemoRound(prose: "Generating pages.", tools: [
                     DemoTools.shell("npm run docs:reference", "Generate the reference pages",
                                     ["endpoints", "deliveries", "dead-letters", "signing-keys", "events"]
                                         .map { "wrote docs/reference/\($0).md\n" }.joined()),
                 ]),
-                DemoRound(prose: "Five reference pages are written. Next I'll link them from the sidebar."),
-            ]),
+                DemoRound(prose: "Five reference pages are written. The sidebar can list them two ways.", tools: [
+                    DemoTools.ask(DemoQuestion(
+                        header: "Sidebar", question: "How should the sidebar order the reference pages?",
+                        options: ["Alphabetically", "In the spec's tag order"]), "Ask how to order the sidebar"),
+                ]),
+            ], ending: .awaitingAnswer),
         ])
     }
 
@@ -533,16 +632,17 @@ extension DemoWorld {
         ])])
     }
 
-    /// tidewater: a busy-hub approval for a command.
-    func addToolInstallApproval() {
+    /// tidewater: the reference file lives in a shared snapshot directory.
+    func addSnapshotFileApproval() {
         let session = addSession("Set up snapshot tests for the station list", in: DemoProjects.tidewater,
                                  minutesAgo: 6)
+        let target = "/Users/demo/src/shared-snapshots/tidewater/stations.json"
+        let content = #"["Ferry Terminal", "Harbor Point"]"#
         addHistory(session, [DemoTurnScript(input: .user("Set up snapshot tests for the station list."), rounds: [
-            DemoRound(prose: "Snapshot tests need the image diff tool installed on this machine.", tools: [DemoTool(
-                name: "shell", arguments: DemoToolArguments.shell("brew install tidekit-snapshot"),
-                intent: "Install the snapshot diff tool", output: "==> Installing tidekit-snapshot\n", exitCode: 0,
-                escalation: DemoEscalation(kind: "shell", command: "brew install tidekit-snapshot"))]),
-            DemoRound(prose: "The tool is in place; next I'll record reference images."),
+            DemoRound(prose: "The station reference belongs in the shared snapshots directory.", tools: [DemoTool(
+                name: "write_file", arguments: DemoToolArguments.writeFile(target, content: content),
+                intent: "Save the station list reference", output: "Wrote the station list reference.",
+                escalation: DemoEscalation(kind: "file_tool", deniedPath: target))]),
         ])])
     }
 
@@ -562,10 +662,10 @@ extension DemoWorld {
         ], ending: .failed(DemoFailure(
             title: "The model provider is overloaded", message: "meridian returned 529 Overloaded after 3 retries.",
             hint: "Retry in a few minutes.", provider: "meridian", status: 529)))])
-        // Retried, the agent gets as far as the machine's crontab, which is
+        // Retried, the agent gets as far as the deployment schedule, which is
         // outside the project: a session that starts needing the person
         // while they are looking at something else.
-        let removeCron = "crontab -l | grep -v orchard-nightly | crontab -"
+        let schedule = "/Users/demo/src/deployment/cron/orchard.conf"
         session.afterRetry = DemoTurnScript(input: .none, rounds: [
             DemoRound(prose: "Picking the move back up. Registering the nightly jobs with the queue first.", tools: [
                 DemoTools.edit("orchard/scheduler.py",
@@ -573,11 +673,11 @@ extension DemoWorld {
                                new: "        queue.enqueue(job.module, schedule=job.schedule)",
                                "Enqueue nightly jobs instead of running them inline"),
             ]),
-            DemoRound(prose: "The jobs are on the queue. The old cron entry has to go, or they would run twice; it lives in your crontab, outside this project, so the sandbox will ask you first.",
+            DemoRound(prose: "The jobs are on the queue. The old cron entry has to go, or they would run twice; it lives in the deployment schedule, outside this project, so the sandbox will ask you first.",
                       tools: [DemoTool(
-                        name: "shell", arguments: DemoToolArguments.shell(removeCron),
-                        intent: "Remove the old cron entry", output: "", exitCode: 0,
-                        escalation: DemoEscalation(kind: "shell", command: removeCron))]),
+                        name: "edit_file", arguments: DemoToolArguments.editFile(schedule, old: "0 2 * * * orchard-nightly", new: ""),
+                        intent: "Remove the old cron entry", output: "Removed the nightly entry.",
+                        escalation: DemoEscalation(kind: "file_tool", deniedPath: schedule))]),
             DemoRound(prose: "The nightly jobs now run from the queue, and the cron entry is gone."),
         ])
     }
@@ -600,6 +700,7 @@ extension DemoWorld {
     /// person has not seen, two that ended, and one long conversation.
     func addRecentWork() {
         addDeadLetterConversation()
+        addDiagramConversations()
 
         let recent: [(DemoProject, String, Int, Bool, DemoTurnScript)] = [
             (DemoProjects.harbor, "Fix flaky TestDispatchOrder", 95, true, exchange(
@@ -682,12 +783,12 @@ extension DemoWorld {
                 "Write up the rollup tables' schema for the analytics team.",
                 [DemoRound(prose: "Reading the table definitions.", tools: [
                     DemoTools.read("orchard/rollups/schema.sql", "Read the rollup schema", """
-                    CREATE TABLE daily_rollups (
-                      day date NOT NULL,
-                      account_id bigint NOT NULL,
-                      deliveries integer NOT NULL,
-                      PRIMARY KEY (day, account_id)
-                    );
+                    1\tCREATE TABLE daily_rollups (
+                    2\t  day date NOT NULL,
+                    3\t  account_id bigint NOT NULL,
+                    4\t  deliveries integer NOT NULL,
+                    5\t  PRIMARY KEY (day, account_id)
+                    6\t);
 
                     """),
                 ])],
@@ -726,15 +827,17 @@ extension DemoWorld {
             if seen { markSeen(session) }
         }
 
-        for (project, title, minutesAgo) in [
-            (DemoProjects.harbor, "Write the receiver signing guide", 7_200),
-            (DemoProjects.orchard, "Prototype the dedupe heuristic", 12_900),
+        for (project, title, minutesAgo, forkedFrom) in [
+            (DemoProjects.harbor, "Write the receiver signing guide", 7_200, DemoSessionAlias.long as DemoSessionAlias?),
+            (DemoProjects.orchard, "Prototype the dedupe heuristic", 12_900, nil),
         ] {
             let session = addSession(title, in: project, minutesAgo: minutesAgo)
+            if let origin = forkedFrom?.identity { session.forkedFromID = Self.sessionID(title: origin.title, in: origin.project) }
             addHistory(session, [exchange("\(title).", [], answer: "Done; the notes are in the pull request.")])
             markSeen(session)
             session.status = .ended
         }
+        addReplyLinksConversation()
     }
 
     // MARK: The long conversation
@@ -765,6 +868,19 @@ extension DemoWorld {
         audit.status = .ended
         markSeen(audit)
         let auditID = session.delegates[0].row.delegateId
+        addFinishedJob(to: session, command: "go test ./internal/deadletter/... -count=10",
+                       intent: "Repeat the dead-letter tests", minutesAgo: 14,
+                       output: "ok  \tgithub.example/harbor/internal/deadletter\t2.917s\n", exitCode: 0)
+        let repeated = session.jobs.last!
+        addFinishedJob(to: session, command: "golangci-lint run ./internal/signing/...",
+                       intent: "Lint the signing package", minutesAgo: 13, output: """
+                       internal/signing/signer.go:41:2: ineffectual assignment to err (ineffassign)
+                       internal/signing/keys.go:18:6: func rotateKeys is unused (unused)
+                       internal/signing/keys.go:52:9: error strings should not be capitalized (stylecheck)
+                       3 issues.
+
+                       """, exitCode: 1)
+        let lint = session.jobs.last!
         addHistory(session, [
             exchange("Give me a tour of the repository layout.", [DemoRound(prose: "Listing the top level.", tools: [
                 DemoTools.list(".", "List the repository", """
@@ -990,7 +1106,15 @@ extension DemoWorld {
                 ```
                 """),
             ]),
-            DemoTurnScript(input: .user("Can you check whether the replay worker respects the retry budget too?"), rounds: [
+            DemoTurnScript(input: .user("""
+                Can you check whether the replay worker respects the retry budget too?
+
+                Use https://docs.harbor.example/replay as the runbook.
+                Check the oldest pending delivery.
+                Check the retry budget for that endpoint.
+                Compare it with a healthy endpoint.
+                Capture the replay envelope metadata.
+                """), rounds: [
                 DemoRound(prose: "I'll hand the audit to a delegate and look at the replay metrics meanwhile.", tools: [
                     DemoTools.delegate("replay-budget-audit", prompt: auditTask, id: auditID, child: audit.id,
                                        "Audit the replay worker's budget use"),
@@ -1002,6 +1126,18 @@ extension DemoWorld {
                     Replayer never consults the budget. Bulk replays (harbor deadletter replay --all) can send 5,000 \
                     requests to one endpoint in under a minute.
                     """),
+                    Self.jobEnded(repeated),
+                    Self.jobEnded(lint),
+                    Self.silentJobsReminder("""
+                    2 shell job(s) have had no output for over 10 minutes and are still running. If one is stuck or \
+                    unexpected, stop it with job_stop.
+                    - job_4c19e0aa71d2: running 38m, last output 12m ago: go run ./tools/receiver -secret test
+                    - job_9b02f6d3e845: running 21m, last output 11m ago: tail -f /var/log/receiver/webhooks.log
+                    """),
+                    Self.legacyDelegateReport(id: auditID, name: "replay-budget-audit", message: """
+                    Replays bypass the per-endpoint retry limit. The bulk path in `deadletter/replay.go` posts \
+                    every letter straight to the receiver, and nothing throttles it.
+                    """, concerns: ["Bulk replays (`--all`) were not run against a live receiver."]),
                     ThreadItem(type: DemoValue.systemMessage,
                                text: "Compacted 48,210 tokens of earlier conversation into a summary.",
                                description: "Context compacted", status: DemoValue.completed,
@@ -1013,12 +1149,31 @@ extension DemoWorld {
                 This query finds endpoints that received bulk replays last week:
 
                 ```sql
-                SELECT endpoint_id, count(*) AS replays
-                FROM deliveries
-                WHERE source = 'replay' AND created_at > now() - interval '7 days'
-                GROUP BY endpoint_id
-                HAVING count(*) > 100
-                ORDER BY replays DESC;
+                WITH recent_replays AS (
+                    SELECT endpoint_id,
+                           created_at
+                    FROM deliveries
+                    WHERE source = 'replay'
+                      AND created_at > now() - interval '7 days'
+                ),
+                busy_endpoints AS (
+                    SELECT endpoint_id,
+                           count(*) AS replays
+                    FROM recent_replays
+                    GROUP BY endpoint_id
+                    HAVING count(*) > 100
+                )
+                SELECT recent.endpoint_id,
+                       busy.replays,
+                       min(recent.created_at) AS first_replay,
+                       max(recent.created_at) AS last_replay
+                FROM recent_replays AS recent
+                JOIN busy_endpoints AS busy
+                  ON busy.endpoint_id = recent.endpoint_id
+                GROUP BY recent.endpoint_id,
+                         busy.replays
+                ORDER BY busy.replays DESC,
+                         recent.endpoint_id;
                 ```
 
                 I suggest replays share the endpoint's budget, with a separate cap for bulk replays:
@@ -1029,6 +1184,15 @@ extension DemoWorld {
                   window: 10m
                   bulk_replay_cap: 200
                 ```
+
+                The replay worker should reserve capacity before it fetches the next batch, rather than after it has \
+                already loaded the payloads into memory. A reservation is local to an endpoint and expires when the \
+                scheduler releases the batch. An endpoint with spare capacity can keep moving while another one cools \
+                down. The dispatch ledger reconciliation records the remaining budget as each reservation settles. \
+                Keep the live delivery and replay counters separate in the ledger so a replay backlog cannot mask a \
+                rising failure rate for new webhook traffic. The recovery audit closes the loop by comparing settled \
+                reservations with delivered requests before the next rollout. If the totals disagree, we can pause replay \
+                for the affected endpoint and inspect its most recent reservations without stopping normal delivery.
 
                 Want me to make that change in this branch?
                 """),
@@ -1057,6 +1221,53 @@ extension DemoWorld {
         return ThreadItem(
             type: DemoValue.steering,
             text: "<delegate-notification delegate_id=\"\(id)\" name=\"\(name)\" kind=\"update\" authority=\"\(authority)\">\(text)</delegate-notification>",
+            status: DemoValue.completed, steeringKind: SteeringKind.notification.rawValue)
+    }
+
+    /// A delegate's report from a daemon that still wrapped it in a
+    /// communicate envelope, the one frame that carries concerns
+    /// (agent/session_tools_communicate.go). Recorded transcripts keep it.
+    static func legacyDelegateReport(id: String, name: String, message: String, concerns: [String]) -> ThreadItem {
+        let envelope: [String: Any] = ["message": message, "data": ["status": "completed", "concerns": concerns]]
+        let json = String(decoding: try! JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys]), as: UTF8.self)
+        return ThreadItem(
+            type: DemoValue.steering,
+            text: "<delegate-notification delegate_id=\"\(id)\" name=\"\(name)\" status=\"completed\">\(json)</delegate-notification>",
+            status: DemoValue.completed, steeringKind: SteeringKind.notification.rawValue)
+    }
+
+    /// The reminder about shell jobs that have gone quiet, which names no
+    /// job or watch of its own (agent/job_long_running_reminder.go).
+    static func silentJobsReminder(_ note: String) -> ThreadItem {
+        ThreadItem(
+            type: DemoValue.steering,
+            text: """
+                <job-notification job_id="" event="watch" job_type="" description="" status="watch" reason="long_running_jobs" intent="" output_bytes="0">
+                \(note)
+                </job-notification>
+                """,
+            status: DemoValue.completed, steeringKind: SteeringKind.notification.rawValue)
+    }
+
+    /// A background job's ending as it reaches its owner, with its whole
+    /// output as the excerpt (agent/job_notify.go, formatJobNotificationBody).
+    static func jobEnded(_ job: DemoJob) -> ThreadItem {
+        let row = job.row
+        let attributes = [
+            "job_id=\"\(row.jobId)\"", "event=\"\(row.status)\"", "job_type=\"\(row.type)\"",
+            "description=\"\(row.description)\"", "status=\"\(row.status)\"", "reason=\"\"", "intent=\"\(job.intent)\"",
+            "output_bytes=\"\(row.outputBytes)\"", "exit_code=\"\(row.exitCode ?? 0)\"",
+            "transcript_ref=\"\(row.transcriptRef)\"",
+        ]
+        return ThreadItem(
+            type: DemoValue.steering,
+            text: """
+                <job-notification \(attributes.joined(separator: " "))>
+                Job \(row.jobId) \(row.status). Complete output below.
+                excerpt:
+                \(job.output)
+                </job-notification>
+                """,
             status: DemoValue.completed, steeringKind: SteeringKind.notification.rawValue)
     }
 

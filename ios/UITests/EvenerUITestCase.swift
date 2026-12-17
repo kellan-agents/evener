@@ -3,7 +3,7 @@ import XCTest
 /// The frame an element had at the last look, and for how many looks it has
 /// held, for a wait that needs it to hold still.
 @MainActor
-private final class LastFrame {
+final class LastFrame {
     var frame = CGRect.null
     var steady = 0
 }
@@ -18,6 +18,19 @@ private final class LastFrame {
 /// lists the ones the shell and the placeholders define.
 @MainActor
 class EvenerUITestCase: XCTestCase {
+    /// Waits until `target` has held the same frame for three looks, so a
+    /// tap lands on it rather than stopping the scroll or the animation
+    /// that is still moving it.
+    func waitUntilStill(_ target: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let last = LastFrame()
+        waitUntil(what, file: file, line: line) {
+            let frame = target.frame
+            last.steady = frame == last.frame ? last.steady + 1 : 0
+            last.frame = frame
+            return last.steady >= 2
+        }
+    }
+
     /// The app under test. `launch(_:)` starts it, and every test launches
     /// before it does anything else.
     private(set) var app: XCUIApplication!
@@ -44,6 +57,22 @@ class EvenerUITestCase: XCTestCase {
         app = XCUIApplication()
         app.launchArguments = ["-fresh"] + arguments
         app.launch()
+    }
+
+    /// Scrolls back to a recorded call and opens its inline details. Keep the
+    /// stable call identifier so later queries cannot pick a sibling's link.
+    func revealRecordedCall(_ tool: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let transcript = waitFor("transcript", file: file, line: line)
+        let candidate = first("transcript.call.\(tool).")
+        let title = candidate.buttons["transcript.step"].firstMatch
+        for _ in 0..<18 where !title.isHittable { transcript.swipeDown() }
+        let call = element(waitFor(candidate, file: file, line: line).identifier)
+        let details = first("transcript.step.evidence", in: call)
+        if !details.exists {
+            waitFor(call.buttons["transcript.step"].firstMatch, file: file, line: line).tap()
+        }
+        waitFor(details, file: file, line: line)
+        return call
     }
 
     // MARK: Finding
@@ -125,13 +154,40 @@ class EvenerUITestCase: XCTestCase {
     /// once in its own shape.
     func rotate(to orientation: UIDeviceOrientation, file: StaticString = #filePath, line: UInt = #line) {
         XCUIDevice.shared.orientation = orientation
-        let window = app.windows.firstMatch
-        let last = LastFrame()
-        waitUntil("the app came to rest after turning", file: file, line: line) {
-            let frame = window.frame
-            last.steady = frame == last.frame ? last.steady + 1 : 0
-            last.frame = frame
-            return last.steady >= 2
+        waitUntilStill(app.windows.firstMatch, "the app came to rest after turning", file: file, line: line)
+    }
+
+    /// A hidden keyboard can remain in the accessibility tree. On the unfolded
+    /// Duo its frame follows the window, while the app frame stays portrait.
+    func keyboardIsVisible(_ keyboard: XCUIElement) -> Bool {
+        keyboard.exists && !app.windows.firstMatch.frame.intersection(keyboard.frame).isEmpty
+    }
+
+    /// Typing can finish while the software keyboard is still sliding in.
+    @discardableResult
+    func waitForKeyboard() -> XCUIElement {
+        let keyboard = app.keyboards.firstMatch
+        waitUntil("the software keyboard is on screen") { self.keyboardIsVisible(keyboard) }
+        return keyboard
+    }
+
+    /// The transcript extends under the heading, live status and composer.
+    /// Start the drag in the gap between them, even with a multiline draft.
+    func dismissTranscriptKeyboard() {
+        let keyboard = app.keyboards.firstMatch
+        guard keyboardIsVisible(keyboard) else { return }
+        let transcript = waitFor("transcript")
+        let frame = transcript.frame
+        let bars = [element("conversation.heading"), element("conversation.status")]
+        let top = bars.filter(\.exists).map(\.frame.maxY).max() ?? frame.minY
+        let waiting = element("dock.waiting")
+        let bottom = (waiting.exists ? waiting : waitFor("dock.composer")).frame.minY
+        let start = transcript.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: frame.width * 0.45, dy: (top + bottom) / 2 - frame.minY))
+        let end = keyboard.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.85))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+        waitUntil("the keyboard has cleared the conversation") {
+            !self.keyboardIsVisible(keyboard)
         }
     }
 
@@ -139,6 +195,33 @@ class EvenerUITestCase: XCTestCase {
     func flip(_ setting: XCUIElement) {
         let toggle = setting.elementType == .switch ? setting : setting.switches.firstMatch
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+    }
+
+    /// The transcript extends beneath the header and composer. XCTest can report
+    /// a prepared row as hittable while a bar still receives the tap.
+    func visibleTranscriptAction(_ identifier: String, searchEarlier: Bool = false,
+                                 file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let transcript = waitFor("transcript", file: file, line: line)
+        let target = element(identifier)
+        for _ in 0..<22 {
+            let frame = transcript.frame
+            let header = element("conversation.heading")
+            let dock = element("dock.field")
+            let top = max(frame.minY, header.exists ? header.frame.maxY : frame.minY) + 12
+            let bottom = min(frame.maxY, dock.exists ? dock.frame.minY - 50 : frame.maxY) - 12
+            let center = target.exists ? target.frame.midY : nil
+            if let center, center >= top && center <= bottom && target.isHittable { return target }
+            let earlier = center.map { $0 < top } ?? searchEarlier
+            let distance = min(140, (bottom - top) * 0.5)
+            let midpoint = (top + bottom) / 2
+            let origin = transcript.coordinate(withNormalizedOffset: .zero)
+            let upper = origin.withOffset(CGVector(dx: frame.width * 0.4, dy: midpoint - distance / 2 - frame.minY))
+            let lower = upper.withOffset(CGVector(dx: 0, dy: distance))
+            (earlier ? upper : lower).press(forDuration: 0.04, thenDragTo: earlier ? lower : upper,
+                                            withVelocity: .slow, thenHoldForDuration: 0.12)
+        }
+        XCTFail("Transcript action never entered the reading area: \(identifier)", file: file, line: line)
+        return target
     }
 
     /// Scroll a lazy settings form until the destination can receive a tap.
@@ -161,6 +244,18 @@ class EvenerUITestCase: XCTestCase {
         let field = waitFor(identifier, file: file, line: line)
         field.tap()
         field.typeText(text)
+    }
+
+    /// Sends a shortcut after attaching the simulator's hardware keyboard.
+    /// XCTest attaches a temporary keyboard for each key event; on a warm
+    /// simulator the first event can be routed before the app's key commands
+    /// reach BackBoard. An unbound Help key attaches it without changing text
+    /// or focus.
+    func pressShortcut(
+        _ key: String, modifiers: XCUIElement.KeyModifierFlags, in element: XCUIElement? = nil
+    ) {
+        app.typeKey(XCUIKeyboardKey.help.rawValue, modifierFlags: [])
+        (element ?? app).typeKey(key, modifierFlags: modifiers)
     }
 
     // MARK: Screenshots

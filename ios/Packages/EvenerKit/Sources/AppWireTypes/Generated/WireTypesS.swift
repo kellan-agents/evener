@@ -18,6 +18,8 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
     public var command: String
     public var outputSoFar: String
     public var partiallyRan: Bool
+    public var outerCallId: String
+    public var innerCallId: String
 
     public init(
         threadId: String = "",
@@ -30,7 +32,9 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
         requestedPath: String = "",
         command: String = "",
         outputSoFar: String = "",
-        partiallyRan: Bool = false
+        partiallyRan: Bool = false,
+        outerCallId: String = "",
+        innerCallId: String = ""
     ) {
         self.threadId = threadId
         self.ref = ref
@@ -43,6 +47,8 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
         self.command = command
         self.outputSoFar = outputSoFar
         self.partiallyRan = partiallyRan
+        self.outerCallId = outerCallId
+        self.innerCallId = innerCallId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -57,6 +63,8 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
         case command
         case outputSoFar
         case partiallyRan
+        case outerCallId
+        case innerCallId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -76,6 +84,8 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
         self.command = try container.decodeIfPresent(String.self, forKey: .command) ?? ""
         self.outputSoFar = try container.decodeIfPresent(String.self, forKey: .outputSoFar) ?? ""
         self.partiallyRan = try container.decodeIfPresent(Bool.self, forKey: .partiallyRan) ?? false
+        self.outerCallId = try container.decodeIfPresent(String.self, forKey: .outerCallId) ?? ""
+        self.innerCallId = try container.decodeIfPresent(String.self, forKey: .innerCallId) ?? ""
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -98,6 +108,12 @@ public struct SandboxEscalationRequested: Codable, Hashable, Sendable {
         }
         if self.partiallyRan {
             try container.encode(self.partiallyRan, forKey: .partiallyRan)
+        }
+        if !self.outerCallId.isEmpty {
+            try container.encode(self.outerCallId, forKey: .outerCallId)
+        }
+        if !self.innerCallId.isEmpty {
+            try container.encode(self.innerCallId, forKey: .innerCallId)
         }
     }
 }
@@ -200,6 +216,928 @@ public struct SandboxEscalationResolved: Codable, Hashable, Sendable {
     }
 }
 
+public struct ScheduleDeleteParams: Codable, Hashable, Sendable {
+    public var id: String
+
+    public init(
+        id: String = ""
+    ) {
+        self.id = id
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleDeleteParams()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.id, forKey: .id)
+    }
+}
+
+public struct ScheduleJobInput: Codable, Hashable, Sendable {
+    public var name: String
+    public var cron: String
+    public var timezone: String
+    public var session: String
+    public var model: String
+    public var effort: String
+    public var cwd: String
+    public var prompt: String
+    public var sandbox: String
+    public var grace: String
+    public var maxRun: String
+    public var keepRuns: Int?
+    public var enabled: Bool?
+
+    public init(
+        name: String = "",
+        cron: String = "",
+        timezone: String = "",
+        session: String = "",
+        model: String = "",
+        effort: String = "",
+        cwd: String = "",
+        prompt: String = "",
+        sandbox: String = "",
+        grace: String = "",
+        maxRun: String = "",
+        keepRuns: Int? = nil,
+        enabled: Bool? = nil
+    ) {
+        self.name = name
+        self.cron = cron
+        self.timezone = timezone
+        self.session = session
+        self.model = model
+        self.effort = effort
+        self.cwd = cwd
+        self.prompt = prompt
+        self.sandbox = sandbox
+        self.grace = grace
+        self.maxRun = maxRun
+        self.keepRuns = keepRuns
+        self.enabled = enabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case cron
+        case timezone
+        case session
+        case model
+        case effort
+        case cwd
+        case prompt
+        case sandbox
+        case grace
+        case maxRun
+        case keepRuns
+        case enabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleJobInput()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.cron = try container.decodeIfPresent(String.self, forKey: .cron) ?? ""
+        self.timezone = try container.decodeIfPresent(String.self, forKey: .timezone) ?? ""
+        self.session = try container.decodeIfPresent(String.self, forKey: .session) ?? ""
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        self.effort = try container.decodeIfPresent(String.self, forKey: .effort) ?? ""
+        self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
+        self.prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        self.sandbox = try container.decodeIfPresent(String.self, forKey: .sandbox) ?? ""
+        self.grace = try container.decodeIfPresent(String.self, forKey: .grace) ?? ""
+        self.maxRun = try container.decodeIfPresent(String.self, forKey: .maxRun) ?? ""
+        self.keepRuns = try container.decodeIfPresent(Int.self, forKey: .keepRuns)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        if !self.name.isEmpty {
+            try container.encode(self.name, forKey: .name)
+        }
+        if !self.cron.isEmpty {
+            try container.encode(self.cron, forKey: .cron)
+        }
+        if !self.timezone.isEmpty {
+            try container.encode(self.timezone, forKey: .timezone)
+        }
+        if !self.session.isEmpty {
+            try container.encode(self.session, forKey: .session)
+        }
+        if !self.model.isEmpty {
+            try container.encode(self.model, forKey: .model)
+        }
+        if !self.effort.isEmpty {
+            try container.encode(self.effort, forKey: .effort)
+        }
+        if !self.cwd.isEmpty {
+            try container.encode(self.cwd, forKey: .cwd)
+        }
+        if !self.prompt.isEmpty {
+            try container.encode(self.prompt, forKey: .prompt)
+        }
+        if !self.sandbox.isEmpty {
+            try container.encode(self.sandbox, forKey: .sandbox)
+        }
+        if !self.grace.isEmpty {
+            try container.encode(self.grace, forKey: .grace)
+        }
+        if !self.maxRun.isEmpty {
+            try container.encode(self.maxRun, forKey: .maxRun)
+        }
+        try container.encodeIfPresent(self.keepRuns, forKey: .keepRuns)
+        try container.encodeIfPresent(self.enabled, forKey: .enabled)
+    }
+}
+
+public struct ScheduleJobView: Codable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var enabled: Bool
+    public var cron: String
+    public var timezone: String
+    public var session: String
+    public var model: String
+    public var effort: String
+    public var cwd: String
+    public var prompt: String
+    public var sandbox: String
+    public var grace: String
+    public var maxRun: String
+    public var keepRuns: Int
+    public var createdBy: String
+    public var createdAt: String
+    public var nextOccurrences: [String]
+    public var targetSession: String
+    public var failStreak: Int
+    public var pausedBy: String
+    public var activeRun: ScheduleRun?
+    public var lastRun: ScheduleRun?
+    public var pending: SchedulePending?
+    public var lastNotice: ScheduleNotice?
+
+    public init(
+        id: String = "",
+        name: String = "",
+        enabled: Bool = false,
+        cron: String = "",
+        timezone: String = "",
+        session: String = "",
+        model: String = "",
+        effort: String = "",
+        cwd: String = "",
+        prompt: String = "",
+        sandbox: String = "",
+        grace: String = "",
+        maxRun: String = "",
+        keepRuns: Int = 0,
+        createdBy: String = "",
+        createdAt: String = "",
+        nextOccurrences: [String] = [],
+        targetSession: String = "",
+        failStreak: Int = 0,
+        pausedBy: String = "",
+        activeRun: ScheduleRun? = nil,
+        lastRun: ScheduleRun? = nil,
+        pending: SchedulePending? = nil,
+        lastNotice: ScheduleNotice? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.cron = cron
+        self.timezone = timezone
+        self.session = session
+        self.model = model
+        self.effort = effort
+        self.cwd = cwd
+        self.prompt = prompt
+        self.sandbox = sandbox
+        self.grace = grace
+        self.maxRun = maxRun
+        self.keepRuns = keepRuns
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+        self.nextOccurrences = nextOccurrences
+        self.targetSession = targetSession
+        self.failStreak = failStreak
+        self.pausedBy = pausedBy
+        self.activeRun = activeRun
+        self.lastRun = lastRun
+        self.pending = pending
+        self.lastNotice = lastNotice
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case enabled
+        case cron
+        case timezone
+        case session
+        case model
+        case effort
+        case cwd
+        case prompt
+        case sandbox
+        case grace
+        case maxRun
+        case keepRuns
+        case createdBy
+        case createdAt
+        case nextOccurrences
+        case targetSession
+        case failStreak
+        case pausedBy
+        case activeRun
+        case lastRun
+        case pending
+        case lastNotice
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleJobView()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.cron = try container.decodeIfPresent(String.self, forKey: .cron) ?? ""
+        self.timezone = try container.decodeIfPresent(String.self, forKey: .timezone) ?? ""
+        self.session = try container.decodeIfPresent(String.self, forKey: .session) ?? ""
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        self.effort = try container.decodeIfPresent(String.self, forKey: .effort) ?? ""
+        self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
+        self.prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        self.sandbox = try container.decodeIfPresent(String.self, forKey: .sandbox) ?? ""
+        self.grace = try container.decodeIfPresent(String.self, forKey: .grace) ?? ""
+        self.maxRun = try container.decodeIfPresent(String.self, forKey: .maxRun) ?? ""
+        self.keepRuns = try container.decodeIfPresent(Int.self, forKey: .keepRuns) ?? 0
+        self.createdBy = try container.decodeIfPresent(String.self, forKey: .createdBy) ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.nextOccurrences = try container.decodeIfPresent([String].self, forKey: .nextOccurrences) ?? []
+        self.targetSession = try container.decodeIfPresent(String.self, forKey: .targetSession) ?? ""
+        self.failStreak = try container.decodeIfPresent(Int.self, forKey: .failStreak) ?? 0
+        self.pausedBy = try container.decodeIfPresent(String.self, forKey: .pausedBy) ?? ""
+        self.activeRun = try container.decodeIfPresent(ScheduleRun.self, forKey: .activeRun)
+        self.lastRun = try container.decodeIfPresent(ScheduleRun.self, forKey: .lastRun)
+        self.pending = try container.decodeIfPresent(SchedulePending.self, forKey: .pending)
+        self.lastNotice = try container.decodeIfPresent(ScheduleNotice.self, forKey: .lastNotice)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.id, forKey: .id)
+        try container.encode(self.name, forKey: .name)
+        try container.encode(self.enabled, forKey: .enabled)
+        try container.encode(self.cron, forKey: .cron)
+        try container.encode(self.timezone, forKey: .timezone)
+        try container.encode(self.session, forKey: .session)
+        if !self.model.isEmpty {
+            try container.encode(self.model, forKey: .model)
+        }
+        if !self.effort.isEmpty {
+            try container.encode(self.effort, forKey: .effort)
+        }
+        if !self.cwd.isEmpty {
+            try container.encode(self.cwd, forKey: .cwd)
+        }
+        try container.encode(self.prompt, forKey: .prompt)
+        if !self.sandbox.isEmpty {
+            try container.encode(self.sandbox, forKey: .sandbox)
+        }
+        try container.encode(self.grace, forKey: .grace)
+        try container.encode(self.maxRun, forKey: .maxRun)
+        try container.encode(self.keepRuns, forKey: .keepRuns)
+        try container.encode(self.createdBy, forKey: .createdBy)
+        if !self.createdAt.isEmpty {
+            try container.encode(self.createdAt, forKey: .createdAt)
+        }
+        if !self.nextOccurrences.isEmpty {
+            try container.encode(self.nextOccurrences, forKey: .nextOccurrences)
+        }
+        if !self.targetSession.isEmpty {
+            try container.encode(self.targetSession, forKey: .targetSession)
+        }
+        if self.failStreak != 0 {
+            try container.encode(self.failStreak, forKey: .failStreak)
+        }
+        if !self.pausedBy.isEmpty {
+            try container.encode(self.pausedBy, forKey: .pausedBy)
+        }
+        try container.encodeIfPresent(self.activeRun, forKey: .activeRun)
+        try container.encodeIfPresent(self.lastRun, forKey: .lastRun)
+        try container.encodeIfPresent(self.pending, forKey: .pending)
+        try container.encodeIfPresent(self.lastNotice, forKey: .lastNotice)
+    }
+}
+
+public struct ScheduleListResponse: Codable, Hashable, Sendable {
+    public var jobs: [ScheduleJobView]
+    public var warnings: [String]
+    public var schedulesDir: String
+
+    public init(
+        jobs: [ScheduleJobView] = [],
+        warnings: [String] = [],
+        schedulesDir: String = ""
+    ) {
+        self.jobs = jobs
+        self.warnings = warnings
+        self.schedulesDir = schedulesDir
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case jobs
+        case warnings
+        case schedulesDir
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleListResponse()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.jobs = try container.decodeIfPresent([ScheduleJobView].self, forKey: .jobs) ?? []
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.schedulesDir = try container.decodeIfPresent(String.self, forKey: .schedulesDir) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.jobs, forKey: .jobs)
+        if !self.warnings.isEmpty {
+            try container.encode(self.warnings, forKey: .warnings)
+        }
+        if !self.schedulesDir.isEmpty {
+            try container.encode(self.schedulesDir, forKey: .schedulesDir)
+        }
+    }
+}
+
+public struct ScheduleNotice: Codable, Hashable, Sendable {
+    public var kind: String
+    public var slot: String
+    public var at: String
+    public var reason: String
+    public var runId: String
+    public var ref: String
+    public var turnId: String
+    public var error: String
+
+    public init(
+        kind: String = "",
+        slot: String = "",
+        at: String = "",
+        reason: String = "",
+        runId: String = "",
+        ref: String = "",
+        turnId: String = "",
+        error: String = ""
+    ) {
+        self.kind = kind
+        self.slot = slot
+        self.at = at
+        self.reason = reason
+        self.runId = runId
+        self.ref = ref
+        self.turnId = turnId
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case slot
+        case at
+        case reason
+        case runId
+        case ref
+        case turnId
+        case error
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleNotice()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.slot = try container.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        self.at = try container.decodeIfPresent(String.self, forKey: .at) ?? ""
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.runId = try container.decodeIfPresent(String.self, forKey: .runId) ?? ""
+        self.ref = try container.decodeIfPresent(String.self, forKey: .ref) ?? ""
+        self.turnId = try container.decodeIfPresent(String.self, forKey: .turnId) ?? ""
+        self.error = try container.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.kind, forKey: .kind)
+        if !self.slot.isEmpty {
+            try container.encode(self.slot, forKey: .slot)
+        }
+        if !self.at.isEmpty {
+            try container.encode(self.at, forKey: .at)
+        }
+        if !self.reason.isEmpty {
+            try container.encode(self.reason, forKey: .reason)
+        }
+        if !self.runId.isEmpty {
+            try container.encode(self.runId, forKey: .runId)
+        }
+        if !self.ref.isEmpty {
+            try container.encode(self.ref, forKey: .ref)
+        }
+        if !self.turnId.isEmpty {
+            try container.encode(self.turnId, forKey: .turnId)
+        }
+        if !self.error.isEmpty {
+            try container.encode(self.error, forKey: .error)
+        }
+    }
+}
+
+public struct SchedulePending: Codable, Hashable, Sendable {
+    public var runId: String
+    public var slot: String
+    public var reason: String
+    public var startedAt: String
+    public var error: String
+
+    public init(
+        runId: String = "",
+        slot: String = "",
+        reason: String = "",
+        startedAt: String = "",
+        error: String = ""
+    ) {
+        self.runId = runId
+        self.slot = slot
+        self.reason = reason
+        self.startedAt = startedAt
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runId
+        case slot
+        case reason
+        case startedAt
+        case error
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = SchedulePending()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.runId = try container.decodeIfPresent(String.self, forKey: .runId) ?? ""
+        self.slot = try container.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
+        self.error = try container.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.runId, forKey: .runId)
+        if !self.slot.isEmpty {
+            try container.encode(self.slot, forKey: .slot)
+        }
+        if !self.reason.isEmpty {
+            try container.encode(self.reason, forKey: .reason)
+        }
+        if !self.startedAt.isEmpty {
+            try container.encode(self.startedAt, forKey: .startedAt)
+        }
+        if !self.error.isEmpty {
+            try container.encode(self.error, forKey: .error)
+        }
+    }
+}
+
+public struct ScheduleRequest: Codable, Hashable, Sendable {
+    public var action: String
+    public var id: String
+    public var job: ScheduleJobInput?
+    public var limit: Int
+    public var offset: Int
+
+    public init(
+        action: String = "",
+        id: String = "",
+        job: ScheduleJobInput? = nil,
+        limit: Int = 0,
+        offset: Int = 0
+    ) {
+        self.action = action
+        self.id = id
+        self.job = job
+        self.limit = limit
+        self.offset = offset
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case action
+        case id
+        case job
+        case limit
+        case offset
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRequest()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try container.decodeIfPresent(String.self, forKey: .action) ?? ""
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.job = try container.decodeIfPresent(ScheduleJobInput.self, forKey: .job)
+        self.limit = try container.decodeIfPresent(Int.self, forKey: .limit) ?? 0
+        self.offset = try container.decodeIfPresent(Int.self, forKey: .offset) ?? 0
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.action, forKey: .action)
+        if !self.id.isEmpty {
+            try container.encode(self.id, forKey: .id)
+        }
+        try container.encodeIfPresent(self.job, forKey: .job)
+        if self.limit != 0 {
+            try container.encode(self.limit, forKey: .limit)
+        }
+        if self.offset != 0 {
+            try container.encode(self.offset, forKey: .offset)
+        }
+    }
+}
+
+public struct ScheduleResponse: Codable, Hashable, Sendable {
+    public var action: String
+    public var list: ScheduleListResponse?
+    public var job: ScheduleJobView?
+    public var run: ScheduleRun?
+    public var runs: ScheduleRunsResponse?
+    public var updated: Bool
+    public var deleted: Bool
+
+    public init(
+        action: String = "",
+        list: ScheduleListResponse? = nil,
+        job: ScheduleJobView? = nil,
+        run: ScheduleRun? = nil,
+        runs: ScheduleRunsResponse? = nil,
+        updated: Bool = false,
+        deleted: Bool = false
+    ) {
+        self.action = action
+        self.list = list
+        self.job = job
+        self.run = run
+        self.runs = runs
+        self.updated = updated
+        self.deleted = deleted
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case action
+        case list
+        case job
+        case run
+        case runs
+        case updated
+        case deleted
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleResponse()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try container.decodeIfPresent(String.self, forKey: .action) ?? ""
+        self.list = try container.decodeIfPresent(ScheduleListResponse.self, forKey: .list)
+        self.job = try container.decodeIfPresent(ScheduleJobView.self, forKey: .job)
+        self.run = try container.decodeIfPresent(ScheduleRun.self, forKey: .run)
+        self.runs = try container.decodeIfPresent(ScheduleRunsResponse.self, forKey: .runs)
+        self.updated = try container.decodeIfPresent(Bool.self, forKey: .updated) ?? false
+        self.deleted = try container.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.action, forKey: .action)
+        try container.encodeIfPresent(self.list, forKey: .list)
+        try container.encodeIfPresent(self.job, forKey: .job)
+        try container.encodeIfPresent(self.run, forKey: .run)
+        try container.encodeIfPresent(self.runs, forKey: .runs)
+        if self.updated {
+            try container.encode(self.updated, forKey: .updated)
+        }
+        if self.deleted {
+            try container.encode(self.deleted, forKey: .deleted)
+        }
+    }
+}
+
+public struct ScheduleRun: Codable, Hashable, Sendable {
+    public var runId: String
+    public var slot: String
+    public var manual: Bool
+    public var status: String
+    public var reason: String
+    public var sessionId: String
+    public var instanceId: String
+    public var ref: String
+    public var turnId: String
+    public var startedAt: String
+    public var endedAt: String
+    public var error: String
+
+    public init(
+        runId: String = "",
+        slot: String = "",
+        manual: Bool = false,
+        status: String = "",
+        reason: String = "",
+        sessionId: String = "",
+        instanceId: String = "",
+        ref: String = "",
+        turnId: String = "",
+        startedAt: String = "",
+        endedAt: String = "",
+        error: String = ""
+    ) {
+        self.runId = runId
+        self.slot = slot
+        self.manual = manual
+        self.status = status
+        self.reason = reason
+        self.sessionId = sessionId
+        self.instanceId = instanceId
+        self.ref = ref
+        self.turnId = turnId
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runId
+        case slot
+        case manual
+        case status
+        case reason
+        case sessionId
+        case instanceId
+        case ref
+        case turnId
+        case startedAt
+        case endedAt
+        case error
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRun()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.runId = try container.decodeIfPresent(String.self, forKey: .runId) ?? ""
+        self.slot = try container.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        self.manual = try container.decodeIfPresent(Bool.self, forKey: .manual) ?? false
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.instanceId = try container.decodeIfPresent(String.self, forKey: .instanceId) ?? ""
+        self.ref = try container.decodeIfPresent(String.self, forKey: .ref) ?? ""
+        self.turnId = try container.decodeIfPresent(String.self, forKey: .turnId) ?? ""
+        self.startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
+        self.endedAt = try container.decodeIfPresent(String.self, forKey: .endedAt) ?? ""
+        self.error = try container.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.runId, forKey: .runId)
+        try container.encode(self.slot, forKey: .slot)
+        if self.manual {
+            try container.encode(self.manual, forKey: .manual)
+        }
+        try container.encode(self.status, forKey: .status)
+        if !self.reason.isEmpty {
+            try container.encode(self.reason, forKey: .reason)
+        }
+        if !self.sessionId.isEmpty {
+            try container.encode(self.sessionId, forKey: .sessionId)
+        }
+        if !self.instanceId.isEmpty {
+            try container.encode(self.instanceId, forKey: .instanceId)
+        }
+        if !self.ref.isEmpty {
+            try container.encode(self.ref, forKey: .ref)
+        }
+        if !self.turnId.isEmpty {
+            try container.encode(self.turnId, forKey: .turnId)
+        }
+        if !self.startedAt.isEmpty {
+            try container.encode(self.startedAt, forKey: .startedAt)
+        }
+        if !self.endedAt.isEmpty {
+            try container.encode(self.endedAt, forKey: .endedAt)
+        }
+        if !self.error.isEmpty {
+            try container.encode(self.error, forKey: .error)
+        }
+    }
+}
+
+public struct ScheduleRunNowParams: Codable, Hashable, Sendable {
+    public var id: String
+
+    public init(
+        id: String = ""
+    ) {
+        self.id = id
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRunNowParams()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.id, forKey: .id)
+    }
+}
+
+public struct ScheduleRunNowResponse: Codable, Hashable, Sendable {
+    public var run: ScheduleRun
+
+    public init(
+        run: ScheduleRun = ScheduleRun()
+    ) {
+        self.run = run
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case run
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRunNowResponse()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.run = try container.decodeIfPresent(ScheduleRun.self, forKey: .run) ?? ScheduleRun()
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.run, forKey: .run)
+    }
+}
+
+public struct ScheduleRunsParams: Codable, Hashable, Sendable {
+    public var id: String
+    public var limit: Int
+    public var offset: Int
+
+    public init(
+        id: String = "",
+        limit: Int = 0,
+        offset: Int = 0
+    ) {
+        self.id = id
+        self.limit = limit
+        self.offset = offset
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case limit
+        case offset
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRunsParams()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.limit = try container.decodeIfPresent(Int.self, forKey: .limit) ?? 0
+        self.offset = try container.decodeIfPresent(Int.self, forKey: .offset) ?? 0
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.id, forKey: .id)
+        if self.limit != 0 {
+            try container.encode(self.limit, forKey: .limit)
+        }
+        if self.offset != 0 {
+            try container.encode(self.offset, forKey: .offset)
+        }
+    }
+}
+
+public struct ScheduleRunsResponse: Codable, Hashable, Sendable {
+    public var runs: [ScheduleRun]
+
+    public init(
+        runs: [ScheduleRun] = []
+    ) {
+        self.runs = runs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runs
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleRunsResponse()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.runs = try container.decodeIfPresent([ScheduleRun].self, forKey: .runs) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.runs, forKey: .runs)
+    }
+}
+
+public struct ScheduleSetEnabledParams: Codable, Hashable, Sendable {
+    public var id: String
+    public var enabled: Bool
+
+    public init(
+        id: String = "",
+        enabled: Bool = false
+    ) {
+        self.id = id
+        self.enabled = enabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case enabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = ScheduleSetEnabledParams()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.id, forKey: .id)
+        try container.encode(self.enabled, forKey: .enabled)
+    }
+}
+
 public struct SearchHit: Codable, Hashable, Sendable {
     /// TranscriptKey and Position name the transcript item the message is, as
     /// a thread read's items carry them, so a client opens the session at it.
@@ -251,18 +1189,23 @@ public struct SearchParams: Codable, Hashable, Sendable {
     /// older hub ignores it and answers as for all; SearchResponse.Scope says
     /// whether it was applied.
     public var scope: String
+    /// SessionKind selects root sessions or includes subagents in all search groups.
+    public var sessionKind: String
 
     public init(
         query: String = "",
-        scope: String = ""
+        scope: String = "",
+        sessionKind: String = ""
     ) {
         self.query = query
         self.scope = scope
+        self.sessionKind = sessionKind
     }
 
     private enum CodingKeys: String, CodingKey {
         case query
         case scope
+        case sessionKind
     }
 
     public init(from decoder: any Decoder) throws {
@@ -273,6 +1216,7 @@ public struct SearchParams: Codable, Hashable, Sendable {
         let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
         self.query = try container.decodeIfPresent(String.self, forKey: .query) ?? ""
         self.scope = try container.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        self.sessionKind = try container.decodeIfPresent(String.self, forKey: .sessionKind) ?? ""
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -282,6 +1226,9 @@ public struct SearchParams: Codable, Hashable, Sendable {
         }
         if !self.scope.isEmpty {
             try container.encode(self.scope, forKey: .scope)
+        }
+        if !self.sessionKind.isEmpty {
+            try container.encode(self.sessionKind, forKey: .sessionKind)
         }
     }
 }
@@ -296,17 +1243,21 @@ public struct SearchResponse: Codable, Hashable, Sendable {
     /// Scope is the scope the answer applied. An older hub leaves it out, so a
     /// client knows it offers no Archived scope and no message hits.
     public var scope: String
+    /// SessionKind echoes the explicit lineage scope applied before limiting results.
+    public var sessionKind: String
 
     public init(
         live: [SearchResult] = [],
         past: [SearchResult] = [],
         inSessions: [SearchResult] = [],
-        scope: String = ""
+        scope: String = "",
+        sessionKind: String = ""
     ) {
         self.live = live
         self.past = past
         self.inSessions = inSessions
         self.scope = scope
+        self.sessionKind = sessionKind
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -314,6 +1265,7 @@ public struct SearchResponse: Codable, Hashable, Sendable {
         case past
         case inSessions
         case scope
+        case sessionKind
     }
 
     public init(from decoder: any Decoder) throws {
@@ -326,6 +1278,7 @@ public struct SearchResponse: Codable, Hashable, Sendable {
         self.past = try container.decodeIfPresent([SearchResult].self, forKey: .past) ?? []
         self.inSessions = try container.decodeIfPresent([SearchResult].self, forKey: .inSessions) ?? []
         self.scope = try container.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        self.sessionKind = try container.decodeIfPresent(String.self, forKey: .sessionKind) ?? ""
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -337,6 +1290,9 @@ public struct SearchResponse: Codable, Hashable, Sendable {
         }
         if !self.scope.isEmpty {
             try container.encode(self.scope, forKey: .scope)
+        }
+        if !self.sessionKind.isEmpty {
+            try container.encode(self.sessionKind, forKey: .sessionKind)
         }
     }
 }
@@ -364,6 +1320,8 @@ public struct SearchResult: Codable, Hashable, Sendable {
     /// decision, its project's, or two weeks without activity (S14). Absent
     /// when it is not, and from an older hub.
     public var archived: Bool
+    /// IsSubagent identifies a child even when its top-level ancestor cannot be resolved.
+    public var isSubagent: Bool
     /// Hits are the session's newest messages that match the search, newest
     /// first, and HitCount how many match in all. Only an InSessions result
     /// carries them (S14).
@@ -372,9 +1330,7 @@ public struct SearchResult: Codable, Hashable, Sendable {
     /// TopLevel names the top-level session this hit groups under when the
     /// hit is a subagent session: its first non-subagent ancestor, then
     /// through fork supersessions to the row the navigation tree would show.
-    /// Present only on a Past result whose session is a subagent and whose
-    /// ancestry resolves; absent from an older hub and from every Live
-    /// result, and ignored by clients that do not group.
+    /// Present when a child’s ancestry resolves in a scoped search or in the Past group.
     public var topLevel: SearchTopLevel?
 
     public init(
@@ -388,6 +1344,7 @@ public struct SearchResult: Codable, Hashable, Sendable {
         approvalPending: Bool = false,
         awaitingAnswer: Bool = false,
         archived: Bool = false,
+        isSubagent: Bool = false,
         hits: [SearchHit] = [],
         hitCount: Int = 0,
         topLevel: SearchTopLevel? = nil
@@ -402,6 +1359,7 @@ public struct SearchResult: Codable, Hashable, Sendable {
         self.approvalPending = approvalPending
         self.awaitingAnswer = awaitingAnswer
         self.archived = archived
+        self.isSubagent = isSubagent
         self.hits = hits
         self.hitCount = hitCount
         self.topLevel = topLevel
@@ -418,6 +1376,7 @@ public struct SearchResult: Codable, Hashable, Sendable {
         case approvalPending
         case awaitingAnswer
         case archived
+        case isSubagent
         case hits
         case hitCount
         case topLevel
@@ -439,6 +1398,7 @@ public struct SearchResult: Codable, Hashable, Sendable {
         self.approvalPending = try container.decodeIfPresent(Bool.self, forKey: .approvalPending) ?? false
         self.awaitingAnswer = try container.decodeIfPresent(Bool.self, forKey: .awaitingAnswer) ?? false
         self.archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        self.isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
         self.hits = try container.decodeIfPresent([SearchHit].self, forKey: .hits) ?? []
         self.hitCount = try container.decodeIfPresent(Int.self, forKey: .hitCount) ?? 0
         self.topLevel = try container.decodeIfPresent(SearchTopLevel.self, forKey: .topLevel)
@@ -463,6 +1423,9 @@ public struct SearchResult: Codable, Hashable, Sendable {
         }
         if self.archived {
             try container.encode(self.archived, forKey: .archived)
+        }
+        if self.isSubagent {
+            try container.encode(self.isSubagent, forKey: .isSubagent)
         }
         if !self.hits.isEmpty {
             try container.encode(self.hits, forKey: .hits)
@@ -1293,6 +2256,9 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
     public var delegates: SessionActivityCounts
     public var jobs: SessionActivityCounts
     public var watches: SessionActivityCounts
+    /// ActiveDelegatePrefix counts scoped rows, newest first, through the
+    /// oldest active run. Zero means all settled; absent means unknown.
+    public var activeDelegatePrefix: Int?
 
     public init(
         issues: [SessionActivityIssue] = [],
@@ -1301,7 +2267,8 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
         scope: SessionActivityScope = SessionActivityScope(rawValue: ""),
         delegates: SessionActivityCounts = SessionActivityCounts(),
         jobs: SessionActivityCounts = SessionActivityCounts(),
-        watches: SessionActivityCounts = SessionActivityCounts()
+        watches: SessionActivityCounts = SessionActivityCounts(),
+        activeDelegatePrefix: Int? = nil
     ) {
         self.issues = issues
         self.refreshPending = refreshPending
@@ -1310,6 +2277,7 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
         self.delegates = delegates
         self.jobs = jobs
         self.watches = watches
+        self.activeDelegatePrefix = activeDelegatePrefix
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1320,6 +2288,7 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
         case delegates
         case jobs
         case watches
+        case activeDelegatePrefix
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1335,6 +2304,7 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
         self.delegates = try container.decodeIfPresent(SessionActivityCounts.self, forKey: .delegates) ?? SessionActivityCounts()
         self.jobs = try container.decodeIfPresent(SessionActivityCounts.self, forKey: .jobs) ?? SessionActivityCounts()
         self.watches = try container.decodeIfPresent(SessionActivityCounts.self, forKey: .watches) ?? SessionActivityCounts()
+        self.activeDelegatePrefix = try container.decodeIfPresent(Int.self, forKey: .activeDelegatePrefix)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -1350,6 +2320,7 @@ public struct SessionActivitySummary: Codable, Hashable, Sendable {
         try container.encode(self.delegates, forKey: .delegates)
         try container.encode(self.jobs, forKey: .jobs)
         try container.encode(self.watches, forKey: .watches)
+        try container.encodeIfPresent(self.activeDelegatePrefix, forKey: .activeDelegatePrefix)
     }
 }
 
@@ -2121,15 +3092,23 @@ public struct SessionDelegatesResponse: Codable, Hashable, Sendable {
 
 public struct SessionDeleteParams: Codable, Hashable, Sendable {
     public var ref: String
+    /// IncludeChildren expands the delete to an ended ACP root's delegated child
+    /// transcripts after its tree-delete confirmation. Omitted, the delete
+    /// removes only the named session, so a ref-only caller such as Manager's
+    /// session_control delete never removes saved children.
+    public var includeChildren: Bool
 
     public init(
-        ref: String = ""
+        ref: String = "",
+        includeChildren: Bool = false
     ) {
         self.ref = ref
+        self.includeChildren = includeChildren
     }
 
     private enum CodingKeys: String, CodingKey {
         case ref
+        case includeChildren
     }
 
     public init(from decoder: any Decoder) throws {
@@ -2139,11 +3118,15 @@ public struct SessionDeleteParams: Codable, Hashable, Sendable {
         }
         let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
         self.ref = try container.decodeIfPresent(String.self, forKey: .ref) ?? ""
+        self.includeChildren = try container.decodeIfPresent(Bool.self, forKey: .includeChildren) ?? false
     }
 
     public func encode(to encoder: any Encoder) throws {
         var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(self.ref, forKey: .ref)
+        if self.includeChildren {
+            try container.encode(self.includeChildren, forKey: .includeChildren)
+        }
     }
 }
 
@@ -2907,6 +3890,7 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
     public var steer: TurnSteerParams?
     public var control: SessionControlRequest?
     public var stop: SessionStopRequest?
+    public var schedule: ScheduleRequest?
 
     public init(
         discover: ThreadListParams? = nil,
@@ -2923,7 +3907,8 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
         queue: TurnQueueParams? = nil,
         steer: TurnSteerParams? = nil,
         control: SessionControlRequest? = nil,
-        stop: SessionStopRequest? = nil
+        stop: SessionStopRequest? = nil,
+        schedule: ScheduleRequest? = nil
     ) {
         self.discover = discover
         self.read = read
@@ -2940,6 +3925,7 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
         self.steer = steer
         self.control = control
         self.stop = stop
+        self.schedule = schedule
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2958,6 +3944,7 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
         case steer
         case control
         case stop
+        case schedule
     }
 
     public init(from decoder: any Decoder) throws {
@@ -2981,6 +3968,7 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
         self.steer = try container.decodeIfPresent(TurnSteerParams.self, forKey: .steer)
         self.control = try container.decodeIfPresent(SessionControlRequest.self, forKey: .control)
         self.stop = try container.decodeIfPresent(SessionStopRequest.self, forKey: .stop)
+        self.schedule = try container.decodeIfPresent(ScheduleRequest.self, forKey: .schedule)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -3000,6 +3988,7 @@ public struct SessionOperationRequest: Codable, Hashable, Sendable {
         try container.encodeIfPresent(self.steer, forKey: .steer)
         try container.encodeIfPresent(self.control, forKey: .control)
         try container.encodeIfPresent(self.stop, forKey: .stop)
+        try container.encodeIfPresent(self.schedule, forKey: .schedule)
     }
 }
 
@@ -3020,6 +4009,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
     public var steer: TurnSteerResponse?
     public var control: SessionControlResponse?
     public var stop: SessionStopResponse?
+    public var schedule: ScheduleResponse?
     public var followUps: [SessionStatusFollowUp]
 
     public init(
@@ -3039,6 +4029,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
         steer: TurnSteerResponse? = nil,
         control: SessionControlResponse? = nil,
         stop: SessionStopResponse? = nil,
+        schedule: ScheduleResponse? = nil,
         followUps: [SessionStatusFollowUp] = []
     ) {
         self.actor = actor
@@ -3057,6 +4048,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
         self.steer = steer
         self.control = control
         self.stop = stop
+        self.schedule = schedule
         self.followUps = followUps
     }
 
@@ -3077,6 +4069,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
         case steer
         case control
         case stop
+        case schedule
         case followUps
     }
 
@@ -3102,6 +4095,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
         self.steer = try container.decodeIfPresent(TurnSteerResponse.self, forKey: .steer)
         self.control = try container.decodeIfPresent(SessionControlResponse.self, forKey: .control)
         self.stop = try container.decodeIfPresent(SessionStopResponse.self, forKey: .stop)
+        self.schedule = try container.decodeIfPresent(ScheduleResponse.self, forKey: .schedule)
         self.followUps = try container.decodeIfPresent([SessionStatusFollowUp].self, forKey: .followUps) ?? []
     }
 
@@ -3123,6 +4117,7 @@ public struct SessionOperationResponse: Codable, Hashable, Sendable {
         try container.encodeIfPresent(self.steer, forKey: .steer)
         try container.encodeIfPresent(self.control, forKey: .control)
         try container.encodeIfPresent(self.stop, forKey: .stop)
+        try container.encodeIfPresent(self.schedule, forKey: .schedule)
         if !self.followUps.isEmpty {
             try container.encode(self.followUps, forKey: .followUps)
         }

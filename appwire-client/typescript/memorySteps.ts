@@ -3,6 +3,7 @@ import type { ItemModel } from "./model";
 import {
   BINARY_PAYLOAD_HEADER,
   diffResultText,
+  outlineTargetOf,
   quotedSearchPattern,
   readLineRange,
   type StepWords,
@@ -13,7 +14,7 @@ import {
 import { parseArgs, str } from "./toolCallText";
 
 /** The parts of a memory step its words read. */
-export type MemoryStep = Pick<ItemModel, "argumentsJSON" | "output">;
+export type MemoryStep = Pick<ItemModel, "argumentsJSON" | "output" | "outlineMeta" | "toolName">;
 
 // "session" stays so transcripts from earlier builds keep their scope label.
 const MEMORY_SCOPES = new Set(["personal", "project", "session"]);
@@ -36,11 +37,12 @@ export function memoryFileTarget(args: Record<string, unknown>): string | undefi
   return scope ? `${scope}/${path}` : path;
 }
 
-// The page a memory_write step saved, as Markdown: its body under its when
+// The page a memory_write step saved, as Markdown: its content under its when
 // line, the recall trigger that tells which index line the page gets. Empty
-// when the call carried no body.
+// when the call carried no content. Older transcripts carry the page under
+// `body`; display only.
 export function memoryWritePage(args: Record<string, unknown>): string | undefined {
-  const body = str(args, "body");
+  const body = str(args, "content") ?? str(args, "body");
   if (!body) return undefined;
   const when = str(args, "when");
   return when ? `**When:** ${when}\n\n${body}` : body;
@@ -78,7 +80,7 @@ export function memoryEditWords(step: MemoryStep): StepWords {
 
 export function memoryReadWords(step: MemoryStep): StepWords {
   const args = memoryArgs(step);
-  const target = memoryFileTarget(args);
+  const target = memoryFileTarget(args) ?? (step.argumentsJSON ? undefined : outlineTargetOf(step));
   if (!target) return { verb: "Read memory" };
   // A binary read's output is only the "[image: ...]" / "[document: ...]"
   // header - one metadata line, not page content - so the summary omits the

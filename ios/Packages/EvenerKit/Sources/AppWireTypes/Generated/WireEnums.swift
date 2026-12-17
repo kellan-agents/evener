@@ -341,6 +341,11 @@ public struct ErrorInfo: RawRepresentable, Codable, Hashable, Sendable {
     /// passing, or a corrupt row whose own capture timestamp postdates the
     /// durable wall-clock mark (deploy pipeline 08b §§3, 6 step 4, 11).
     public static let tokenExpired: ErrorInfo = ErrorInfo(rawValue: "token-expired")
+    /// ErrorTargetBusy marks a RequireIdle turn/start refusal when the target
+    /// session already holds an active turn, draining interrupt, pending ask,
+    /// awaiting answer, escalation, ACP permission, resting queue, or parked
+    /// steering/whiteboard mutation. Shares CodeConflict with other conflicts.
+    public static let targetBusy: ErrorInfo = ErrorInfo(rawValue: "targetBusy")
     /// ErrorConflictingOperationID marks a client operation ID already used up
     /// by a current-generation record of a different host or kind, or by a
     /// current-generation `host-removed` record (deploy pipeline 08b §§4, 11).
@@ -451,6 +456,7 @@ public struct ErrorInfo: RawRepresentable, Codable, Hashable, Sendable {
         .tokenMismatched,
         .tokenSuperseded,
         .tokenExpired,
+        .targetBusy,
         .conflictingOperationId,
         .conflictingMutationId,
         .hostDetached,
@@ -1505,6 +1511,11 @@ public struct ThreadItemEventKind: RawRepresentable, Codable, Hashable, Sendable
     /// transcript renders for a turn that failed terminally. It lets clients
     /// find the failure by type rather than by reading the item's prose.
     public static let error: ThreadItemEventKind = ThreadItemEventKind(rawValue: "error")
+    /// ThreadItemEventKindTurnUncertain marks the systemMessage item that
+    /// carries the explanation a settled turn recorded for an unconfirmed
+    /// outcome: the harness stopped before its reply, so the row is the one
+    /// account of why the work may or may not have happened.
+    public static let turnUncertain: ThreadItemEventKind = ThreadItemEventKind(rawValue: "turn_uncertain")
     /// ThreadItemEventKindEnvironment marks the systemMessage item a reloaded
     /// transcript renders for a schema.TurnEnvironment turn: the harness's
     /// diff-rendered cwd/git-branch/pressure block, not a settings-governed
@@ -1560,6 +1571,7 @@ public struct ThreadItemEventKind: RawRepresentable, Codable, Hashable, Sendable
         .toolRepair,
         .modelSwitch,
         .error,
+        .turnUncertain,
         .environment,
         .notesContext,
         .warning,

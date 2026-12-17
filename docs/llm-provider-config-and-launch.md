@@ -22,6 +22,31 @@ Companion docs:
 | Providers config | `<config-root>/providers.toml` | TOML | instance descriptors: `base`, transport, protocol, surface, caps, and optional `headers`/`credential_headers`/model overrides (see [`llm-providers.md`](llm-providers.md#providerstoml)) |
 | Process environment | n/a | env vars | fallback / base URLs / tuning |
 
+### Instance availability
+
+Set `disabled = true` in `[providers.<name>]` to leave an instance out of default
+selection and ordinary launch discovery without deleting its endpoint,
+credentials, model inventory, or per-model settings. Omitting the field leaves it
+enabled. Explicit `instance/model` resolution still works, so a saved session can
+resume after its instance is switched off at the hub.
+
+Availability filtering reads a secondary ref's provider prefix unless the
+primary instance serves the whole ref as a model id: an OpenRouter full ID such
+as `anthropic/claude-opus-5` stays on OpenRouter when a separate `anthropic`
+instance is disabled or excluded for the draft. A ref whose prefix names an
+excluded instance and that the primary instance does not serve is still
+filtered. An inherited `fast_cheap_model` that uses this exception is qualified
+to the primary instance (`openrouter/anthropic/claude-opus-5`) so auxiliary
+calls route through it; genuine cross-instance refs keep their provider.
+
+Settings → Providers & credentials writes that flag through the instance's
+availability switch. New Session → Advanced → Instances for this session applies
+draft-only overrides in either direction and never rewrites `providers.toml`.
+Launch-check retains usable hub-off rows with `instanceDisabled`; ordinary
+`model/list` responses filter them, while the spawn draft requests the complete
+catalog with `includeDisabled` and applies its own selections. A custom endpoint
+appears in instance metadata, but the provider's canonical default URL does not.
+
 The **hub process never runs a model**. To validate or list models it spawns
 `evener launch-check` as a short-lived subprocess; to run a session it spawns
 the `evener serve` daemon.

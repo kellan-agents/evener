@@ -12,12 +12,13 @@ import { credentialsStore, retryHostRead, useCredentialsStore, useHostInstances 
  * spawn form describes the machine it is about to launch on. The controller's
  * rows stay the package store's (stores/credentials.ts's own store); a remote
  * host's land in its partition, so neither load can move the other. */
-export function useProviderSetup(host: string = LOCAL_HOST) {
+export function useProviderSetup(host: string = LOCAL_HOST, enabled = true) {
   const { client, state: connection } = useConnectionStore();
   const localState = useCredentialsStore();
-  const hostState = useHostInstances(host);
+  // The local partition is passive; only a remote partition starts a read.
+  const hostState = useHostInstances(enabled ? host : LOCAL_HOST);
   const targetIsLocal = isLocalHost(host);
-  const { instances, loading, error, writesRefused } = targetIsLocal ? localState : hostState;
+  const { instances, availableProviders, loading, error, writesRefused } = targetIsLocal ? localState : hostState;
   const load = useCallback(() => {
     // The controller's own listing is the package store's read.
     return credentialsStore.getState().fetch();
@@ -39,7 +40,7 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
   useEffect(() => {
     let cancelled = false;
     setCheckedClient(null);
-    if (client && connection === "ready") {
+    if (enabled && client && connection === "ready") {
       // A remote host's listing is read by useHostInstances (the one place that
       // knows the registry revision); the controller's own listing is still read
       // here. `checkedClient` marks the same moment either way - the effect
@@ -54,7 +55,7 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
     return () => {
       cancelled = true;
     };
-  }, [client, connection, load, targetIsLocal]);
+  }, [enabled, client, connection, load, targetIsLocal]);
 
   const configured = instances.some(
     (instance) =>
@@ -74,6 +75,7 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
     let cancelled = false;
     setKeyless(null);
     if (
+      enabled &&
       client &&
       connection === "ready" &&
       checkedClient === client &&
@@ -82,7 +84,7 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
       !configured &&
       implicitKeyless
     ) {
-      void hostRequest(client, host, "model/list", {}).then(
+      void hostRequest(client, host, "model/list", { includeDisabled: true }).then(
         (response) => {
           if (cancelled) return;
           const available = (response.data ?? []).some((model) =>
@@ -100,7 +102,7 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
     return () => {
       cancelled = true;
     };
-  }, [client, connection, host, checkedClient, loading, error, configured, implicitKeyless, instances]);
+  }, [enabled, client, connection, host, checkedClient, loading, error, configured, implicitKeyless, instances]);
   const listingReady = targetIsLocal
     ? localState.listingEstablished && !localState.listingFromPreviousConnection
     : hostState.read;
@@ -113,7 +115,8 @@ export function useProviderSetup(host: string = LOCAL_HOST) {
     keyless,
     instances,
   });
-  return { status, instances, retry };
+  const instancesPending = Boolean(client) && connection === "ready" && loading;
+  return { status, instances, availableProviders, retry, instancesPending, writesRefused };
 }
 
 type ProviderSetupStatus = "loading" | "error" | "ready" | "missing";

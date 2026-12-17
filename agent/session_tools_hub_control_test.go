@@ -88,12 +88,41 @@ func TestManagerControlSchemaHasEveryBehaviorAction(t *testing.T) {
 	}
 }
 
+// TestManagerDeleteSchemaStaysRefOnly pins that Manager's session_control
+// delete cannot expand to an ACP tree: the tool advertises no includeChildren
+// argument, and the closed schema rejects one.
+func TestManagerDeleteSchemaStaysRefOnly(t *testing.T) {
+	branches, ok := managerControlSchema()["oneOf"].([]any)
+	if !ok {
+		t.Fatal("Manager control schema has no action union")
+	}
+	for _, branch := range branches {
+		properties, ok := branch.(map[string]any)["properties"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if properties["action"].(map[string]any)["const"] != "delete" {
+			continue
+		}
+		arguments := properties["arguments"].(map[string]any)
+		fields := arguments["properties"].(map[string]any)
+		if _, advertised := fields["includeChildren"]; advertised {
+			t.Fatal("Manager delete advertises tree expansion")
+		}
+		if required, _ := arguments["required"].([]string); !reflect.DeepEqual(required, []string{"ref"}) {
+			t.Fatalf("Manager delete required fields = %v, want ref only", required)
+		}
+		return
+	}
+	t.Fatal("Manager control schema has no delete branch")
+}
+
 func TestManagerStopModesTypedScopes(t *testing.T) {
-	base := map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"target": map[string]any{"type": "string"}, "include_children": map[string]any{"type": "boolean"}}, "required": []string{"target"}}
+	base := map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"job_id": map[string]any{"type": "string"}, "include_children": map[string]any{"type": "boolean"}}, "required": []string{"job_id"}}
 	schema := managerStopSchema(base)
 	props := schema["properties"].(map[string]any)
-	if _, ordinary := props["target"]; !ordinary {
-		t.Fatal("ordinary recursive job_stop target disappeared")
+	if _, ordinary := props["job_id"]; !ordinary {
+		t.Fatal("ordinary recursive job_stop job_id disappeared")
 	}
 	branches := props["hub"].(map[string]any)["oneOf"].([]any)
 	if len(branches) != 6 {

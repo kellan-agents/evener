@@ -10,9 +10,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -183,6 +183,8 @@ type record struct {
 	userVars   map[string]string
 	layers     []capLayer
 	notes      []string
+	// implicitShadow is a control-only override of a curated implicit provider.
+	implicitShadow bool
 
 	ownBaseURL   string   // a literal base_url set by the config layer (endpoint stop, spec §10)
 	ownAPIKeyEnv []string // api_key_env set by the config layer (survives the endpoint stop)
@@ -211,18 +213,23 @@ func defaultOptions() *options {
 	return &options{env: os.LookupEnv, log: componentlog.New("registry")}
 }
 
+// errNoConfigHome reports that neither XDG_CONFIG_HOME nor a home directory
+// is available, so there is no honest place for the user config root.
+var errNoConfigHome = errors.New("no config home: neither XDG_CONFIG_HOME nor a home directory is available")
+
 // defaultConfigRoot resolves the registry's config root from its injected
 // environment function so tests do not depend on the process environment.
+// An unset or empty HOME leaves the root unavailable rather than resolving
+// it against the process working directory.
 func defaultConfigRoot(env func(string) (string, bool)) string {
-	xdg, ok := env("XDG_CONFIG_HOME")
-	if !ok {
-		xdg = ""
-	}
-	home, _ := env("HOME")
-	if home == "" {
-		home = "."
-	}
-	return userdirs.ConfigRoot(xdg, func() (string, error) { return home, nil })
+	xdg, _ := env("XDG_CONFIG_HOME")
+	return userdirs.ConfigRoot(xdg, func() (string, error) {
+		home, ok := env("HOME")
+		if !ok || home == "" {
+			return "", errNoConfigHome
+		}
+		return home, nil
+	})
 }
 
 // defaultStateRoot resolves the registry's state root from its injected
@@ -264,11 +271,11 @@ func Load(opts ...Option) (*Registry, error) {
 	var upstream []Provider
 	meta := Meta{}
 	if o.snapshot == nil {
-		catalog, err := loadEmbeddedCatalog()
+		var err error
+		meta, err = embeddedMeta()
 		if err != nil {
 			return nil, err
 		}
-		upstream, meta = catalog.providers, catalog.meta
 	}
 	r.catalogTag, r.catalogMeta = LayerSnapshot, meta
 	if !o.noCache {
@@ -283,12 +290,20 @@ func Load(opts ...Option) (*Registry, error) {
 			}
 		}
 	}
-	if o.snapshot != nil && r.catalogTag == LayerSnapshot {
+	switch {
+	case upstream != nil:
+	case o.snapshot != nil:
 		var err error
 		upstream, err = FromModelsDev(o.snapshot)
 		if err != nil {
 			return nil, err
 		}
+	default:
+		catalog, err := loadEmbeddedCatalog()
+		if err != nil {
+			return nil, err
+		}
+		upstream = catalog.providers
 	}
 	upstreamByID := make(map[string]Provider, len(upstream))
 	for _, p := range upstream {
@@ -338,7 +353,7 @@ func Load(opts ...Option) (*Registry, error) {
 			ids = append(ids, id)
 		}
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	for _, id := range ids {
 		if _, err := r.curatedRecord(id, upstreamByID, ov, map[string]bool{}); err != nil {
 			return nil, err
@@ -354,7 +369,7 @@ func Load(opts ...Option) (*Registry, error) {
 		for name := range user.Providers {
 			names = append(names, name)
 		}
-		sort.Strings(names)
+		slices.Sort(names)
 		for _, name := range names {
 			rec, err := r.instanceRecord(user.Providers[name])
 			if err == nil {
@@ -369,6 +384,7 @@ func Load(opts ...Option) (*Registry, error) {
 			if o.instances != nil {
 				_, rec.injected = o.instances[name]
 			}
+			rec.implicitShadow = r.retainsImplicitShadow(user.Providers[name])
 			r.explicit[name] = rec
 		}
 	}
@@ -381,6 +397,28 @@ func Load(opts ...Option) (*Registry, error) {
 	}
 	r.maybeStartRefresh(o)
 	return r, nil
+}
+
+// retainsImplicitShadow is deliberately narrower than "has a user entry":
+// only availability and model disabled flags preserve the curated implicit
+// lifecycle. Endpoint, credential, and model-fact overrides remain explicit.
+func (r *Registry) retainsImplicitShadow(p Provider) bool {
+	curated, ok := r.curated[p.ID]
+	if !ok || curated.head.Implicit == nil || !*curated.head.Implicit {
+		return false
+	}
+	if p.Base != "" || p.InheritModels != nil || len(p.InheritModelsMatching) > 0 ||
+		p.Implicit != nil || p.Name != "" || p.Doc != "" || p.Protocol != "" || p.Surface != "" || p.Family != "" ||
+		p.APIKey != "" || p.APIKeyEnv != nil || len(p.Headers) > 0 || len(p.CredentialHeaders) > 0 ||
+		p.DefaultModel != "" || p.CheapModel != "" || !reflect.DeepEqual(p.Transport, Transport{}) || !reflect.DeepEqual(p.Caps, Caps{}) {
+		return false
+	}
+	for _, row := range p.Models {
+		if !reflect.DeepEqual(row, Model{ID: row.ID, Disabled: row.Disabled}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Registry) loadUserLayer(o *options) (*Layer, string, error) {
@@ -398,7 +436,11 @@ func (r *Registry) loadUserLayer(o *options) (*Layer, string, error) {
 		case ok:
 			path = v
 		default:
-			path = filepath.Join(defaultConfigRoot(o.env), "providers.toml")
+			root := defaultConfigRoot(o.env)
+			if root == "" {
+				return nil, "user layer: none (no config root)", nil
+			}
+			path = filepath.Join(root, "providers.toml")
 		}
 	}
 	data, err := os.ReadFile(path)
@@ -432,7 +474,7 @@ func sortedKeys[V any](m map[string]V) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 
@@ -505,12 +547,14 @@ func (r *Registry) instanceRecord(p Provider) (*record, error) {
 	return rec, nil
 }
 
-// inherit copies the base record's merged form (spec §4.2). Implicit and
-// Hidden are never inherited; ID stays the record's own.
+// inherit copies the base record's merged form (spec §4.2). Implicit,
+// Hidden, and the instance-local availability choice are never inherited;
+// ID stays the record's own.
 func (rec *record) inherit(base *record) {
 	h := base.head
 	h.ID = rec.name
 	h.Implicit = nil
+	h.Disabled = nil
 	h.Hidden = false
 	h.Models = make(map[string]Model, len(base.head.Models))
 	for id, m := range base.head.Models {
@@ -575,6 +619,7 @@ func cloneProviderView(p Provider) Provider {
 	out.InheritModels = clonePointer(p.InheritModels)
 	out.InheritModelsMatching = slices.Clone(p.InheritModelsMatching)
 	out.Implicit = clonePointer(p.Implicit)
+	out.Disabled = clonePointer(p.Disabled)
 	out.Transport = cloneTransportView(p.Transport)
 	out.APIKeyEnv = slices.Clone(p.APIKeyEnv)
 	out.Headers = maps.Clone(p.Headers)
@@ -833,6 +878,9 @@ func (rec *record) fold(src Provider, tag string, presets map[string]Transport) 
 	setIfNonEmpty(&h.CheapModel, src.CheapModel)
 	if src.Implicit != nil {
 		h.Implicit = src.Implicit
+	}
+	if src.Disabled != nil {
+		h.Disabled = clonePointer(src.Disabled)
 	}
 	if src.InheritModels != nil {
 		h.InheritModels = src.InheritModels
@@ -1354,7 +1402,7 @@ func (r *Registry) EndpointEnvNames() []string {
 	for name := range seen {
 		out = append(out, name)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

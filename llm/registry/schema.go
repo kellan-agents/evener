@@ -7,7 +7,6 @@ import (
 	"math"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -204,6 +203,7 @@ type providerSchema struct {
 	CredentialHeaders     map[string]string      `toml:"credential_headers"`
 	DefaultModel          string                 `toml:"default_model"`
 	CheapModel            string                 `toml:"cheap_model"`
+	Disabled              *bool                  `toml:"disabled"`
 	Models                map[string]modelSchema `toml:"models"`
 	transportSchema
 	Caps
@@ -266,7 +266,7 @@ func parseLayer(data []byte, tag string, curated bool) (*Layer, error) {
 			keys = append(keys, k.String())
 		}
 		if len(keys) > 0 {
-			sort.Strings(keys)
+			slices.Sort(keys)
 			return nil, fmt.Errorf("%s: unknown key(s): %s", tag, strings.Join(keys, ", "))
 		}
 	}
@@ -319,7 +319,7 @@ func parseLayer(data []byte, tag string, curated bool) (*Layer, error) {
 			Implicit: ps.Implicit, Name: ps.Name, Doc: ps.Doc,
 			Protocol: ps.Protocol, Surface: ps.Surface, Family: ps.Family, Transport: ps.transport(),
 			APIKey: ps.APIKey, Headers: ps.Headers, CredentialHeaders: ps.CredentialHeaders, Caps: ps.Caps,
-			DefaultModel: ps.DefaultModel, CheapModel: ps.CheapModel, Models: map[string]Model{},
+			DefaultModel: ps.DefaultModel, CheapModel: ps.CheapModel, Disabled: ps.Disabled, Models: map[string]Model{},
 		}
 		if md.IsDefined("providers", name, "api_key_env") {
 			p.APIKeyEnv = append([]string{}, ps.APIKeyEnv...)
@@ -550,7 +550,7 @@ func vocabList(m map[string]bool) string {
 		}
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return strings.Join(keys, " | ")
 }
 
@@ -570,7 +570,7 @@ func ThinkingFormats() []string {
 	for format := range thinkingFormats {
 		out = append(out, format)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

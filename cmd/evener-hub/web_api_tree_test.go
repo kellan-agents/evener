@@ -2,11 +2,16 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"primeradiant.com/evener/agent/schema"
 	"primeradiant.com/evener/appwire"
@@ -20,6 +25,64 @@ func buildTreeAtResolved(metas []schema.SessionMeta, live []hubcore.LiveEntry, d
 	return hubcore.BuildTreeAt(metas, live, decisions, now, hubcore.ResolveProjectMap(metas, live))
 }
 
+// Navigation captures resolve projects through the server's cache: a warm
+// capture does a fraction of a cold one's resolution work while returning the
+// same identities. The cold capture is counted with a MemStats delta because
+// AllocsPerRun's warm-up run would itself populate the cache, and the server
+// is built through NewWebServer without an injected cache, so the default the
+// constructor owes every navigation capture is exercised here too.
+func TestNavigationWarmCapturesResolveThroughTheProjectMapCache(t *testing.T) {
+	root := t.TempDir()
+	const repos = 8
+	repoPaths := make([]string, repos)
+	for i := range repos {
+		repoPaths[i] = filepath.Join(root, fmt.Sprintf("repo-%02d", i))
+		if err := os.MkdirAll(filepath.Join(repoPaths[i], ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stateDir := filepath.Join(root, "projects", "nav-cache-0000000000")
+	now := time.Unix(1700000000, 0).UTC()
+	metas := make([]schema.SessionMeta, repos)
+	for i, path := range repoPaths {
+		metas[i] = schema.SessionMeta{
+			ID:        identifier.EncodeUUID(uuid.Must(uuid.NewV7())),
+			CreatedAt: now, UpdatedAt: now,
+			EnvInfo: schema.EnvironmentInfo{WorkingDir: path},
+		}
+		if err := schema.SaveSessionMeta(stateDir, metas[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := hubcore.WebConfig{Past: newRebuiltPastIndex(t, filepath.Join(root, "projects", "*"))}
+	web := NewWebServer(cfg)
+	ctx := context.Background()
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	web.navigationSnapshotInputs(ctx)
+	runtime.ReadMemStats(&after)
+	cold := after.Mallocs - before.Mallocs
+
+	warm := testing.AllocsPerRun(20, func() { web.navigationSnapshotInputs(ctx) })
+
+	snapshot := web.navigationSnapshotInputs(ctx)
+	reference := hubcore.ResolveProjectMap(metas, nil)
+	for path, want := range reference {
+		got, ok := snapshot.projects[path]
+		if !ok || got.ID != want.ID || got.CanonicalPath != want.CanonicalPath {
+			t.Fatalf("warm capture projects[%q] = %#v, want the fresh resolution %#v", path, got, want)
+		}
+	}
+	if len(reference) != repos {
+		t.Fatalf("reference resolution produced %d projects, want %d; the fixture stopped exercising the capture path", len(reference), repos)
+	}
+	if 2*warm >= float64(cold) {
+		t.Fatalf("warm capture made %.0f allocations against %d cold, want under half; the capture path is not using its cache", warm, cold)
+	}
+}
+
 // A project favorite is stored under (source, project ID). The navigation
 // projection must keep that source dimension: registering every favorite under
 // its bare ID would let one host's favorite decorate another host's project.
@@ -28,7 +91,7 @@ func TestProjectFavoritePresentationIsSourceQualified(t *testing.T) {
 		{Kind: "project", ID: "shared", Source: "host-a"}: true,
 		{Kind: "project", ID: "mine", Source: ""}:         true,
 	}
-	inputs := navigationBuildInputsFromTreeSnapshot("generation", 1, hubcore.Tree{}, nil, hubapi.AttentionSummary{}, nil, nil, projectFavoritePresentation(presentation), nil, nil)
+	inputs := navigationBuildInputsFromTreeSnapshot("generation", 1, hubcore.Tree{}, nil, hubapi.AttentionSummary{}, nil, nil, projectFavoritePresentation(presentation), nil, nil, nil)
 
 	if !inputs.ProjectFavorite[projectFavoriteKey("host-a", "shared")] {
 		t.Fatalf("remote favorite not registered under its source: %v", inputs.ProjectFavorite)
@@ -60,7 +123,7 @@ func TestProjectFavoriteBareDecisionResolvesRemoteProject(t *testing.T) {
 	}}
 	classified := hubcore.ClassifyFavoriteDecisions(map[hubcore.ArchiveKey]bool{bare: true}, authority)
 	inputs := navigationBuildInputsFromTreeSnapshot("generation", 1, hubcore.Tree{}, nil, hubapi.AttentionSummary{}, nil, nil,
-		projectFavoritePresentation(classified.Presentation), nil, nil)
+		projectFavoritePresentation(classified.Presentation), nil, nil, nil)
 
 	if !projectFavoriteForSources(inputs.ProjectFavorite, hubcore.TreeProject{Key: projectID, Sources: []string{"host-a"}}) {
 		t.Fatalf("bare remote favorite did not present on the project: %v", inputs.ProjectFavorite)
@@ -254,6 +317,91 @@ func TestNavigationTreeInputsUsesRemoteCarriedProject(t *testing.T) {
 	}
 	if live[0].Project != project {
 		t.Fatalf("remote carried project = %+v, want %+v", live[0].Project, project)
+	}
+}
+
+func TestRemoteIdleNavigationPreservesWhetherSessionHasRun(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "projects", "remote-history-0000000000")
+	now := time.Unix(1_700_000_000, 0).UTC()
+	fixtures := []struct {
+		id                 string
+		turnCount          int
+		acceptedInputTurns int
+		wantDormant        bool
+	}{
+		{turnCount: 2},
+		{acceptedInputTurns: 1},
+		{wantDormant: true},
+	}
+	for i := range fixtures {
+		id, err := identifier.NewSessionID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixtures[i].id = id
+		if err := schema.SaveSessionMeta(stateDir, schema.SessionMeta{
+			ID:                 id,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+			TurnCount:          fixtures[i].turnCount,
+			AcceptedInputTurns: fixtures[i].acceptedInputTurns,
+		}); err != nil {
+			t.Fatalf("save %s: %v", id, err)
+		}
+	}
+	cfg := hubcore.WebConfig{Past: newRebuiltPastIndex(t, filepath.Join(root, "projects", "*"))}
+	listed := make([]appwire.Thread, 0, len(fixtures))
+	for _, fixture := range fixtures {
+		thread, err := mergePastMetadataForList(t.Context(), cfg, "local", appwire.Thread{
+			ID:        fixture.id,
+			SessionID: fixture.id,
+			Source:    "local",
+			Status:    appwire.ThreadStatus{Type: appwire.ThreadStatusIdle},
+			Evener:    appwire.EvenerThread{Ref: "local:" + fixture.id},
+		})
+		if err != nil {
+			t.Fatalf("merge %s: %v", fixture.id, err)
+		}
+		thread.Source = "remote"
+		thread.Evener.Ref = "remote:" + fixture.id
+		listed = append(listed, thread)
+	}
+	// Remote hosts cross a real JSON boundary before their rows enter the cache.
+	wire, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received []appwire.Thread
+	if err := json.Unmarshal(wire, &received); err != nil {
+		t.Fatal(err)
+	}
+	cache := &hubcore.RemoteThreadCache{}
+	cache.Store(hubcore.RemoteThreadSnapshot{Threads: received, Complete: true}, nil)
+	web := newTestWebServerWithConfig(t, hubcore.WebConfig{RemoteThreadCache: cache})
+	metas, live, _ := web.navigationTreeInputs(t.Context())
+	tree := buildTreeAtResolved(metas, live, nil, now)
+
+	got := make(map[string][]bool)
+	for _, row := range tree.Live {
+		got[row.ID] = append(got[row.ID], row.Dormant)
+	}
+	for _, project := range tree.Projects {
+		for _, row := range project.Current {
+			got[row.ID] = append(got[row.ID], row.Dormant)
+		}
+	}
+	for _, fixture := range fixtures {
+		ref := "remote:" + fixture.id
+		rows := got[ref]
+		if len(rows) != 2 {
+			t.Errorf("%s appears in %d merged idle navigation rows, want live and project rows", ref, len(rows))
+		}
+		for _, dormant := range rows {
+			if dormant != fixture.wantDormant {
+				t.Errorf("%s dormant = %v, want %v", ref, dormant, fixture.wantDormant)
+			}
+		}
 	}
 }
 

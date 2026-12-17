@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"primeradiant.com/evener/appwire"
+	"primeradiant.com/evener/internal/appwiregen"
 )
 
 // corpusFileName is the conformance corpus in the test target's Fixtures.
@@ -63,11 +66,7 @@ func buildCorpus(model *catalogModel) []byte {
 		cases = append(cases, corpusCase{Type: typeName, Variant: variant, Arm: arm, JSON: data})
 	}
 
-	structNames := make([]string, 0, len(reg.structs))
-	for name := range reg.structs {
-		structNames = append(structNames, name)
-	}
-	sort.Strings(structNames)
+	structNames := slices.Sorted(maps.Keys(reg.structs))
 	for _, name := range structNames {
 		t := reg.structs[name].goType
 		add(name, "full", "", newFiller(reg).value(t, 0, "value").Interface())
@@ -89,7 +88,7 @@ func buildCorpus(model *catalogModel) []byte {
 	for t := range handwrittenTypes {
 		handwritten = append(handwritten, t)
 	}
-	sort.Slice(handwritten, func(i, j int) bool { return handwritten[i].Name() < handwritten[j].Name() })
+	slices.SortFunc(handwritten, func(a, b reflect.Type) int { return cmp.Compare(a.Name(), b.Name()) })
 	for _, t := range handwritten {
 		values := handwrittenCorpus[t]
 		if len(values) == 0 {
@@ -100,11 +99,7 @@ func buildCorpus(model *catalogModel) []byte {
 		}
 	}
 
-	enumNames := make([]string, 0, len(reg.enums))
-	for name := range reg.enums {
-		enumNames = append(enumNames, name)
-	}
-	sort.Strings(enumNames)
+	enumNames := slices.Sorted(maps.Keys(reg.enums))
 	for _, name := range enumNames {
 		add(name, "known", "", reg.enums[name].values[0].value)
 		add(name, "unknown", "", corpusUnknownValue)
@@ -145,12 +140,8 @@ func buildCorpus(model *catalogModel) []byte {
 func emptyCollections(t reflect.Type) (reflect.Value, bool) {
 	v := reflect.New(t).Elem()
 	found := false
-	for _, wf := range wireFields(t) {
-		if wf.index[0] >= t.NumField() {
-			// A field a custom marshaler adds has no place in the Go struct.
-			continue
-		}
-		field := v.FieldByIndex(wf.index)
+	for _, wf := range appwiregen.WireFields(t) {
+		field := v.FieldByIndex(wf.Index)
 		switch {
 		case field.Kind() == reflect.Slice && field.Type().Elem().Kind() != reflect.Uint8:
 			field.Set(reflect.MakeSlice(field.Type(), 0, 0))

@@ -57,7 +57,7 @@ jobs:
       - name: Select the distribution toolchain
         run: sudo xcode-select --switch /Applications/Xcode_27.2.app
       - uses: ./.github/actions/ios-swift-project
-      - uses: ruby/setup-ruby@be3c7df29b3349ec6bcfc6b4792f1cf9f5237d18 # v1
+      - uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1
         with:
           ruby-version: "3.3.6"
           bundler: "2.7.2"
@@ -93,17 +93,10 @@ jobs:
           ios/scripts/check-distribution-bundles.sh "$app"
       - name: Verify incoming files and send from a session in the simulator
         run: |
-          set -euo pipefail
-          device="$(xcrun simctl create "Evener PR $GITHUB_RUN_ID" com.apple.CoreSimulator.SimDeviceType.iPhone-Duo com.apple.CoreSimulator.SimRuntime.iOS-27-1)"
-          trap 'xcrun simctl delete "$device"' EXIT
-          xcrun simctl bootstatus "$device" -b
-          xcodebuild -quiet -project ios/Evener.xcodeproj -scheme Evener -configuration Debug \
-            -destination "platform=iOS Simulator,id=$device" -onlyUsePackageVersionsFromResolvedFile \
-            -resultBundlePath ios/build/logs/SwiftSmoke.xcresult \
-            -parallel-testing-enabled NO -only-testing:EvenerShareTests \
-            -only-testing:EvenerUITests/ShellTests/testOpeningASessionAndSendingALine test
+          ios/scripts/test-ci-simulator.sh SwiftSmoke -only-testing:EvenerShareTests \
+            -only-testing:EvenerUITests/ShellTests/testOpeningASessionAndSendingALine
       - name: Save failed iPhone qualification diagnostics
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: swift-iphone-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}

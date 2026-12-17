@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"primeradiant.com/evener/agent/transcript"
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/llm"
+	"primeradiant.com/evener/llm/registry"
 )
 
 // SessionState represents the current lifecycle state of a session. It is the
@@ -375,6 +377,7 @@ func (s *Session) metaWithNotes(human, agentNote string, urls []schema.SessionUR
 	// s.cfg and the tool registry, and every meta save must persist the current
 	// answer rather than a value cached at construction.
 	memorySaveUnavailable := !s.memorySaveInstructionsEnabled()
+	displayHTMLAvailable := s.canInstructTool("display_html")
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -450,7 +453,7 @@ func (s *Session) metaWithNotes(human, agentNote string, urls []schema.SessionUR
 	contextWindow, contextWindowSource := budgetingWindow(s.profile)
 	fallbackPrompt := ""
 	if s.persistFallbackPrompt && s.systemPromptFrozen {
-		fallbackPrompt = s.cachedSystemPrompt
+		fallbackPrompt = cmp.Or(s.savedFallbackPrompt, s.cachedSystemPrompt)
 	}
 	lastInputTokens, lastInputMeasuredLen, lastInputAnchor, lastInputTarget := s.contextMgr.LastInputMeasurement(s.profile)
 	var lastInputLenPtr *int
@@ -486,6 +489,7 @@ func (s *Session) metaWithNotes(human, agentNote string, urls []schema.SessionUR
 		ForkLabel:                s.fork.label,
 		IsSubagent:               isSubagent,
 		MemorySaveUnavailable:    memorySaveUnavailable,
+		DisplayHTMLAvailable:     displayHTMLAvailable,
 		Origin:                   s.origin,
 		Goal:                     s.goalSnapshotForMeta(),
 		PinnedNote:               s.pinnedNoteText,
@@ -521,24 +525,37 @@ func (s *Session) saveMeta() error {
 	return s.autoSaveMeta()
 }
 
-// goalSnapshotForMeta calls PersistSnapshot on the goal store and maps the
-// resulting primitives to a *schema.GoalSnapshot. Returns nil when no goal is
-// set (PersistSnapshot ok==false). Called from Meta() which holds s.mu; the
-// goal store has its own independent mutex, so there is no lock-order issue.
+// goalSnapshotForMeta calls PersistState on the goal store and maps the
+// resulting state to a *schema.GoalSnapshot. Returns nil when no goal is set.
+// Called from Meta() which holds s.mu; the goal store has its own independent
+// mutex, so there is no lock-order issue.
 func (s *Session) goalSnapshotForMeta() *schema.GoalSnapshot {
-	obj, status, stopReason, iters, streak, madeProgress, created, updated, ok := s.getOrCreateGoalStore().PersistSnapshot()
+	ps, ok := s.getOrCreateGoalStore().PersistState()
 	if !ok {
 		return nil
 	}
+	var intervention *schema.GoalStallIntervention
+	if ps.StallIntervention != nil {
+		intervention = &schema.GoalStallIntervention{
+			Evidence:      ps.StallIntervention.Evidence,
+			NextStep:      ps.StallIntervention.NextStep,
+			ImpedimentKey: ps.StallIntervention.ImpedimentKey,
+			IterationAt:   ps.StallIntervention.IterationAt,
+			Count:         ps.StallIntervention.Count,
+		}
+	}
 	return &schema.GoalSnapshot{
-		Objective:        obj,
-		Status:           status,
-		Iterations:       iters,
-		NoProgressStreak: streak,
-		MadeProgressOnce: madeProgress,
-		StopReason:       stopReason,
-		CreatedAt:        created,
-		UpdatedAt:        updated,
+		Objective:         ps.Objective,
+		Status:            ps.Status,
+		Iterations:        ps.Iterations,
+		NoProgressStreak:  ps.NoProgressStreak,
+		TurnsSinceEval:    ps.TurnsSinceEval,
+		EvalDue:           ps.EvalDue,
+		EvalLoopDetected:  ps.EvalLoopDetected,
+		StallIntervention: intervention,
+		StopReason:        ps.StopReason,
+		CreatedAt:         ps.CreatedAt,
+		UpdatedAt:         ps.UpdatedAt,
 	}
 }
 
@@ -564,7 +581,22 @@ func (s *Session) setStateIfOpenLocked(state SessionState) {
 func (s *Session) finishProcessingAtBoundary(ctx context.Context, state SessionState) {
 	s.mu.Lock()
 	transitioned, turnMS := s.transitionProcessingAtBoundaryLocked(state)
+	sweep := transitioned && s.profile != nil && s.contextMgr != nil
+	var resolved registry.Resolved
+	if sweep {
+		resolved = s.profile.Resolved()
+	}
 	s.mu.Unlock()
+	if sweep {
+		// The turn that just finished is no longer in flight, so the sweep runs
+		// once here rather than inside the transition: it takes both doors in
+		// the ordinary order, which endTurnLocked cannot do under s.mu.
+		s.attentionMu.Lock()
+		s.mu.Lock()
+		s.stubResidentHistoryLocked(resolved)
+		s.mu.Unlock()
+		s.attentionMu.Unlock()
+	}
 	s.finishProcessingAtBoundaryEvents(ctx, transitioned, turnMS)
 }
 

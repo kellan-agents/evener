@@ -1,18 +1,44 @@
-import { stripRedundantCd, TOOL_BODY_MAX_CHARS, tailFold, toolExitCode } from "@evener/appwire-client";
-import { cleanup, render, screen } from "@testing-library/react";
+import type { ActivityTree } from "@evener/appwire-client";
+import { buildEntityView, stripRedundantCd, TOOL_BODY_MAX_CHARS, tailFold, toolExitCode } from "@evener/appwire-client";
+import { connectJobOutputPeer } from "@evener/appwire-client/testing/jobOutputPeer";
+import { activityChangedNotification } from "@evener/appwire-client/testing/notifications";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { resetWorkspaceStoreForTests, workspaceStore } from "../../../../shell/workspace";
+import { connectionStore, resetConnectionStoreForTests } from "../../../../stores/connection";
+import { useSessionActivity } from "../../../../stores/sessionActivity";
+import {
+  activityClient,
+  activityContext,
+  activityJob,
+  activitySummary,
+} from "../../../../stores/sessionActivityTestUtils";
 import { resetThreadsStoreForTests, threadsStore } from "../../../../stores/threads";
+import { EntityViewsProvider } from "../../../../transcriptDisplay/entityViews";
+import { SUMMARY_ENTITY_JOB, summaryEntityView } from "../entityView.testFixture";
 import { toolRendererFor } from "../toolRenderers";
+import { useEntityView } from "../useEntityView";
 import "./shellTool";
 import type { ItemModel, ThreadModel } from "@evener/appwire-client";
+
+// The pane registry registers on import, so opening a pane in a test needs
+// the session index loaded first (EntityRef.test.tsx's own pattern).
+beforeAll(async () => {
+  await import("../../");
+});
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  resetConnectionStoreForTests();
+  resetWorkspaceStoreForTests();
 });
 
-beforeEach(() => resetThreadsStoreForTests());
+beforeEach(() => {
+  resetThreadsStoreForTests();
+  resetWorkspaceStoreForTests();
+});
 
 // Mirrors fileOpenBeside.test.tsx's own seedThreadCwd - the by-ref threads
 // store selector ShellBody and ToolCallItem's summary() call site both read.
@@ -560,4 +586,494 @@ describe("stripRedundantCd", () => {
   test("prefix-only command (nothing after &&) is untouched", () => {
     expect(stripRedundantCd("cd /Users/jesse/work && ", cwd)).toBe("cd /Users/jesse/work && ");
   });
+});
+
+// --- backgrounded rows ------------------------------------------------
+
+const BG_OWNER = "03596RDbbLd3edN0mLdwAG";
+const BG_JOB_ID = `job_${BG_OWNER}_MVM479l0rYd5`;
+
+function backgroundedItem(overrides: Partial<ItemModel> = {}): ItemModel {
+  return withCommand("while ! test -e done; do sleep 2; done", {
+    id: "item_bg",
+    status: "completed",
+    // The daemon's baked receipt: the footer the registry stamps when a
+    // command moves to the background.
+    output: `system-reminder: shell moved to the background\n[running in background as ${BG_JOB_ID}]\n13132 bytes`,
+    ...overrides,
+  });
+}
+
+const TAIL_DATA =
+  "LANE 1/3: codex-jesse-fsck.com/gpt-6.2-sol (30 trials)\n[trial 1/5] arm=A task=git-bisect PASS (38s)\n[trial 2/5] arm=B task=git-bisect PASS (41s)\n[trial 3/5] arm=A task=git-bisect running…\n";
+
+async function connectedPeer() {
+  const { client, peer } = await connectJobOutputPeer();
+  connectionStore.setState({ state: "ready", client });
+  return peer;
+}
+
+test("a backgrounded row's body shows the pretty command, the fetched tail, and an open-log affordance", async () => {
+  const peer = await connectedPeer();
+  const d = toolRendererFor("shell");
+  const Body = d.body;
+  if (Body === undefined) throw new Error("shell descriptor has no body");
+  const view = render(<Body item={backgroundedItem()} live={false} sessionRef="local:s" />);
+
+  // The raw baked dump never renders: no receipt line, no byte footer, no
+  // system-reminder narration.
+  const text = view.container.textContent ?? "";
+  expect(text).not.toContain("running in background as");
+  expect(text).not.toContain("13132 bytes");
+  expect(text).not.toContain("system-reminder");
+  // The full pretty-printed command is the body's lead, broken at its own
+  // shell operators like any expanded row's command.
+  expect(text).toContain("while ! test -e done;");
+  expect(text).toContain("do sleep 2;");
+
+  const output = await peer.request("evener/jobs/output");
+  peer.reply(output, {
+    offsetBytes: 0,
+    bytesReturned: 190,
+    totalBytes: 190,
+    retainedStartBytes: 0,
+    encoding: "utf8",
+    data: TAIL_DATA,
+    job: undefined,
+  });
+  await act(async () => {});
+
+  // The fetched tail is auto-visible with the body: the last lines, not the
+  // first.
+  expect(view.container.textContent).toContain("[trial 3/5] arm=A task=git-bisect running…");
+  expect(view.container.textContent).not.toContain("LANE 1/3");
+
+  fireEvent.click(screen.getByRole("button", { name: "Open job log" }));
+  // Opening the log opens the owning session beside it (openTranscript's own
+  // placement rule); the job log pane is the transcript one of the two.
+  const transcriptPanes = workspaceStore.getState().panes.filter((pane) => pane.type === "transcript");
+  expect(transcriptPanes).toEqual([
+    expect.objectContaining({ type: "transcript", params: { ref: `job:${BG_JOB_ID}`, parentRef: "local:s" } }),
+  ]);
+});
+
+test("a collapsed job with a completed activity row shows status without another request", async () => {
+  const peer = await connectedPeer();
+  const StatusLine = toolRendererFor("shell").statusLine;
+  if (!StatusLine) throw new Error("shell descriptor has no status line");
+  const item = backgroundedItem({ output: `[running in background as ${SUMMARY_ENTITY_JOB}]` });
+  const before = peer.sent.length;
+  const view = render(
+    <EntityViewsProvider entities={summaryEntityView()} ownerRef="local:s">
+      <StatusLine item={item} live={false} sessionRef="local:s" expanded={false} />
+    </EntityViewsProvider>,
+  );
+  await act(async () => {});
+  expect(view.container.querySelector("[data-shell-status]")).not.toBeNull();
+  expect(peer.sent.length - before).toBe(0);
+});
+
+const routingRef = "local:workspace";
+const ownerRef = `local:${BG_OWNER}`;
+const context = { ...activityContext(ownerRef), sessionId: BG_OWNER };
+
+function CollapsedJobs({ ids }: { ids: string[] }) {
+  const projection = useEntityView(routingRef, {
+    ref: routingRef,
+    threadId: BG_OWNER,
+    turns: [],
+  } as unknown as ThreadModel);
+  useSessionActivity(routingRef, "session", "jobs"); // The open Jobs tab shares this list.
+  const StatusLine = toolRendererFor("shell").statusLine;
+  if (!StatusLine) throw new Error("shell descriptor has no status line");
+  return (
+    <EntityViewsProvider {...projection} routingRef={routingRef}>
+      {ids.map((id) => (
+        <StatusLine
+          key={id}
+          item={backgroundedItem({ id, output: `[running in background as ${id}]` })}
+          live={false}
+          sessionRef={routingRef}
+          expanded={false}
+        />
+      ))}
+    </EntityViewsProvider>
+  );
+}
+
+function jobListClient() {
+  const client = activityClient();
+  client.on("evener/thread/activity/read", ({ scope }) => ({ ...activitySummary(ownerRef, scope), context }));
+  client.on("evener/thread/delegates/list", () => ({
+    context,
+    scope: "subtree",
+    delegates: [],
+    page: { complete: true, issues: [] },
+  }));
+  connectionStore.getState().connect(client);
+  return client;
+}
+
+test("66 collapsed jobs share the Jobs tab's pages and stop at the last requested row", async () => {
+  const client = jobListClient();
+  const ids = Array.from({ length: 66 }, (_, i) => `job_${BG_OWNER}_${String(i).padStart(12, "0")}`);
+  const cursors: Array<string | undefined> = [];
+  client.on("evener/thread/jobs/list", ({ cursor, scope = "session" }) => {
+    cursors.push(cursor);
+    if (cursor === "unused") return { context, scope, jobs: [], page: { complete: true, issues: [] } };
+    const page = cursor ? ids.slice(50) : ids.slice(0, 50);
+    return {
+      context,
+      scope,
+      jobs: page.map((jobId) =>
+        activityJob({ jobId, ownerSessionId: BG_OWNER, ownerRef, status: "completed", terminal: true }),
+      ),
+      page: { complete: false, nextCursor: cursor ? "unused" : "older", issues: [] },
+    };
+  });
+  const view = render(<CollapsedJobs ids={[...ids, SUMMARY_ENTITY_JOB]} />);
+  await act(async () => {});
+  expect(client.calls.filter((c) => c.method === "evener/jobs/output" || c.method === "evener/jobs/get")).toHaveLength(
+    0,
+  );
+  expect(cursors).toEqual([undefined, "older"]);
+  expect(view.container.querySelectorAll("[data-shell-status]")).toHaveLength(ids.length);
+});
+
+test("sampling a live job leaves loaded history and its cursor alone", async () => {
+  vi.useFakeTimers();
+  try {
+    const client = jobListClient();
+    const id = (i: number) => `job_${BG_OWNER}_${String(i).padStart(12, "0")}`;
+    const jobs = Array.from({ length: 551 }, (_, i) =>
+      activityJob({
+        jobId: id(i),
+        ownerSessionId: BG_OWNER,
+        ownerRef,
+        status: i === 0 || i === 50 ? "running" : "completed",
+        terminal: i !== 0 && i !== 50,
+      }),
+    );
+    const offsets: number[] = [];
+    client.on("evener/thread/jobs/list", ({ cursor, scope = "session" }) => {
+      const start = Number(cursor ?? 0);
+      offsets.push(start);
+      const end = start + 50;
+      const complete = end >= jobs.length;
+      return {
+        context,
+        scope,
+        jobs: jobs.slice(start, end),
+        page: { complete, nextCursor: complete ? undefined : String(end), issues: [] },
+      };
+    });
+    const view = render(<CollapsedJobs ids={[id(0), id(500)]} />);
+    await act(async () => {});
+    expect(view.container.querySelectorAll("[data-shell-status]")).toHaveLength(2);
+    expect(offsets).toHaveLength(11);
+    view.rerender(<CollapsedJobs ids={[id(0)]} />);
+    offsets.length = 0;
+    await act(async () => vi.advanceTimersByTimeAsync(32_000));
+    expect(offsets).toEqual([0]);
+    view.rerender(<CollapsedJobs ids={[id(50), id(500)]} />);
+    expect(view.container.querySelectorAll("[data-shell-status]")).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(offsets).toEqual([0, 50]);
+    view.rerender(<CollapsedJobs ids={[id(550)]} />);
+    await act(async () => {});
+    expect(offsets).toEqual([0, 50, 550]);
+    expect(view.container.querySelectorAll("[data-shell-status]")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([true, false])("live jobs share one refresh and stop on settlement (complete: %s)", async (complete) => {
+  vi.useFakeTimers();
+  try {
+    const client = jobListClient();
+    const ids = [BG_JOB_ID, `job_${BG_OWNER}_000000000002`];
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    let jobs = ids.map((jobId) =>
+      activityJob({ jobId, ownerSessionId: BG_OWNER, ownerRef, startedAt: minutesAgo(8), lastOutputAt: minutesAgo(5) }),
+    );
+    client.on("evener/thread/jobs/list", () => ({
+      context,
+      scope: "session",
+      jobs,
+      page: { complete, nextCursor: complete ? undefined : "older", issues: [] },
+    }));
+    const reads = () => client.calls.filter((c) => c.method === "evener/thread/jobs/list").length;
+    const view = render(<CollapsedJobs ids={ids} />);
+    await act(async () => {});
+    const numbers = () =>
+      Array.from(view.container.querySelectorAll("[data-shell-status]"), (node) =>
+        node.textContent?.match(/\d+/g)?.map(Number),
+      );
+    expect(numbers()).toEqual([
+      [8, 0, 5],
+      [8, 0, 5],
+    ]);
+    expect(reads()).toBe(1);
+    jobs = jobs.map((job) => ({ ...job, lastOutputAt: minutesAgo(3) }));
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(reads()).toBe(2);
+    expect(numbers()).toEqual([
+      [8, 30, 3],
+      [8, 30, 3],
+    ]);
+    jobs = jobs.map((job) => ({
+      ...job,
+      status: "command_exited_nonzero",
+      terminal: true,
+      startedAt: minutesAgo(20),
+      endedAt: minutesAgo(8),
+      exitCode: 1,
+    }));
+    await act(async () =>
+      client.emitNotification(activityChangedNotification({ ref: routingRef, threadId: BG_OWNER }, ["jobs"])),
+    );
+    expect(numbers()).toEqual([
+      [12, 0, 1],
+      [12, 0, 1],
+    ]);
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(reads()).toBe(3);
+    expect(client.calls.filter((c) => c.method === "evener/jobs/output")).toHaveLength(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an expanded read without a rider leaves the strip stating the entity row's status", async () => {
+  const peer = await connectedPeer();
+  const d = toolRendererFor("shell");
+  const Body = d.body;
+  if (Body === undefined) throw new Error("shell descriptor has no body");
+  const startedAt = new Date(Date.now() - 8 * 60_000).toISOString();
+  const lastOutputAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  // An older daemon's output pages carry no job rider; the entity projection is
+  // the row's only statement of state.
+  const entityJob = {
+    jobId: BG_JOB_ID,
+    ownerSessionId: "s",
+    ownerRef: "local:s",
+    type: "shell",
+    status: "running",
+    terminal: false,
+    background: true,
+    hasOutput: true,
+    description: "run the lane",
+    command: "while ! test -e done; do sleep 2; done",
+    startedAt,
+    lastOutputAt,
+    outputBytes: 190,
+  };
+  const tree: ActivityTree = {
+    revision: 1,
+    root: {
+      kind: "session",
+      sessionId: "s",
+      ref: "local:s",
+      label: "root",
+      aggregate: "running",
+      counts: { active: 1, failed: 0, completed: 0, complete: false },
+      entries: [{ kind: "shell", job: entityJob }],
+      branch: {},
+    },
+  };
+  const entities = buildEntityView({ sessionRef: "local:s", tree, turns: [], stale: false, ended: false });
+  const view = render(
+    <EntityViewsProvider entities={entities} ownerRef="local:s">
+      <Body item={backgroundedItem()} live={false} sessionRef="local:s" />
+    </EntityViewsProvider>,
+  );
+  const output = await peer.request("evener/jobs/output");
+  await act(async () => {
+    peer.reply(output, {
+      offsetBytes: 0,
+      bytesReturned: 190,
+      totalBytes: 190,
+      retainedStartBytes: 0,
+      encoding: "utf8",
+      data: TAIL_DATA,
+      job: undefined,
+    });
+  });
+  // The strip still states the run: the entity projection's elapsed and
+  // quietness, never a blank line.
+  const strip = view.container.querySelector("[data-shell-status]");
+  expect(strip?.textContent?.match(/\d+/g)?.map(Number)).toEqual([8, 0, 5]);
+
+  // Another row's quietness refresh also republishes this job.
+  const job = { ...entityJob, lastOutputAt: new Date(Date.parse(lastOutputAt) + 2 * 60_000).toISOString() };
+  const refreshed = { ...tree, root: { ...tree.root, entries: [{ kind: "shell" as const, job }] } };
+  view.rerender(
+    <EntityViewsProvider
+      entities={buildEntityView({ sessionRef: "local:s", tree: refreshed, turns: [], stale: false, ended: false })}
+      ownerRef="local:s"
+    >
+      <Body item={backgroundedItem()} live={false} sessionRef="local:s" />
+    </EntityViewsProvider>,
+  );
+  await act(async () => {});
+  expect(strip?.textContent?.match(/\d+/g)?.map(Number)).toEqual([8, 0, 3]);
+  expect(peer.requests("evener/jobs/output")).toHaveLength(1);
+});
+
+test("a live expanded row outside the entity map re-reads on the tick, and settlement freezes the reads", async () => {
+  vi.useFakeTimers();
+  try {
+    const peer = await connectedPeer();
+    const d = toolRendererFor("shell");
+    const Body = d.body;
+    if (Body === undefined) throw new Error("shell descriptor has no body");
+    const startedAt = new Date(Date.now() - 8 * 60_000).toISOString();
+    const lastOutputAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const endedAt = new Date().toISOString();
+    const view = render(<Body item={backgroundedItem()} live={false} sessionRef="local:s" />);
+
+    const first = await peer.request("evener/jobs/output");
+    peer.reply(first, {
+      offsetBytes: 0,
+      bytesReturned: 190,
+      totalBytes: 190,
+      retainedStartBytes: 0,
+      encoding: "utf8",
+      data: TAIL_DATA,
+      job: {
+        jobId: BG_JOB_ID,
+        ownerSessionId: "s",
+        ownerRef: "local:s",
+        type: "shell",
+        status: "running",
+        terminal: false,
+        background: true,
+        hasOutput: true,
+        description: "run the lane",
+        command: "while ! test -e done; do sleep 2; done",
+        startedAt,
+        lastOutputAt,
+        outputBytes: 190,
+      },
+    });
+    await act(async () => {});
+
+    // No entity projection will arrive for this row (none is installed), yet
+    // the live tail still re-reads on the shared clock's cadence.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    const second = await peer.request("evener/jobs/output", 1);
+    peer.reply(second, {
+      offsetBytes: 0,
+      bytesReturned: 190,
+      totalBytes: 190,
+      retainedStartBytes: 0,
+      encoding: "utf8",
+      data: TAIL_DATA,
+      job: {
+        jobId: BG_JOB_ID,
+        ownerSessionId: "s",
+        ownerRef: "local:s",
+        type: "shell",
+        status: "command_exited_nonzero",
+        terminal: true,
+        background: true,
+        hasOutput: true,
+        description: "run the lane",
+        command: "while ! test -e done; do sleep 2; done",
+        startedAt,
+        endedAt,
+        exitCode: 1,
+        outputBytes: 190,
+      },
+    });
+    await act(async () => {});
+    const strip = view.container.querySelector("[data-shell-status]");
+    expect(strip?.textContent?.match(/\d+/g)?.map(Number)).toEqual([8, 0, 1]);
+
+    // A settled row reads nothing further: the clock can keep ticking.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(peer.requests("evener/jobs/output")).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a body opened after settlement still shows the final tail", async () => {
+  const peer = await connectedPeer();
+  const d = toolRendererFor("shell");
+  const Body = d.body;
+  if (Body === undefined) throw new Error("shell descriptor has no body");
+  const startedAt = new Date(Date.now() - 20 * 60_000).toISOString();
+  const endedAt = new Date(Date.now() - 8 * 60_000).toISOString();
+  const entityJob = {
+    jobId: BG_JOB_ID,
+    ownerSessionId: "s",
+    ownerRef: "local:s",
+    type: "shell",
+    status: "command_exited_nonzero",
+    terminal: true,
+    background: true,
+    hasOutput: true,
+    description: "run the lane",
+    command: "while ! test -e done; do sleep 2; done",
+    startedAt,
+    endedAt,
+    exitCode: 1,
+    outputBytes: 190,
+  };
+  const tree: ActivityTree = {
+    revision: 1,
+    root: {
+      kind: "session",
+      sessionId: "s",
+      ref: "local:s",
+      label: "root",
+      aggregate: "failed",
+      counts: { active: 0, failed: 1, completed: 0, complete: true },
+      entries: [{ kind: "shell", job: entityJob }],
+      branch: {},
+    },
+  };
+  const entities = buildEntityView({ sessionRef: "local:s", tree, turns: [], stale: false, ended: false });
+  const view = render(
+    <EntityViewsProvider entities={entities} ownerRef="local:s">
+      <Body item={backgroundedItem()} live={false} sessionRef="local:s" />
+    </EntityViewsProvider>,
+  );
+
+  // The activity map already states settlement; the body still makes its
+  // one tail read rather than skipping it.
+  const output = await peer.request("evener/jobs/output");
+  peer.reply(output, {
+    offsetBytes: 0,
+    bytesReturned: 190,
+    totalBytes: 190,
+    retainedStartBytes: 0,
+    encoding: "utf8",
+    data: TAIL_DATA,
+    job: entityJob,
+  });
+  await act(async () => {});
+  expect(view.container.textContent).toContain("[trial 3/5] arm=A task=git-bisect running…");
+  expect(screen.getByRole("button", { name: "Open job log" })).toBeTruthy();
+});
+
+test("a foreground row renders no standalone status line", () => {
+  const d = toolRendererFor("shell");
+  const StatusLine = d.statusLine;
+  if (StatusLine === undefined) throw new Error("shell descriptor has no status line");
+  const view = render(
+    <StatusLine
+      item={withCommand("go test ./...", { output: "ok\n[exit 0]" })}
+      live={false}
+      sessionRef="local:s"
+      expanded={false}
+    />,
+  );
+  expect(view.container.querySelector("[data-shell-status]")).toBeNull();
 });

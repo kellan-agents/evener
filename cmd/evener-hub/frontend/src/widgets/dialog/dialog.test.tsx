@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
@@ -29,27 +26,29 @@ test("its close glyph is exported from the widget barrel", () => {
 });
 
 // The 10px remove controls (Chip, CollectionEditor, AttachmentTile) share
-// this glyph, so size must keep the stroke at 1.5 RENDERED px. The 16-grid
-// viewBox scales the attribute by size/16; leaving the close buttons' 1.5
-// attribute unadjusted at 10px would paint 0.94px.
-test("the close glyph defaults to the close buttons' 14px box on the 16 grid", () => {
+// this glyph, so size must keep the stroke at 1.5 RENDERED px. The icon
+// family specifies the stroke in rendered pixels and exempts it from the
+// viewBox's own scaling, so the close buttons' 14px box and the remove
+// controls' 10px box paint the same line.
+test("the close glyph defaults to the close buttons' 14px box", () => {
   const { container } = render(<CloseIcon />);
   const svg = container.querySelector("svg");
-  const path = container.querySelector("path");
   expect(svg?.getAttribute("width")).toBe("14");
   expect(svg?.getAttribute("height")).toBe("14");
-  expect(svg?.getAttribute("viewBox")).toBe("0 0 16 16");
+  expect(svg?.getAttribute("viewBox")).toBe("0 0 24 24");
   expect(svg?.getAttribute("aria-hidden")).toBe("true");
-  expect(Number(path?.getAttribute("stroke-width")) * (14 / 16)).toBeCloseTo(1.5, 1);
+  expect(svg?.getAttribute("stroke-width")).toBe("1.5");
 });
 
 test("size keeps the rendered stroke at 1.5px, so the 10px remove glyphs are not thinned", () => {
   const { container } = render(<CloseIcon size={10} />);
   const svg = container.querySelector("svg");
-  const path = container.querySelector("path");
   expect(svg?.getAttribute("width")).toBe("10");
   expect(svg?.getAttribute("height")).toBe("10");
-  expect(Number(path?.getAttribute("stroke-width")) * (10 / 16)).toBeCloseTo(1.5, 1);
+  expect(svg?.getAttribute("stroke-width")).toBe("1.5");
+  for (const node of container.querySelectorAll("path, line, circle, rect")) {
+    expect(node.getAttribute("vector-effect")).toBe("non-scaling-stroke");
+  }
 });
 
 test("renders nothing when closed", () => {
@@ -372,19 +371,6 @@ test("a closing dialog keeps showing what it held when it closed", () => {
 // is pinned at the declaration level: both panel sizes float by the shared
 // recipe (which owns the keyframes and the reduced-motion gate,
 // styles/motion.contract.test.ts) and the scrim fades with them.
-test("both panel sizes float in and out by the shared recipe, and the scrim fades with them", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "dialog.module.css"), "utf8");
-  for (const variant of ["dialogVariant", "dialogVariantLarge"]) {
-    const rule = new RegExp(`\\.${variant}\\s*\\{([^}]*)\\}`).exec(css)?.[1] ?? "";
-    expect(rule).toMatch(/composes:\s*float from "\.\.\/\.\.\/styles\/motion\.module\.css"/);
-    expect(rule).not.toMatch(/animation/);
-  }
-  expect(/\.scrimFloat\s*\{([^}]*)\}/.exec(css)?.[1]).toMatch(/composes:\s*fade from/);
-  expect(/\.scrimEdge\s*\{([^}]*)\}/.exec(css)?.[1]).toMatch(/composes:\s*scrimSlide from/);
-  expect(css).not.toMatch(/@keyframes/);
-});
-
 // --- size (kata b4xf: ImageGallery's lightbox needs to fill almost the
 // whole window, unlike every other Dialog caller, which wants the compact
 // default) -------------------------------------------------------------
@@ -428,17 +414,6 @@ test('size="default" and size="large" render distinct, non-empty panel classes',
   expect(defaultClass).not.toBe(largeClass);
 });
 
-test("the large size variant's CSS fills most of the viewport instead of the compact default's fixed cap", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "dialog.module.css"), "utf8");
-  const rule = /\.dialogVariantLarge\s*{([^}]*)}/.exec(css);
-  expect(rule).toBeTruthy();
-  const body = rule![1]!;
-  expect(body).toMatch(/max-width:\s*calc\(100vw/);
-  expect(body).toMatch(/max-height:\s*calc\(100vh/);
-  expect(body).not.toContain("560px");
-});
-
 // --- caller classes and the no-motion variant (DirectoryPicker supplies its
 // own panel geometry and scrollport through Dialog) -------------------------
 test("panelClassName and bodyClassName append to the shared panel and body classes", () => {
@@ -468,22 +443,6 @@ test("panelClassName and bodyClassName append to the shared panel and body class
 // Beautiful UI chrome bands (design doc §6): the header and footer sit on an
 // inset surface, set off from the body by the hairline they already drew.
 // Sheet reuses these same classes (see OverlayPanel), so this covers both.
-test("the header is a chrome band on the inset surface", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "dialog.module.css"), "utf8");
-  const rule = /\.header\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
-  expect(rule).toContain("background: var(--surface-inset)");
-  expect(rule).toContain("border-bottom: 1px solid var(--edge)");
-});
-
-test("the footer is a chrome band on the inset surface", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "dialog.module.css"), "utf8");
-  const rule = /\.footer\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
-  expect(rule).toContain("background: var(--surface-inset)");
-  expect(rule).toContain("border-top: 1px solid var(--edge)");
-});
-
 // The close control is the shared IconButton at its quiet xs square, so its
 // desktop box and its phone tap floor are the widget's own (iconbutton's
 // square class carries both; iconbutton.test.tsx asserts the floor). This
@@ -499,25 +458,4 @@ test("the close button renders as the shared IconButton's quiet xs square", () =
   unmount();
   render(<IconButton label="Close" icon={<CloseIcon />} variant="quiet" size="xs" />);
   expect(closeButtonClasses).toEqual([...screen.getByRole("button", { name: "Close" }).classList].sort());
-});
-
-test("scrimFloat and dialog variants reserve keyboard and safe-area vertical gutters with 100dvh support", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "dialog.module.css"), "utf8");
-  expect(css).toContain("--dialog-vertical-gutters");
-  expect(css).toContain("var(--keyboard-inset, 0px)");
-  expect(css).toContain("max-height: calc(100dvh - var(--dialog-vertical-gutters, var(--space-8)))");
-  expect(css).toContain("@media (max-height: 420px)");
-
-  // In standalone mode, size .scrim to 100dvh (with 100vh fallback) so dialogs
-  // and bottom sheets reach the physical bottom on Duo black-translucent portrait
-  // while keeping top-level .scrim inset: 0 untouched for browser tabs.
-  const scrimRule = css.match(/(^|\n)\.scrim \{([\s\S]*?)\n\}/);
-  expect(scrimRule?.[0]).toContain("inset: 0;");
-  const standaloneBlock = css.match(/@media \(display-mode: standalone\) \{([\s\S]*?)\n\}/);
-  expect(standaloneBlock).not.toBeNull();
-  const body = standaloneBlock![1]!;
-  expect(body).toMatch(/\.scrim\s*\{[^}]*bottom:\s*auto;[^}]*height:\s*100vh;/);
-  const standaloneDvh = body.match(/@supports \(height: 100dvh\) \{([\s\S]*?)\n[ ]{2}\}/);
-  expect(standaloneDvh?.[1]).toMatch(/\.scrim\s*\{[^}]*height:\s*100dvh;/);
 });

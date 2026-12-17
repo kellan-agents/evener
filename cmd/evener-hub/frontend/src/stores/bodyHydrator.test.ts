@@ -10,6 +10,7 @@ import type {
   ThreadItemPosition,
 } from "@evener/appwire-client";
 import {
+  htmlDisplayID,
   itemIsIdentityOnly,
   itemTextPresence,
   markItemIdentityOnly,
@@ -204,7 +205,8 @@ describe("BodyHydrator", () => {
   test("reads bodies from the transcript cache before the network", async () => {
     const cached = wireItem(7, "FROM_CACHE");
     const getBodies = vi.fn(async () => new Map([[cached.transcriptKey ?? "tk7", cachedBody(cached)]]));
-    const { hydrator, calls } = makeHydrator({ port: fakePort({ getBodies }) });
+    const putBodies = vi.fn(async (): Promise<CacheWriteOutcome> => "applied");
+    const { hydrator, calls } = makeHydrator({ port: fakePort({ getBodies, putBodies }) });
     const item = bodyOf(wireItem(7, ""));
 
     hydrator.requestItems([item], "visible");
@@ -212,6 +214,13 @@ describe("BodyHydrator", () => {
 
     expect(getBodies).toHaveBeenCalledWith("hub", "cache_key", ["tk7"]);
     expect(calls).toHaveLength(0);
+    expect(hydrator.bodyFor(item)?.text).toBe("FROM_CACHE");
+
+    hydrator.requestItems([item], "disclosure");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(putBodies).not.toHaveBeenCalled();
     expect(hydrator.bodyFor(item)?.text).toBe("FROM_CACHE");
   });
 
@@ -270,6 +279,13 @@ describe("BodyHydrator", () => {
     expect(putBodies).toHaveBeenCalledTimes(1);
     const written = putBodies.mock.calls[0] as unknown as [string, string, CachedItemBody[]];
     expect(written[2][0]?.transcriptKey).toBe("tk3");
+
+    hydrator.requestItems([item], "disclosure");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(putBodies).toHaveBeenCalledTimes(1);
+    expect(hydrator.bodyFor(item)?.text).toBe("BODY_3");
   });
 
   test("keeps remainingPositions pending for the next bounded fetch and resolves only on a body or missingPositions", async () => {
@@ -332,6 +348,49 @@ describe("BodyHydrator", () => {
     hydrator.unpin("disclosure", "tk1");
     hydrator.remember([bodyOf(wireItem(4))]);
     expect(hydrator.bodyFor(first)).toBeUndefined();
+  });
+
+  test("layering history leaves the reader's most recently used body hot", () => {
+    const { hydrator } = makeHydrator({ maxItems: 2 });
+    const first = bodyOf(wireItem(1));
+    const second = bodyOf(wireItem(2));
+    hydrator.remember([first, second]);
+    expect(hydrator.bodyFor(first)).toBe(first);
+    const turns = [{ id: "turn_1", status: "completed", items: [bodyOf(wireItem(1, "")), bodyOf(wireItem(2, ""))] }];
+    expect(layerHydratedTurns(turns, hydrator)[0]?.items[1]?.text).toBe("BODY_2");
+    hydrator.remember([bodyOf(wireItem(3))]);
+    expect(hydrator.bodyFor(first)).toBe(first);
+    expect(layerHydratedTurns(turns, hydrator)[0]?.items[1]?.text).toBe("");
+  });
+
+  test("streaming a reply reuses hydrated history and the settled items beside it", () => {
+    const { hydrator } = makeHydrator();
+    const prior = bodyOf(wireItem(1, ""));
+    const sibling = bodyOf(wireItem(2, "", { turnId: "turn_2" }));
+    const history = { id: "turn_1", status: "completed", items: [prior] };
+    const reply = (text: string) => bodyOf(wireItem(3, text, { turnId: "turn_2", status: "inProgress" }));
+    const tail = { id: "turn_2", status: "inProgress", items: [sibling, reply("a")] };
+    hydrator.remember([bodyOf(wireItem(1)), bodyOf(wireItem(2, "BODY_2", { turnId: "turn_2" }))]);
+
+    const turns = [history, tail];
+    const first = layerHydratedTurns(turns, hydrator);
+    expect(first[0]?.items[0]?.text).toBe("BODY_1");
+    expect(first[1]?.items[0]?.text).toBe("BODY_2");
+    const update = { ...tail, items: [sibling, reply("ab")] };
+    const next = layerHydratedTurns([history, update], hydrator);
+    expect(next[1]?.items[1]?.text).toBe("ab");
+    expect(next[0]).toBe(first[0]);
+    expect(next[1]?.items[0]).toBe(first[1]?.items[0]);
+    expect(layerHydratedTurns(turns, hydrator)).toBe(first);
+
+    hydrator.remember([bodyOf(wireItem(1, "REPLACEMENT"))]);
+    expect(layerHydratedTurns(turns, hydrator)[0]?.items[0]?.text).toBe("REPLACEMENT");
+    hydrator.evictUnpinned();
+    expect(layerHydratedTurns(turns, hydrator)).toBe(turns);
+    hydrator.remember([bodyOf(wireItem(1))]);
+    expect(layerHydratedTurns(turns, hydrator)[0]?.items[0]?.text).toBe("BODY_1");
+    hydrator.close();
+    expect(layerHydratedTurns(turns, hydrator)).toBe(turns);
   });
 
   test("honors the byte cap and never mutates layer inputs", () => {
@@ -404,6 +463,30 @@ describe("BodyHydrator", () => {
     expect(hydrator.bodyFor(scanned)).toBeUndefined();
     expect(hydrator.isPinned("liveWrite", "tk7")).toBe(false);
   });
+
+  test("persists a resident body once for each resident item lifetime", async () => {
+    const putBodies = vi.fn(async (): Promise<CacheWriteOutcome> => "applied");
+    const { hydrator } = makeHydrator({ port: fakePort({ putBodies }) });
+    const resident = bodyOf(wireItem(9, "FULL BODY"));
+    hydrator.remember([resident]);
+    const request = bodyOf(wireItem(9, ""));
+
+    hydrator.requestItems([request], "disclosure");
+    hydrator.requestItems([request], "disclosure");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(putBodies).toHaveBeenCalledTimes(1);
+
+    const replacement = bodyOf(wireItem(9, "REPLACED BODY"));
+    hydrator.remember([replacement]);
+    hydrator.requestItems([request], "disclosure");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(putBodies).toHaveBeenCalledTimes(2);
+    expect(hydrator.bodyFor(request)?.text).toBe("REPLACED BODY");
+  });
 });
 
 describe("normalizeItemToOutline", () => {
@@ -472,6 +555,91 @@ describe("normalizeItemToOutline", () => {
     expect(outline.output).toBe("");
     expect(outline.bodyOmitted).toBe(true);
     expect(item.argumentsJSON).toBe(args);
+  });
+
+  test.each([
+    { label: "a short path", path: "reports/status.html", beyondRawLimit: false },
+    { label: "a long path beyond the raw limit", path: `${"reports/".repeat(300)}status.html`, beyondRawLimit: true },
+  ])("keeps a completed HTML display descriptor with $label on an on-demand outline", ({ path, beyondRawLimit }) => {
+    const displayID = "c".repeat(64);
+    const descriptor = {
+      version: 1,
+      display_id: displayID,
+      snapshot_ref: `html:${displayID}`,
+      path,
+      blob_oid: "d".repeat(40),
+      size_bytes: 1024,
+    };
+    const item = bodyOf(
+      wireItem(1, "", {
+        type: "commandExecution",
+        toolName: "display_html",
+        status: "completed",
+        argumentsJson: JSON.stringify({ path }),
+        output: "published",
+        raw: descriptor,
+      }),
+    );
+    if (beyondRawLimit) {
+      expect(new TextEncoder().encode(JSON.stringify(descriptor)).byteLength).toBeGreaterThan(2 << 10);
+    }
+    const outline = normalizeItemToOutline(item, "on-demand");
+
+    expect(htmlDisplayID(outline)).toBe(displayID);
+    expect(outline.raw).toEqual(beyondRawLimit ? { version: 1, display_id: displayID } : descriptor);
+    expect(outline.argumentsJSON).toBe("");
+    expect(outline.output).toBe("");
+    if (beyondRawLimit) {
+      const renorm = normalizeItemToOutline(outline, "on-demand");
+      expect(htmlDisplayID(renorm)).toBe(displayID);
+      expect(renorm.raw).toEqual({ version: 1, display_id: displayID });
+    }
+  });
+
+  test("strips ordinary tool payloads on an on-demand outline", () => {
+    const ordinary = bodyOf(
+      wireItem(2, "", {
+        type: "commandExecution",
+        toolName: "read_file",
+        status: "completed",
+        argumentsJson: JSON.stringify({ path: "a.go" }),
+        output: "file contents",
+        raw: { result: "payload" },
+      }),
+    );
+    const ordinaryOutline = normalizeItemToOutline(ordinary, "on-demand");
+    expect(htmlDisplayID(ordinaryOutline)).toBeUndefined();
+    expect(ordinaryOutline.raw).toBeUndefined();
+    expect(ordinaryOutline.argumentsJSON).toBe("");
+    expect(ordinaryOutline.output).toBe("");
+    expect(ordinaryOutline.bodyOmitted).toBe(true);
+  });
+
+  test.each([
+    ["pwd\necho done", "pwd"],
+    [`${"x".repeat(118)}🦉`, "x".repeat(118)],
+  ])("keeps only a bounded first command line when storing shell detail on demand", (cmd, target) => {
+    const item = bodyOf(
+      wireItem(1, "", { type: "commandExecution", toolName: "exec_command", argumentsJson: JSON.stringify({ cmd }) }),
+    );
+    const outline = normalizeItemToOutline(item, "on-demand");
+    expect(outline.outlineMeta?.summaryTarget).toBe(target);
+    expect(outline.argumentsJSON).toBe("");
+  });
+
+  test("keeps a use_skill companion doc distinct from the skill target", () => {
+    const item = bodyOf(
+      wireItem(1, "", {
+        type: "commandExecution",
+        toolName: "use_skill",
+        argumentsJson: JSON.stringify({ skill_name: "using-code-mode", doc: "references/api-reference.md" }),
+      }),
+    );
+    const outline = normalizeItemToOutline(item, "on-demand");
+    expect(outline.outlineMeta).toMatchObject({
+      summaryTarget: "using-code-mode",
+      summaryDetail: "references/api-reference.md",
+    });
   });
 
   test("keeps ask_user arguments up to its wider limit without inventing outline metadata", () => {
@@ -633,6 +801,73 @@ describe("normalizeItemToOutline", () => {
     expect(layered.output).toBe("live streaming chunk 1\nchunk 2");
     expect(layered.status).toBe("inProgress");
     expect(layered.outputImages).toEqual([{ src: "blob:live-frame", name: "live.png" }]);
+    expect(layerHydratedItem(liveOverlayRow, hydrator)).toBe(layered);
+    expect(layerHydratedItem(layered, hydrator)).toBe(layered);
+    const update = { ...liveOverlayRow, output: "chunk 3" };
+    expect(layerHydratedItem(update, hydrator).output).toBe(update.output);
+  });
+
+  test("layerHydratedItem keeps a running code cell's live phase raw", () => {
+    const recordedBody = bodyOf(
+      wireItem(1, "", {
+        type: "commandExecution",
+        toolName: "run_code",
+        callId: "call_code",
+        argumentsJson: JSON.stringify({ code: "const settled = 1;" }),
+        output: "recorded output",
+        status: "completed",
+        raw: { code_call: { phases: [{ phase: "done" }] } },
+      }),
+    );
+    const hydrator = new BodyHydrator({
+      client: { threadHistoryItemsFetch: async () => ({ items: [] }) },
+      incarnation: "inc-1",
+    });
+    hydrator.remember([recordedBody]);
+    const liveRaw = { code_call: { phases: [{ phase: "scan" }] } };
+    const liveOverlayRow: ItemModel = {
+      ...normalizeItemToOutline(recordedBody),
+      overlayKey: "tool:call_code",
+      raw: liveRaw,
+      output: "live streaming output",
+      status: "inProgress",
+    };
+
+    const layered = layerHydratedItem(liveOverlayRow, hydrator);
+    expect(layered.raw).toEqual(liveRaw);
+    expect(layered.argumentsJSON).toBe(JSON.stringify({ code: "const settled = 1;" }));
+    expect(layered.output).toBe("live streaming output");
+    expect(layered.status).toBe("inProgress");
+  });
+
+  test("layerHydratedItem keeps a non-code overlay raw off the hydrated body", () => {
+    const recordedRaw = { code_call: { phases: [{ phase: "done" }] } };
+    const recordedBody = bodyOf(
+      wireItem(1, "", {
+        type: "commandExecution",
+        toolName: "run_shell_command",
+        callId: "call_shell",
+        argumentsJson: JSON.stringify({ command: "make test" }),
+        output: "recorded output",
+        status: "completed",
+        raw: recordedRaw,
+      }),
+    );
+    const hydrator = new BodyHydrator({
+      client: { threadHistoryItemsFetch: async () => ({ items: [] }) },
+      incarnation: "inc-1",
+    });
+    hydrator.remember([recordedBody]);
+    const liveOverlayRow: ItemModel = {
+      ...normalizeItemToOutline(recordedBody),
+      overlayKey: "tool:call_shell",
+      raw: { code_call: { phases: [{ phase: "scan" }] } },
+      output: "live streaming output",
+      status: "inProgress",
+    };
+
+    const layered = layerHydratedItem(liveOverlayRow, hydrator);
+    expect(layered.raw).toEqual(recordedRaw);
   });
 
   test("automatic body reads held by a typing landing run after release", async () => {

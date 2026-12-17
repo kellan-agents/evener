@@ -7,6 +7,7 @@ import EvenerCore
 import EvenerDesign
 import HubPairing
 import Observation
+import Synchronization
 import UniformTypeIdentifiers
 #endif
 
@@ -60,8 +61,10 @@ private struct DebugScreenReplacement: ViewModifier {
 /// Launch arguments that open the real app, in a debug build, on any screen
 /// without tapping there. ios/README.md lists them with examples.
 ///
-/// - `-demo [standard|busy|idle|empty]`: run on the demo hub, with no
+/// - `-demo [standard|busy|idle|empty|partial-delete]`: run on the demo hub, with no
 ///   pairing. The scenario is `standard` when none is named.
+///   UI tests also use `approval-testing` for simultaneous requests and
+///   a working turn held for input.
 /// - `-session <which>`: open a session. `<which>` is a session ref, or one
 ///   of the demo's named sessions: `working`, `question`, `approval`,
 ///   `failed`, `long`.
@@ -70,7 +73,9 @@ private struct DebugScreenReplacement: ViewModifier {
 /// - `-push <what>`: push inside the open conversation its first `delegate`
 ///   transcript, its first `job` log, or the `evidence` of its first tool
 ///   call; `evidence:<tool>` the first call of that tool, `evidence:failed`
-///   the first that failed. Without `-session` the demo's working session
+///   the first that failed. `session:<which>` pushes that session's own
+///   transcript, as following a link to it does; `<which>` takes what
+///   `-session` takes. Without `-session` the demo's working session
 ///   is opened.
 /// - `-alert`: retry the demo's failed session, which works for a few
 ///   seconds and then asks for an approval, raising the alert banner.
@@ -78,8 +83,18 @@ private struct DebugScreenReplacement: ViewModifier {
 ///   nothing read from or written to the Keychain, user defaults or disk.
 /// - `-reach <state>`: run, fresh, with one saved hub the app cannot talk
 ///   to, to look at what it says then. `unreachable` never answers,
+///   `lost` answers the first connection and drops it when the first conversation is left,
 ///   `refused` refuses the credential, `app-update` is a hub one protocol
 ///   version ahead of this app, and `hub-update` one behind.
+/// - `-notifications <permission>`: run as if iOS said `undetermined`,
+///   `allowed` or `denied` about notifications, without asking iOS and
+///   without showing any. Asking, when undetermined, is answered allowed.
+/// - `-lateReads <seconds>`: run fresh, and the demo hub answers every
+///   conversation read that arrives in its first `<seconds>` only once they
+///   have passed, as a slow hub would.
+/// - `-backgroundRefresh [seconds]`: each time the app goes to the
+///   background, wait `<seconds>` (5 when none is given) and then run the
+///   background refresh iOS would run, which the simulator never does.
 struct DebugLaunch {
     private var demo: DemoScenario?
     private var session: String?
@@ -87,6 +102,10 @@ struct DebugLaunch {
     private var push: String?
     private var alert = false
     private var reach: String?
+    private var permission: NotificationPermission?
+    private var lateReads: Double?
+    /// How long after going to the background the refresh runs; nil runs none.
+    private(set) var backgroundRefreshDelay: Double?
     private var clipboardURLs: [URL] = []
     /// The app model is built on stores that live in memory only.
     private var startsFresh = false
@@ -108,6 +127,15 @@ struct DebugLaunch {
             case "-alert": alert = true
             case "-fresh": startsFresh = true
             case "-reach": reach = value()
+            case "-notifications":
+                switch value() {
+                case "undetermined": permission = .undetermined
+                case "allowed": permission = .allowed
+                case "denied": permission = .denied
+                default: break
+                }
+            case "-lateReads": lateReads = value().flatMap(Double.init)
+            case "-backgroundRefresh": backgroundRefreshDelay = value().flatMap(Double.init) ?? 5
             case "-clipboardURL":
                 if let address = value(), let url = URL(string: address) { clipboardURLs.append(url) }
             default: break
@@ -119,12 +147,33 @@ struct DebugLaunch {
     /// What the app model is built from when the arguments ask for anything
     /// but the app as it ships; nil otherwise.
     @MainActor var dependencies: AppDependencies? {
-        guard startsFresh || reach != nil else { return nil }
+        guard startsFresh || reach != nil || lateReads != nil else { return nil }
         var dependencies = AppDependencies.fresh
+        if let lateReads {
+            dependencies.makeDemo = { scenario in
+                let demo = DemoHub(scenario: scenario, holdingConversationReads: true)
+                Task {
+                    try? await Task.sleep(for: .seconds(lateReads))
+                    await demo.stopHoldingConversationReads()
+                }
+                return demo
+            }
+        }
         struct NoAnswer: Error {}
         switch reach {
         case "unreachable":
             dependencies.connect = Self.connect { throw NoAnswer() }
+        case "lost":
+            // Answers the first connection, and drops it when the first
+            // conversation is left, so that conversation is saved on the phone
+            // and the hub is gone for good.
+            let demo = DemoHub(scenario: .standard)
+            let answered = Mutex(false)
+            dependencies.connect = Self.connect {
+                let again = answered.withLock { (seen: inout Bool) in defer { seen = true }; return seen }
+                if again { throw NoAnswer() }
+                return HubLostAfterLeavingConversation(try await demo.dialer())
+            }
         case "refused":
             dependencies.connect = Self.connect { throw WireTransportError.unauthorized }
         case "app-update":
@@ -135,6 +184,12 @@ struct DebugLaunch {
             break
         }
         return dependencies
+    }
+
+    /// Notifications that stand in for iOS's when the arguments script the
+    /// permission; nil otherwise.
+    @MainActor var notifications: (any SessionNotifications)? {
+        permission.map(ScriptedNotifications.init)
     }
 
     /// Opens a saved hub's session over `dial` in place of the network.
@@ -148,6 +203,11 @@ struct DebugLaunch {
         case "busy": .busy
         case "idle": .idle
         case "empty": .empty
+        case "approval-testing": .approvalTesting
+        case "queued-approval": .queuedApproval
+        case "paged-activity": .pagedActivity
+        case "partial-delete": .partialDelete
+        case "transcript-rows": .transcriptRows
         default: nil
         }
     }
@@ -201,7 +261,13 @@ struct DebugLaunch {
 
     private var sessionRef: String? {
         guard let session else { return nil }
-        return DemoSessionAlias(rawValue: session).map(DemoHub.ref(of:)) ?? session
+        return Self.sessionRef(named: session)
+    }
+
+    /// A demo session's name, or a literal ref, as a ref.
+    static func sessionRef(named name: String) -> String {
+        if name == "transcript-rows" { return DemoHub.transcriptRowsRef }
+        return DemoSessionAlias(rawValue: name).map(DemoHub.ref(of:)) ?? name
     }
 
     private static func sheet(named name: String, selected: String?) -> AppSheet? {
@@ -234,6 +300,13 @@ struct DebugLaunch {
                 router.push(.jobLog(ownerRef: job.ownerRef, jobId: job.jobId))
             }
             observation.release()
+        case let what where what.hasPrefix("session:"):
+            // `session:<which>` takes a demo session's name or a ref, as
+            // `-session` does, and pushes that session's transcript over
+            // the open conversation, leaving the opened one selected beneath.
+            let named = String(what.dropFirst("session:".count))
+            let ref = sessionRef(named: named)
+            router.push(.session(ref: ref))
         case let what where what == "evidence" || what.hasPrefix("evidence:"):
             // `evidence:<tool>` picks the first call of that tool;
             // `evidence:failed` the first that failed or exited non-zero.
@@ -276,5 +349,58 @@ struct DebugLaunch {
             }
         }
     }
+}
+
+/// Notifications for a debug launch that scripts iOS's answer: the
+/// permission it was given, a prompt answered allowed, and nothing shown,
+/// so a UI test sees each permission state without iOS's own prompt.
+@MainActor
+private final class ScriptedNotifications: SessionNotifications {
+    var opened: (@MainActor (SessionEventTarget) -> Void)?
+    private var current: NotificationPermission
+
+    init(_ permission: NotificationPermission) {
+        current = permission
+    }
+
+    func permission() async -> NotificationPermission { current }
+
+    func requestPermission() async -> NotificationPermission {
+        if current == .undetermined { current = .allowed }
+        return current
+    }
+
+    func post(_ event: SessionEvent) {}
+    func withdraw(_ ids: [String]) {}
+    func delivered() async -> [String] { [] }
+    func setBadge(_ count: Int) {}
+    func flush() async {}
+}
+#endif
+
+#if DEBUG
+/// A socket to the demo hub that closes itself just after the person leaves
+/// the first conversation, once it is saved, so the hub is gone when they
+/// come back to it.
+private final class HubLostAfterLeavingConversation: WireTransport {
+    private let inner: any WireTransport
+    private let dropped = Mutex(false)
+
+    init(_ inner: any WireTransport) { self.inner = inner }
+
+    func send(_ frame: Data) async throws {
+        let text = String(decoding: frame, as: UTF8.self)
+        let isLeaving = text.contains(WireMethod.threadUnsubscribe.name)
+        if isLeaving, !dropped.withLock({ (seen: inout Bool) in defer { seen = true }; return seen }) {
+            Task { [inner] in
+                try? await Task.sleep(for: .milliseconds(500))
+                await inner.close()
+            }
+        }
+        try await inner.send(frame)
+    }
+
+    func receive() async throws -> Data { try await inner.receive() }
+    func close() async { await inner.close() }
 }
 #endif

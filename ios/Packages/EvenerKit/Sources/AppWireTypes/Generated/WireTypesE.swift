@@ -1475,6 +1475,8 @@ public struct EvenerSubagentPreviewResponse: Codable, Hashable, Sendable {
 }
 
 public struct EvenerThread: Codable, Hashable, Sendable {
+    /// Harness identifies a foreign runtime on the owning Source. Native threads omit it.
+    public var harness: String
     public var conversationProvenance: ConversationProvenanceState?
     public var pendingAsk: PendingAskState?
     public var latestExecutionTurnId: String
@@ -1507,6 +1509,10 @@ public struct EvenerThread: Codable, Hashable, Sendable {
     /// TurnCount is the daemon's total completed model-response count. It stays
     /// independent of Turns so a bounded metadata read never loads the transcript.
     public var turnCount: Int
+    /// AcceptedInputTurns counts accepted user inputs, including one whose turn
+    /// has not produced a model response. Together with TurnCount it distinguishes
+    /// a used session from one that has never run.
+    public var acceptedInputTurns: Int
     public var activeTurnId: String
     public var quietForMs: Int?
     public var probeState: ThreadProbeState
@@ -1666,6 +1672,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
     /// model's transcript or any model-visible projection. Absent on old daemons
     /// and source-backed threads that omit the field.
     public var pendingEscalations: [SandboxEscalationRequested]
+    public var pendingAcpPermissions: [ACPPermission]
     /// ReasoningEffort, ReasoningEffortLevels, and SupportsReasoning are the
     /// live reasoning-effort settings for the session's current profile, so a
     /// cold-attached client can render both settings and populate pickers
@@ -1724,6 +1731,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
     public var access: ThreadAccess?
 
     public init(
+        harness: String = "",
         conversationProvenance: ConversationProvenanceState? = nil,
         pendingAsk: PendingAskState? = nil,
         latestExecutionTurnId: String = "",
@@ -1737,6 +1745,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         forkLabel: String = "",
         profile: String = "",
         turnCount: Int = 0,
+        acceptedInputTurns: Int = 0,
         activeTurnId: String = "",
         quietForMs: Int? = nil,
         probeState: ThreadProbeState = ThreadProbeState(rawValue: ""),
@@ -1773,6 +1782,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         pendingQuestion: PendingQuestion? = nil,
         failure: ThreadFailure? = nil,
         pendingEscalations: [SandboxEscalationRequested] = [],
+        pendingAcpPermissions: [ACPPermission] = [],
         reasoningEffort: String = "",
         reasoningEffortLevels: [String] = [],
         supportsReasoning: Bool = false,
@@ -1784,6 +1794,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         subagents: SubagentTally? = nil,
         access: ThreadAccess? = nil
     ) {
+        self.harness = harness
         self.conversationProvenance = conversationProvenance
         self.pendingAsk = pendingAsk
         self.latestExecutionTurnId = latestExecutionTurnId
@@ -1797,6 +1808,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         self.forkLabel = forkLabel
         self.profile = profile
         self.turnCount = turnCount
+        self.acceptedInputTurns = acceptedInputTurns
         self.activeTurnId = activeTurnId
         self.quietForMs = quietForMs
         self.probeState = probeState
@@ -1833,6 +1845,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         self.pendingQuestion = pendingQuestion
         self.failure = failure
         self.pendingEscalations = pendingEscalations
+        self.pendingAcpPermissions = pendingAcpPermissions
         self.reasoningEffort = reasoningEffort
         self.reasoningEffortLevels = reasoningEffortLevels
         self.supportsReasoning = supportsReasoning
@@ -1846,6 +1859,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case harness
         case conversationProvenance
         case pendingAsk
         case latestExecutionTurnId
@@ -1859,6 +1873,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         case forkLabel
         case profile
         case turnCount
+        case acceptedInputTurns
         case activeTurnId
         case quietForMs
         case probeState
@@ -1895,6 +1910,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         case pendingQuestion
         case failure
         case pendingEscalations
+        case pendingAcpPermissions
         case reasoningEffort
         case reasoningEffortLevels
         case supportsReasoning
@@ -1913,6 +1929,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
             return
         }
         let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.harness = try container.decodeIfPresent(String.self, forKey: .harness) ?? ""
         self.conversationProvenance = try container.decodeIfPresent(ConversationProvenanceState.self, forKey: .conversationProvenance)
         self.pendingAsk = try container.decodeIfPresent(PendingAskState.self, forKey: .pendingAsk)
         self.latestExecutionTurnId = try container.decodeIfPresent(String.self, forKey: .latestExecutionTurnId) ?? ""
@@ -1926,6 +1943,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         self.forkLabel = try container.decodeIfPresent(String.self, forKey: .forkLabel) ?? ""
         self.profile = try container.decodeIfPresent(String.self, forKey: .profile) ?? ""
         self.turnCount = try container.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
+        self.acceptedInputTurns = try container.decodeIfPresent(Int.self, forKey: .acceptedInputTurns) ?? 0
         self.activeTurnId = try container.decodeIfPresent(String.self, forKey: .activeTurnId) ?? ""
         self.quietForMs = try container.decodeIfPresent(Int.self, forKey: .quietForMs)
         self.probeState = try container.decodeIfPresent(ThreadProbeState.self, forKey: .probeState) ?? ThreadProbeState(rawValue: "")
@@ -1962,6 +1980,7 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         self.pendingQuestion = try container.decodeIfPresent(PendingQuestion.self, forKey: .pendingQuestion)
         self.failure = try container.decodeIfPresent(ThreadFailure.self, forKey: .failure)
         self.pendingEscalations = try container.decodeIfPresent([SandboxEscalationRequested].self, forKey: .pendingEscalations) ?? []
+        self.pendingAcpPermissions = try container.decodeIfPresent([ACPPermission].self, forKey: .pendingAcpPermissions) ?? []
         self.reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? ""
         self.reasoningEffortLevels = try container.decodeIfPresent([String].self, forKey: .reasoningEffortLevels) ?? []
         self.supportsReasoning = try container.decodeIfPresent(Bool.self, forKey: .supportsReasoning) ?? false
@@ -1976,6 +1995,9 @@ public struct EvenerThread: Codable, Hashable, Sendable {
 
     public func encode(to encoder: any Encoder) throws {
         var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        if !self.harness.isEmpty {
+            try container.encode(self.harness, forKey: .harness)
+        }
         try container.encodeIfPresent(self.conversationProvenance, forKey: .conversationProvenance)
         try container.encodeIfPresent(self.pendingAsk, forKey: .pendingAsk)
         if !self.latestExecutionTurnId.isEmpty {
@@ -2008,6 +2030,9 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         }
         if self.turnCount != 0 {
             try container.encode(self.turnCount, forKey: .turnCount)
+        }
+        if self.acceptedInputTurns != 0 {
+            try container.encode(self.acceptedInputTurns, forKey: .acceptedInputTurns)
         }
         if !self.activeTurnId.isEmpty {
             try container.encode(self.activeTurnId, forKey: .activeTurnId)
@@ -2096,6 +2121,9 @@ public struct EvenerThread: Codable, Hashable, Sendable {
         try container.encodeIfPresent(self.failure, forKey: .failure)
         if !self.pendingEscalations.isEmpty {
             try container.encode(self.pendingEscalations, forKey: .pendingEscalations)
+        }
+        if !self.pendingAcpPermissions.isEmpty {
+            try container.encode(self.pendingAcpPermissions, forKey: .pendingAcpPermissions)
         }
         if !self.reasoningEffort.isEmpty {
             try container.encode(self.reasoningEffort, forKey: .reasoningEffort)

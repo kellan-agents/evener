@@ -1369,6 +1369,7 @@ function fakeCachePort(overrides: Partial<TranscriptCachePort> = {}): Transcript
 
 function HydrationHarness({
   model,
+  rows: suppliedRows,
   hydrator,
   port,
   itemsFetch,
@@ -1377,6 +1378,7 @@ function HydrationHarness({
   cancelFindOlder = () => {},
 }: {
   model: ThreadModel;
+  rows?: ReturnType<typeof transcriptRowsForProjection>;
   hydrator: BodyHydrator;
   port?: TranscriptCachePort;
   itemsFetch: (positions: readonly ThreadItemPosition[]) => Promise<ThreadHistoryItemsFetchResponse>;
@@ -1392,7 +1394,10 @@ function HydrationHarness({
     getVisibleRange: () => null,
   });
   const ownerDocument = useOwnedDocument(portEl);
-  const rows = useMemo(() => transcriptRowsForProjection(projectThread(model, HYDRATION_CONFIG)), [model]);
+  const rows = useMemo(
+    () => suppliedRows ?? transcriptRowsForProjection(projectThread(model, HYDRATION_CONFIG)),
+    [model, suppliedRows],
+  );
   const find = useFindInSession({
     ref: REF,
     paneId: "pane_hydration",
@@ -1454,6 +1459,23 @@ function hydraOlder(): void {
 function hydraNewer(): void {
   fireEvent.keyDown(field(), { key: "Enter", shiftKey: true });
 }
+
+test("Find leaves transcript rows untouched until there is a query", () => {
+  const model = hydrationModel([outlineBody("b", "needle", 0, false)]);
+  const rows = transcriptRowsForProjection(projectThread(model, HYDRATION_CONFIG));
+  const first = rows[0];
+  const read = vi.fn(() => first);
+  Object.defineProperty(rows, 0, { get: read });
+  const hydrator = hydrationHydrator();
+  render(<HydrationHarness model={model} rows={rows} hydrator={hydrator} itemsFetch={servingFetch(new Map()).fetch} />);
+  expect(read).not.toHaveBeenCalled();
+  openHydration();
+  expect(read).not.toHaveBeenCalled();
+  hydraType("needle");
+  expect(read).toHaveBeenCalled();
+  expect(state().count).toBe(1);
+  hydrator.close();
+});
 
 test("typing in an outline transcript reads no body and counts the unread ones as unsearched", async () => {
   const older = outlineBody("b", "a needle preview", 0);
@@ -2384,6 +2406,164 @@ test("the reader's gesture releases the typing hold so the same row can hydrate"
   fireEvent.pointerDown(screen.getByTestId("hydra-port"));
   hydrator.requestItems([landing], "disclosure", true);
   await waitFor(() => expect(fetchCalls[0]).toEqual([landing.position as ThreadItemPosition]));
+  hydrator.close();
+});
+
+test("landing on a swept body without a transcript key releases the previous find pin", async () => {
+  const older = { ...outlineBody("older", "preview older", 0), transcriptKey: undefined };
+  const newer = outlineBody("newer", "preview newer", 1);
+  const newest = outlineBody("newest", "needle preview", 2, false);
+  const script = servingFetch(
+    new Map([
+      ["older", { ...older, text: "needle in older", bodyOmitted: false, transcriptKey: undefined }],
+      ["newer", { ...newer, text: "needle in newer", bodyOmitted: false }],
+    ]),
+  );
+  const hydrator = hydrationHydrator();
+  const pinSpy = vi.spyOn(hydrator, "pin");
+  const unpinSpy = vi.spyOn(hydrator, "unpin");
+  render(
+    <HydrationHarness model={hydrationModel([older, newer, newest])} hydrator={hydrator} itemsFetch={script.fetch} />,
+  );
+  openHydration();
+  hydraType("needle");
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 1, count: 1, more: true }));
+
+  hydraOlder();
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 3, more: false }));
+  expect(pinSpy).toHaveBeenCalledWith("find", newer.transcriptKey);
+
+  hydraOlder();
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 3, count: 3, more: false }));
+  expect(unpinSpy).toHaveBeenCalledWith("find", newer.transcriptKey);
+  expect(pinSpy).toHaveBeenCalledTimes(1);
+  hydrator.close();
+});
+
+test("an older step from a false preview lands on the older hit instead of jumping to the newest hit", async () => {
+  const older = outlineBody("older", "needle in older", 0, false);
+  const falsePreview = outlineBody("preview", "needle preview", 1);
+  const newest = outlineBody("newest", "needle in newest", 2, false);
+  const script = servingFetch(new Map([["preview", { ...falsePreview, text: "plain body", bodyOmitted: false }]]));
+  const hydrator = hydrationHydrator();
+  const { rerender } = render(
+    <HydrationHarness model={hydrationModel([older, falsePreview])} hydrator={hydrator} itemsFetch={script.fetch} />,
+  );
+  openHydration();
+  hydraType("needle");
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 1, count: 2, more: true }));
+
+  rerender(
+    <HydrationHarness
+      model={hydrationModel([older, falsePreview, newest])}
+      hydrator={hydrator}
+      itemsFetch={script.fetch}
+    />,
+  );
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 3, more: true }));
+
+  hydraOlder();
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 2, more: false }));
+  expect(script.calls).toEqual([[falsePreview.position]]);
+  hydrator.close();
+});
+
+test("an older step from a false preview with no loaded older hits waits for older history and lands on the older page hit", async () => {
+  const olderPageHit = outlineBody("older-page", "needle in older page", 0, false);
+  const falsePreview = outlineBody("preview", "needle preview", 1);
+  const newest = outlineBody("newest", "needle in newest", 2, false);
+  const script = servingFetch(new Map([["preview", { ...falsePreview, text: "plain body", bodyOmitted: false }]]));
+  const hydrator = hydrationHydrator();
+  const findOlder = vi.fn();
+  const { rerender } = render(
+    <HydrationHarness
+      model={hydrationModel([falsePreview])}
+      hydrator={hydrator}
+      itemsFetch={script.fetch}
+      olderPageKey="page-1"
+      findOlder={findOlder}
+    />,
+  );
+  openHydration();
+  hydraType("needle");
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 1, count: 1, more: true }));
+
+  rerender(
+    <HydrationHarness
+      model={hydrationModel([falsePreview, newest])}
+      hydrator={hydrator}
+      itemsFetch={script.fetch}
+      olderPageKey="page-1"
+      findOlder={findOlder}
+    />,
+  );
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 2, more: true }));
+
+  hydraOlder();
+  await waitFor(() => expect(script.calls).toEqual([[falsePreview.position]]));
+  await waitFor(() => expect(findOlder).toHaveBeenCalled());
+  // Even while waiting for the older page, Find must not jump to the newer hit.
+  expect(state()).toEqual({ status: "searching", position: 0, count: 1, more: true });
+
+  // Older page arrives: the resumed sweep lands on the older hit (position 2 of 2),
+  // not the newest hit (position 1 of 2).
+  rerender(
+    <HydrationHarness
+      model={hydrationModel([olderPageHit, falsePreview, newest])}
+      hydrator={hydrator}
+      itemsFetch={script.fetch}
+      olderPageKey={null}
+      findOlder={findOlder}
+    />,
+  );
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 2, more: false }));
+  hydrator.close();
+});
+
+test("a newer step from no current match adopts the newest swept body", async () => {
+  const newest = outlineBody("newest", "preview newest", 0);
+  const middle = outlineBody("middle", "preview middle", 1);
+  const top = outlineBody("top", "needle in top", 2, false);
+  const newestBody = { ...newest, text: "needle in newest", bodyOmitted: false };
+  const middleBody = { ...middle, text: "needle in middle", bodyOmitted: false };
+  const script = servingFetch(
+    new Map([
+      ["newest", newestBody],
+      ["middle", middleBody],
+    ]),
+  );
+  const hydrator = hydrationHydrator();
+  const pinSpy = vi.spyOn(hydrator, "pin");
+  const { rerender } = render(
+    <HydrationHarness model={hydrationModel([newest, middle, top])} hydrator={hydrator} itemsFetch={script.fetch} />,
+  );
+  openHydration();
+  hydraType("needle");
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 1, count: 1, more: true }));
+
+  hydraOlder();
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 2, count: 3, more: false }));
+  expect(hydrator.bodyFor(newest)).toBeUndefined();
+
+  rerender(
+    <HydrationHarness
+      model={hydrationModel([
+        newest,
+        outlineBody("middle", "plain text", 1, false),
+        outlineBody("top", "plain text", 2, false),
+      ])}
+      hydrator={hydrator}
+      itemsFetch={script.fetch}
+    />,
+  );
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 0, count: 1, more: false }));
+  expect(hydrator.bodyFor(newest)).toBeUndefined();
+  pinSpy.mockClear();
+
+  hydraNewer();
+  await waitFor(() => expect(state()).toEqual({ status: "matches", position: 1, count: 1, more: false }));
+  expect(pinSpy).toHaveBeenCalledWith("find", newest.transcriptKey);
+  expect(hydrator.bodyFor(newest)).toMatchObject({ id: "newest", text: "needle in newest", bodyOmitted: false });
   hydrator.close();
 });
 

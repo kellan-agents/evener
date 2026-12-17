@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"primeradiant.com/evener/appwire"
 )
 
 // FuzzEventDataProgram runs every member of the sealed event payload set
@@ -85,6 +87,7 @@ func eventDataProgramCases(text string, n int, flag bool) []eventDataProgramCase
 		{JobFinishedData{JobID: text, JobType: text, Status: text, Reason: text, ExitCode: &exitCode, ParentDelegateID: text}, EventJobFinished},
 		{DelegateUpdatedData{DelegateID: text, OwnerSessionID: text, RootSessionID: text, ChildSessionID: text, TranscriptRef: text, Type: "delegate", Lifecycle: text, Phase: text, Status: text, Resumable: flag, ProjectionRevision: uint64(n), Message: json.RawMessage("null"), StructuredResult: json.RawMessage("null")}, EventDelegateUpdated},
 		{PluginLoadedData{Name: text, Dir: text, SkillCount: n}, EventPluginLoaded},
+		{ToolInventoryData{Tools: []appwire.EvenerToolInfo{{Name: text, Source: text}}}, EventToolInventoryChanged},
 		{HookStartData{Event: text, HookType: text, Matcher: text, PluginName: text}, EventHookStart},
 		{HookEndData{Event: text, HookType: text, Matcher: text, PluginName: text, ExitCode: n, DurationMS: int64(n)}, EventHookEnd},
 		{ForkSummaryData{Turn: n}, EventForkSummary},
@@ -98,12 +101,14 @@ func eventDataProgramCases(text string, n int, flag bool) []eventDataProgramCase
 		{GoalUpdatedData{Goal: &GoalStateData{Objective: text, Status: text, Iterations: n}}, EventGoalUpdated},
 		{NotesUpdatedData{HumanNote: text, AgentNote: text}, EventNotesUpdated},
 		{UrlsUpdatedData{URLs: []SessionURLData{{ID: text, URL: text, Label: text, AddedBy: text, AddedAt: int64(n)}}}, EventUrlsUpdated},
-		{SandboxEscalationRequestedData{EscalationID: text, Mode: text, Tool: text, PartiallyRan: flag}, EventSandboxEscalationRequested},
+		{SandboxEscalationRequestedData{EscalationID: text, Mode: text, Tool: text, PartiallyRan: flag, OuterCallID: text, InnerCallID: text}, EventSandboxEscalationRequested},
 		{SandboxEscalationResolvedData{EscalationID: text}, EventSandboxEscalationResolved},
 		{RoundStartedData{RoundID: text}, EventRoundStarted},
 		{RoundEndedData{RoundID: text}, EventRoundEnded},
 		{ExecutionStartedData{TurnID: text}, EventExecutionStarted},
 		{ExecutionFirstRecordedData{TurnID: text}, EventExecutionFirstRecorded},
 		{ExecutionEndedData{TurnID: text, Status: text}, EventExecutionEnded},
+		{SubLMUsageData{QueryID: text, AttemptGroupID: text, CellID: text, OuterCallID: text, RequestedRoute: text, ActualRoute: text, DurationMS: int64(n), Status: text}, EventSubLMUsage},
+		{CodeCallActivityData{OuterCallID: text, InnerCallID: text, CellID: text, Kind: "tool", Name: text, Intent: text, Phase: text, Status: "completed", DurationMS: int64(n), Error: text, LaunchedHandle: text}, EventCodeCallActivity},
 	}
 }

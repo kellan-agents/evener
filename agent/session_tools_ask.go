@@ -67,11 +67,15 @@ func (s *Session) isSubagentSession() bool {
 	return s.cfg.spawn.parentSessionID != "" || s.restoredMetaIsSubagent
 }
 
+func interactiveRootSession(cfg SessionConfig, subagent bool) bool {
+	return !cfg.NonInteractive && cfg.spawn.parentSessionID == "" && !subagent
+}
+
 // isInteractiveRoot reports whether this session is an interactive
 // human-partner root session. Unlike hasHumanPartnerToAsk, an attached
 // --ask-responder does not make a one-shot headless run interactive.
 func (s *Session) isInteractiveRoot() bool {
-	return !s.cfg.NonInteractive && !s.isSubagentSession()
+	return interactiveRootSession(s.cfg, s.isSubagentSession())
 }
 
 // hasHumanPartnerToAsk reports whether someone can answer this session: an
@@ -201,6 +205,7 @@ func (s *Session) setAskPendingLocked(pending []askQuestion) {
 	s.askPending = pending
 	s.askPendingCallArgs = nil
 	s.askPendingCallIDs = nil
+	s.syncIdleBlockedLocked()
 }
 
 // appendAskPendingLocked is the live ask_user Exec's own mutation: it
@@ -232,6 +237,7 @@ func (s *Session) appendAskPendingLocked(parsed []askQuestion, argsJSON []byte, 
 	s.askPendingCallArgs = append(s.askPendingCallArgs, argsJSON)
 	s.askPendingCallIDs = append(s.askPendingCallIDs, appwire.PendingAskCall{TurnID: s.execution.turnID, CallID: callID})
 	s.askPendingRevision++
+	s.syncIdleBlockedLocked()
 }
 
 // pendingAskTurnIDs reads the same pending set durable admission will clear.
@@ -332,6 +338,7 @@ func (s *Session) clearAskPendingResolutionLocked(resolution *schema.AskResoluti
 	}
 	s.askPending = remaining
 	s.askPendingRevision++
+	s.syncIdleBlockedLocked()
 	stillPending := make(map[appwire.PendingAskCall]bool, len(remaining))
 	for _, question := range remaining {
 		stillPending[appwire.PendingAskCall{TurnID: question.TurnID, CallID: question.CallID}] = true

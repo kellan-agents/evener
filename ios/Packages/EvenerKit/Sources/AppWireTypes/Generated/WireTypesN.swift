@@ -706,6 +706,48 @@ public struct NavigationProjectCatalogMetadata: Codable, Hashable, Sendable {
     }
 }
 
+public struct NavigationProjectMember: Codable, Hashable, Sendable {
+    public var key: String
+    public var source: String
+    public var workingDir: String
+
+    public init(
+        key: String = "",
+        source: String = "",
+        workingDir: String = ""
+    ) {
+        self.key = key
+        self.source = source
+        self.workingDir = workingDir
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case key
+        case source
+        case workingDir = "working_dir"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        if try decoder.singleValueContainer().decodeNil() {
+            self = NavigationProjectMember()
+            return
+        }
+        let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = try container.decodeIfPresent(String.self, forKey: .key) ?? ""
+        self.source = try container.decodeIfPresent(String.self, forKey: .source) ?? ""
+        self.workingDir = try container.decodeIfPresent(String.self, forKey: .workingDir) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(self.key, forKey: .key)
+        try container.encode(self.source, forKey: .source)
+        if !self.workingDir.isEmpty {
+            try container.encode(self.workingDir, forKey: .workingDir)
+        }
+    }
+}
+
 public struct NavigationProjectMetadata: Codable, Hashable, Sendable {
     public var generationId: String
     public var revision: UInt
@@ -998,6 +1040,10 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
     /// owner — a delete, or a per-source favorite/archive decision — can refuse
     /// or address each owner instead of guessing which host a mutation means.
     public var sources: [String]
+    /// Members lists the per-source projects folded into this row when it was
+    /// coalesced by git repository across hosts. Absent on an ordinary project,
+    /// whose Key, Sources and WorkingDir address every owner directly.
+    public var members: [NavigationProjectMember]
     public var sessionCount: Int
 
     public init(
@@ -1015,6 +1061,7 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
         isArchived: Bool = false,
         favorite: Bool = false,
         sources: [String] = [],
+        members: [NavigationProjectMember] = [],
         sessionCount: Int = 0
     ) {
         self.key = key
@@ -1031,6 +1078,7 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
         self.isArchived = isArchived
         self.favorite = favorite
         self.sources = sources
+        self.members = members
         self.sessionCount = sessionCount
     }
 
@@ -1049,6 +1097,7 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
         case isArchived = "is_archived"
         case favorite
         case sources
+        case members
         case sessionCount = "session_count"
     }
 
@@ -1072,6 +1121,7 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
         self.isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         self.favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         self.sources = try container.decodeIfPresent([String].self, forKey: .sources) ?? []
+        self.members = try container.decodeIfPresent([NavigationProjectMember].self, forKey: .members) ?? []
         self.sessionCount = try container.decodeIfPresent(Int.self, forKey: .sessionCount) ?? 0
     }
 
@@ -1114,6 +1164,9 @@ public struct NavigationProjectSummary: Codable, Hashable, Sendable {
         }
         if !self.sources.isEmpty {
             try container.encode(self.sources, forKey: .sources)
+        }
+        if !self.members.isEmpty {
+            try container.encode(self.members, forKey: .members)
         }
         try container.encode(self.sessionCount, forKey: .sessionCount)
     }
@@ -1765,10 +1818,9 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
     /// the row in NeedsYou like a question, but it is not one: AskPending stays
     /// false. Additive: an older hub omits it, decoding as false.
     public var awaitingAnswer: Bool
-    /// ApprovalPending is true while the session is blocked on a sandbox
-    /// escalation a human must allow or deny (M7). The row keeps its real State
-    /// ("active": the escalation blocks mid-turn); the flag says why the session
-    /// is in NeedsYou, beside AskPending for a question.
+    /// ApprovalPending puts a session waiting on a native sandbox escalation
+    /// or an ACP permission in Needs You without changing its State. The
+    /// harness's permission options belong to the conversation, not this row.
     public var approvalPending: Bool
     /// ApprovalTool and ApprovalTarget say what the oldest pending escalation
     /// asks for, so the row can say why it waits ("wants to write outside the
@@ -1780,6 +1832,14 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
     /// bound and the target to the label bound.
     public var approvalTool: String
     public var approvalTarget: String
+    /// WakePending is true while the session's live entry owns anything that
+    /// can wake it: a running non-agent job, a live child, or an armed watch
+    /// on the row (the hub's one wake-source predicate). It is the raw fact
+    /// beside State — a working session carries it too — so a client derives
+    /// its resting presentation from the flag without re-deriving the
+    /// sources. Absent when the session owns nothing that can wake it, and
+    /// from an older hub.
+    public var wakePending: Bool
     /// Question is the first question of the session's pending ask (S1b). It
     /// is present only on a row that carries AskPending and whose daemon named
     /// the question.
@@ -1819,6 +1879,9 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
     /// row's unread dot for it. Absent when it is not, and from an
     /// older hub.
     public var archived: Bool
+    /// DeletesChildren says a single-session delete also permanently removes
+    /// this row's delegated child transcripts: an ACP root's whole tree.
+    public var deletesChildren: Bool
     public var updatedAt: String?
     /// CreatedAt is when the session started. A project's rows are ordered by
     /// it, newest first, so a client that joins the Current and Recent tiers
@@ -1884,6 +1947,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         approvalPending: Bool = false,
         approvalTool: String = "",
         approvalTarget: String = "",
+        wakePending: Bool = false,
         question: NavigationQuestion? = nil,
         failure: NavigationFailure? = nil,
         lastMessage: String = "",
@@ -1891,6 +1955,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         dormant: Bool = false,
         offline: Bool = false,
         archived: Bool = false,
+        deletesChildren: Bool = false,
         updatedAt: String? = nil,
         createdAt: String? = nil,
         moreSubagents: Int = 0,
@@ -1924,6 +1989,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         self.approvalPending = approvalPending
         self.approvalTool = approvalTool
         self.approvalTarget = approvalTarget
+        self.wakePending = wakePending
         self.question = question
         self.failure = failure
         self.lastMessage = lastMessage
@@ -1931,6 +1997,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         self.dormant = dormant
         self.offline = offline
         self.archived = archived
+        self.deletesChildren = deletesChildren
         self.updatedAt = updatedAt
         self.createdAt = createdAt
         self.moreSubagents = moreSubagents
@@ -1966,6 +2033,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         case approvalPending = "approval_pending"
         case approvalTool = "approval_tool"
         case approvalTarget = "approval_target"
+        case wakePending = "wake_pending"
         case question
         case failure
         case lastMessage = "last_message"
@@ -1973,6 +2041,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         case dormant
         case offline
         case archived
+        case deletesChildren = "deletes_children"
         case updatedAt = "updated_at"
         case createdAt = "created_at"
         case moreSubagents = "more_subagents"
@@ -2013,6 +2082,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         self.approvalPending = try container.decodeIfPresent(Bool.self, forKey: .approvalPending) ?? false
         self.approvalTool = try container.decodeIfPresent(String.self, forKey: .approvalTool) ?? ""
         self.approvalTarget = try container.decodeIfPresent(String.self, forKey: .approvalTarget) ?? ""
+        self.wakePending = try container.decodeIfPresent(Bool.self, forKey: .wakePending) ?? false
         self.question = try container.decodeIfPresent(NavigationQuestion.self, forKey: .question)
         self.failure = try container.decodeIfPresent(NavigationFailure.self, forKey: .failure)
         self.lastMessage = try container.decodeIfPresent(String.self, forKey: .lastMessage) ?? ""
@@ -2020,6 +2090,7 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         self.dormant = try container.decodeIfPresent(Bool.self, forKey: .dormant) ?? false
         self.offline = try container.decodeIfPresent(Bool.self, forKey: .offline) ?? false
         self.archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        self.deletesChildren = try container.decodeIfPresent(Bool.self, forKey: .deletesChildren) ?? false
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
         self.moreSubagents = try container.decodeIfPresent(Int.self, forKey: .moreSubagents) ?? 0
@@ -2074,6 +2145,9 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         if !self.approvalTarget.isEmpty {
             try container.encode(self.approvalTarget, forKey: .approvalTarget)
         }
+        if self.wakePending {
+            try container.encode(self.wakePending, forKey: .wakePending)
+        }
         try container.encodeIfPresent(self.question, forKey: .question)
         try container.encodeIfPresent(self.failure, forKey: .failure)
         if !self.lastMessage.isEmpty {
@@ -2090,6 +2164,9 @@ public struct NavigationSessionSummary: Codable, Hashable, Sendable {
         }
         if self.archived {
             try container.encode(self.archived, forKey: .archived)
+        }
+        if self.deletesChildren {
+            try container.encode(self.deletesChildren, forKey: .deletesChildren)
         }
         try container.encodeIfPresent(self.updatedAt, forKey: .updatedAt)
         try container.encodeIfPresent(self.createdAt, forKey: .createdAt)

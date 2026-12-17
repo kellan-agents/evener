@@ -7,6 +7,7 @@ import (
 
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/hubapi"
+	"primeradiant.com/evener/internal/appwiregen"
 )
 
 // Go types reachable from the catalog that implement their own JSON encoding
@@ -34,9 +35,13 @@ var shapePreservingJSON = map[reflect.Type]string{
 	reflect.TypeFor[appwire.SessionDelegatesResponse](): "encode writes nil delegates as []",
 	reflect.TypeFor[appwire.SessionJobsResponse]():      "encode writes nil jobs as []",
 	reflect.TypeFor[appwire.SessionWatchesResponse]():   "encode writes nil watches as []",
-	reflect.TypeFor[hubapi.NavigationEntityRecord]():    "decode only rejects unknown fields and trailing JSON",
-	reflect.TypeFor[hubapi.NavigationOrderContainer]():  "decode only rejects unknown fields and trailing JSON",
-	reflect.TypeFor[hubapi.NavigationDelta]():           "encode writes nil arrays as []",
+	// The resolve request is a human-only procedure: decode rejects the
+	// actor metadata nothing on this wire ever writes, so the generated
+	// three-field type is the whole wire shape.
+	reflect.TypeFor[appwire.ACPPermissionResolveParams](): "decode only rejects unknown fields",
+	reflect.TypeFor[hubapi.NavigationEntityRecord]():      "decode only rejects unknown fields and trailing JSON",
+	reflect.TypeFor[hubapi.NavigationOrderContainer]():    "decode only rejects unknown fields and trailing JSON",
+	reflect.TypeFor[hubapi.NavigationDelta]():             "encode writes nil arrays as []",
 	// NavigationSnapshot also writes nil metadata as {}; fieldOverrides gives
 	// the Swift field that zero value.
 	reflect.TypeFor[hubapi.NavigationSnapshot](): "encode writes nil arrays as [] and nil metadata as {}",
@@ -71,6 +76,24 @@ var wireExtraFields = map[reflect.Type]reflect.Type{
 	reflect.TypeFor[appwire.ThreadReadParams](): reflect.TypeFor[struct {
 		WindowTransfer *appwire.ThreadWindowTransfer `json:"windowTransfer,omitempty"` //nolint:tagliatelle // the wire name ThreadReadParams.MarshalJSON writes
 	}](),
+}
+
+// jsonFieldsWithExtras returns t's JSON-visible fields plus the fields a
+// custom marshaler adds (wireExtraFields), which follow t's own; an extra
+// struct may name a type with its own extras. The shared walker resolves
+// encoding/json's rules for everything; this hook only appends.
+func jsonFieldsWithExtras(t reflect.Type) []appwiregen.WireField {
+	fields := appwiregen.WireFields(t)
+	if extra, ok := wireExtraFields[t]; ok {
+		for _, ef := range jsonFieldsWithExtras(extra) {
+			// The json:"-" field this stands in for documents itself as
+			// absent from the client schema, which is no longer true here, so
+			// the extra field carries no doc comment.
+			ef.Index = append([]int{t.NumField()}, ef.Index...)
+			fields = append(fields, ef)
+		}
+	}
+	return fields
 }
 
 // fieldOverrides adjusts single generated fields, keyed by JSON name, where a
@@ -132,7 +155,7 @@ func accountedCustomJSON(t reflect.Type) bool {
 func (r *registry) checkCustomJSON() {
 	for t := range r.seen {
 		if method := customJSONMethod(t); method != "" && !accountedCustomJSON(t) {
-			panic(fmt.Sprintf("appwireswift: %s declares %s; say in custom.go how it shapes the wire before generating Swift for it", typeIdentity(t), method))
+			panic(fmt.Sprintf("appwireswift: %s declares %s; say in custom.go how it shapes the wire before generating Swift for it", appwiregen.TypeIdentity(t), method))
 		}
 	}
 }

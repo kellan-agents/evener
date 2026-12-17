@@ -572,6 +572,8 @@ export function threadFields(resp: ThreadReadResponse, ref: string, now: number)
     ...(thread.evener.instanceId === undefined ? {} : { instanceId: thread.evener.instanceId }),
     name: thread.name ?? "",
     status: thread.status,
+    ...(thread.evener.harness === undefined ? {} : { harness: thread.evener.harness }),
+    ...(thread.evener.failure?.title === undefined ? {} : { failureTitle: thread.evener.failure.title }),
     resumeRequired: thread.evener.resumeRequired ?? false,
     resumeOnlyFoldable: thread.evener.resumeOnlyFoldable ?? false,
     // A read's fields are merged over the existing model, so omitting the key
@@ -605,6 +607,7 @@ export function threadFields(resp: ThreadReadResponse, ref: string, now: number)
     awaitingAnswer: thread.evener.awaitingAnswer ?? false,
     // Go wire-nullable-array rule: omitempty absent means empty, not missing.
     pendingEscalations: thread.evener.pendingEscalations ?? [],
+    ...(thread.evener.pendingAcpPermissions ? { pendingAcpPermissions: thread.evener.pendingAcpPermissions } : {}),
     activeTurnId: activeTurnIdFromThread(thread),
     queue: thread.evener.queue,
     pendingMutations: thread.evener.pendingMutations ?? [],
@@ -622,6 +625,7 @@ export function threadFields(resp: ThreadReadResponse, ref: string, now: number)
           diagnostics: {
             commands: thread.evener.diagnostics.commands?.map((command) => ({ ...command })),
             plugins: thread.evener.diagnostics.plugins?.map((plugin) => ({ name: plugin.name })),
+            tools: thread.evener.diagnostics.tools?.map((tool) => ({ name: tool.name, source: tool.source })),
           },
         }
       : {}),

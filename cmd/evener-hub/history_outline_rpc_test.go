@@ -49,7 +49,7 @@ func TestSavedOutlineReadDeltaAndReplacement(t *testing.T) {
 		completedExecution("turn"),
 	)
 	client := dialHubClientForConfig(t, cfg, appsource.NewRegistry())
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 	params := appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline}
 
 	first, err := client.ThreadHistoryRead(t.Context(), params)
@@ -115,7 +115,7 @@ func TestSavedOutlineTurnsListKeepsOutlineView(t *testing.T) {
 	}
 	cfg, entry, _ := seedIndexedPastSession(t, entries...)
 	client := dialHubClientForConfig(t, cfg, appsource.NewRegistry())
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 
 	first, err := client.ThreadHistoryRead(t.Context(), appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline})
 	if err != nil {
@@ -150,7 +150,7 @@ func TestOutlineUnsupportedIsNotAnsweredFromSavedHistory(t *testing.T) {
 	source.canceled = make(chan struct{})
 	sources.Add(source)
 	client := dialHubClientForConfig(t, cfg, sources)
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 
 	_, err := client.ThreadHistoryRead(t.Context(), appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline})
 	requireOutlineUnsupported(t, err)
@@ -181,7 +181,7 @@ func TestSavedFallbackForOutlineReadIsAFullBoundedWindow(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			sources := appsource.NewRegistry()
 			source := &servingLiveSource{read: appwire.ThreadReadResponse{
-				Thread:         appwire.Thread{ID: entry.Meta.ID, Evener: appwire.EvenerThread{Ref: "local:" + entry.Meta.ID, InstanceID: "new-instance"}},
+				Thread:         appwire.Thread{ID: entry.Row().ID, Evener: appwire.EvenerThread{Ref: "local:" + entry.Row().ID, InstanceID: "new-instance"}},
 				BootGeneration: "42", Epoch: 7,
 			}}
 			source.canceled = make(chan struct{})
@@ -192,7 +192,7 @@ func TestSavedFallbackForOutlineReadIsAFullBoundedWindow(t *testing.T) {
 			client := dialHubClientForConfig(t, cfg, sources)
 
 			response, err := client.ThreadHistoryRead(t.Context(), appwire.ThreadReadParams{
-				Ref: "local:" + entry.Meta.ID, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline,
+				Ref: "local:" + entry.Row().ID, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline,
 				ItemLimit: 100, RequestGeneration: 3,
 				HeldSnapshot: &appwire.SnapshotIdentity{Incarnation: "stale-held", Length: 0},
 			})
@@ -220,7 +220,7 @@ func TestSavedOutlineItemsFetchHydratesPositions(t *testing.T) {
 		completedExecution("turn"),
 	)
 	client := dialHubClientForConfig(t, cfg, appsource.NewRegistry())
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 
 	read, err := client.ThreadHistoryRead(t.Context(), appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline})
 	if err != nil {
@@ -409,7 +409,7 @@ func TestLiveDeltaOnlyReadSkipsSavedFallbackAndEnrichesChanges(t *testing.T) {
 		execution("saved", schema.NewTurn(schema.TurnUserInput, llm.User("saved-only"))),
 		completedExecution("saved"),
 	)
-	sessionID := entry.Meta.ID
+	sessionID := entry.Row().ID
 	cwd := t.TempDir()
 	writeOutputImageFixture(t, cwd, "shot.png", []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
 	sources := appsource.NewRegistry()
@@ -557,7 +557,7 @@ func seedFullViewTurns(t *testing.T, turns int) (hubcore.WebConfig, hubcore.Past
 		)
 	}
 	cfg, entry, _ := seedIndexedPastSession(t, entries...)
-	return cfg, entry, "local:" + entry.Meta.ID
+	return cfg, entry, "local:" + entry.Row().ID
 }
 
 // TestSavedFullViewReadKeepsRaisedLimit proves a saved-index read honors the
@@ -607,8 +607,8 @@ func TestSavedFullViewPackingReadsImageOnce(t *testing.T) {
 		)
 	}
 	cfg, entry, _ := seedIndexedPastSession(t, entries...)
-	ref := "local:" + entry.Meta.ID
-	writeOutputImageFixture(t, entry.Meta.EnvInfo.WorkingDir, "shot.png", []byte("\x89PNG\r\n\x1a\nfixture"))
+	ref := "local:" + entry.Row().ID
+	writeOutputImageFixture(t, entry.Row().WorkingDir, "shot.png", []byte("\x89PNG\r\n\x1a\nfixture"))
 
 	reads := &imageReadLog{}
 	originalReadFile := outputImageReadFile
@@ -767,7 +767,7 @@ func archivedSessionHub(t *testing.T) (*appwire.Client, hubcore.PastEntry) {
 // full-body fallback.
 func TestArchivedOutlineReadStaysOutline(t *testing.T) {
 	client, entry := archivedSessionHub(t)
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 	params := appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline}
 
 	first, err := client.ThreadHistoryRead(t.Context(), params)
@@ -824,7 +824,7 @@ func TestArchivedOutlineReadStaysOutline(t *testing.T) {
 // instead of returning the dead route's error.
 func TestArchivedItemsFetchUsesSavedIndex(t *testing.T) {
 	client, entry := archivedSessionHub(t)
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 
 	read, err := client.ThreadHistoryRead(t.Context(), appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline})
 	if err != nil {
@@ -885,16 +885,16 @@ func TestSavedOutlineReadOmitsHistoricalDelegatesAndKeepsSkills(t *testing.T) {
 		execution("turn-1", schema.NewTurn(schema.TurnAssistant, llm.Assistant("answer"))),
 		completedExecution("turn-1"),
 	)
-	writeSkillFixture(t, filepath.Join(entry.Meta.EnvInfo.WorkingDir, "skills"), "project-skill", "project description")
-	writeSkillFile(t, filepath.Join(entry.Meta.EnvInfo.WorkingDir, "skills", "broken-skill", "SKILL.md"), "---\nname: [\n---\n")
+	writeSkillFixture(t, filepath.Join(entry.Row().WorkingDir, "skills"), "project-skill", "project description")
+	writeSkillFile(t, filepath.Join(entry.Row().WorkingDir, "skills", "broken-skill", "SKILL.md"), "---\nname: [\n---\n")
 
-	delegateDir := filepath.Join(entry.StateDir, "sessions", entry.Meta.ID)
+	delegateDir := filepath.Join(entry.StateDir, "sessions", entry.Row().ID)
 	if err := os.MkdirAll(delegateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	childWriter, err := transcript.NewWriter(filepath.Join(entry.StateDir, "sessions", "child-hist.transcript.jsonl"), transcript.Header{
 		SessionID:       "child-hist",
-		ParentSessionID: entry.Meta.ID,
+		ParentSessionID: entry.Row().ID,
 		ProfileID:       "openai",
 		Model:           "gpt-5",
 	})
@@ -908,7 +908,7 @@ func TestSavedOutlineReadOmitsHistoricalDelegatesAndKeepsSkills(t *testing.T) {
 	descriptor := map[string]any{
 		"child_session_id":  "child-hist",
 		"transcript_ref":    "local:child-hist",
-		"owner_session_id":  entry.Meta.ID,
+		"owner_session_id":  entry.Row().ID,
 		"task":              "historical delegate task",
 		"description":       "historical delegate task",
 		"agent_type":        "explorer",
@@ -945,7 +945,7 @@ func TestSavedOutlineReadOmitsHistoricalDelegatesAndKeepsSkills(t *testing.T) {
 	}
 
 	client := dialHubClientForConfig(t, cfg, appsource.NewRegistry())
-	ref := "local:" + entry.Meta.ID
+	ref := "local:" + entry.Row().ID
 	outlineParams := appwire.ThreadReadParams{Ref: ref, IncludeTurns: true, ItemsView: appwire.ItemsViewOutline}
 
 	requireSavedOutlineDiagnostics := func(t *testing.T, label string, diag *appwire.EvenerDiagnostics) {
@@ -998,18 +998,66 @@ func TestSavedOutlineReadOmitsHistoricalDelegatesAndKeepsSkills(t *testing.T) {
 		t.Fatalf("saved full read skills/diagnostics = %+v, want project-skill and skill diagnostics", fullDiag)
 	}
 
-	mergedOutline, err := mergePastThreadForRead(t.Context(), cfg, outlineParams, appwire.Thread{ID: entry.Meta.ID, SessionID: entry.Meta.ID}, false)
+	mergedOutline, err := mergePastThreadForRead(t.Context(), cfg, outlineParams, appwire.Thread{ID: entry.Row().ID, SessionID: entry.Row().ID}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	requireSavedOutlineDiagnostics(t, "live-descendant outline merge", mergedOutline.Evener.Diagnostics)
 
-	mergedFull, err := mergePastThreadForRead(t.Context(), cfg, appwire.ThreadReadParams{Ref: ref, ItemsView: string(appwire.TurnItemsViewFull)}, appwire.Thread{ID: entry.Meta.ID, SessionID: entry.Meta.ID}, false)
+	mergedFull, err := mergePastThreadForRead(t.Context(), cfg, appwire.ThreadReadParams{Ref: ref, ItemsView: string(appwire.TurnItemsViewFull)}, appwire.Thread{ID: entry.Row().ID, SessionID: entry.Row().ID}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mergedFull.Evener.Diagnostics == nil || len(mergedFull.Evener.Diagnostics.Delegates) != 1 {
 		t.Fatalf("full merge delegates = %+v, want dlg_hist", mergedFull.Evener.Diagnostics)
+	}
+
+	childLive := appwire.Thread{
+		ID: entry.Row().ID, SessionID: entry.Row().ID,
+		Evener: appwire.EvenerThread{
+			Kind:      "subagent",
+			ParentRef: "local:parent",
+			Diagnostics: &appwire.EvenerDiagnostics{
+				Tools: []appwire.EvenerToolInfo{{Name: "read_file", Source: "core"}},
+			},
+		},
+	}
+	mergedChildOutline, err := mergePastThreadForRead(t.Context(), cfg, outlineParams, childLive, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireSavedOutlineDiagnostics(t, "live-descendant outline merge", mergedChildOutline.Evener.Diagnostics)
+	if got := mergedChildOutline.Evener.Diagnostics.Tools; len(got) != 1 || got[0].Name != "read_file" {
+		t.Fatalf("live-descendant outline merge tools = %+v, want the child's own inventory", got)
+	}
+	mergedChildFull, err := mergePastThreadForRead(t.Context(), cfg, appwire.ThreadReadParams{Ref: ref, ItemsView: string(appwire.TurnItemsViewFull)}, childLive, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childFullDiag := mergedChildFull.Evener.Diagnostics
+	if childFullDiag == nil || len(childFullDiag.Delegates) != 1 || childFullDiag.Delegates[0].DelegateID != "dlg_hist" {
+		t.Fatalf("live-descendant full merge delegates = %+v, want dlg_hist", childFullDiag)
+	}
+	if len(childFullDiag.Tools) != 1 || !hasSkill(childFullDiag.Skills, "project-skill") {
+		t.Fatalf("live-descendant full merge diagnostics = %+v, want tools and project-skill", childFullDiag)
+	}
+
+	forkLive := appwire.Thread{
+		ID: entry.Row().ID, SessionID: entry.Row().ID,
+		Evener: appwire.EvenerThread{
+			Kind:      "fork",
+			ParentRef: "local:parent",
+			Diagnostics: &appwire.EvenerDiagnostics{
+				Tools: []appwire.EvenerToolInfo{{Name: "read_file", Source: "core"}},
+			},
+		},
+	}
+	mergedFork, err := mergePastThreadForRead(t.Context(), cfg, outlineParams, forkLive, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mergedFork.Evener.Diagnostics.Tools) != 1 || hasSkill(mergedFork.Evener.Diagnostics.Skills, "project-skill") {
+		t.Fatalf("fork merge diagnostics = %+v, want only the live tools", mergedFork.Evener.Diagnostics)
 	}
 }
 
@@ -1090,7 +1138,10 @@ func TestHubSlimsLiveOutlineDiagnosticsFromOlderDaemon(t *testing.T) {
 			if len(diag.Skills) != 1 || diag.Skills[0].Name != "kept-skill" || diag.TurnSlots == nil || diag.TurnSlots.Cap != 4 {
 				t.Fatalf("outline lost kept fields: %+v", diag)
 			}
-			if len(diag.Tools) != 0 || len(diag.MCP) != 0 || len(diag.Jobs) != 0 || len(diag.Watches) != 0 ||
+			if len(diag.Tools) != 1 || diag.Tools[0].Name != "shell" {
+				t.Fatalf("outline tools = %+v, want the session's tool inventory", diag.Tools)
+			}
+			if len(diag.MCP) != 0 || len(diag.Jobs) != 0 || len(diag.Watches) != 0 ||
 				len(diag.HookEvents) != 0 || len(diag.Agents) != 0 || len(diag.SkillDiagnostics) != 0 {
 				t.Fatalf("outline retained heavy diagnostics: %+v", diag)
 			}

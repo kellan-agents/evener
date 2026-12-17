@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"primeradiant.com/evener/cmd/evener-hub/internal/launchconfig"
+	"primeradiant.com/evener/internal/launchconfig"
 	"primeradiant.com/evener/llm/registry"
 )
 
@@ -368,6 +368,11 @@ func TestMergeGlobalMCPServers_Mode0600SymlinkAndNullDocs(t *testing.T) {
 	_ = os.MkdirAll(dotfiles, 0o700)
 	target := filepath.Join(dotfiles, "mcp.json")
 	if err := os.WriteFile(target, []byte(`{"mcpServers":{"remote":{"command":"remote-cmd"}},"customTop":{"keep":true}}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// os.WriteFile applies the process umask; force the mode the test expects
+	// the merge to preserve.
+	if err := os.Chmod(target, 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, filepath.Join(root, "mcp.json")); err != nil {

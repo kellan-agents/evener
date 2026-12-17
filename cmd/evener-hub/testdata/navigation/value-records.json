@@ -17,6 +17,7 @@
     "approval_pending": true,
     "approval_tool": "write_file",
     "approval_target": "/home/me/sites/docs/index.md",
+    "wake_pending": true,
     "question": {
       "text": "Keep or drop the implied options?",
       "options": [
@@ -37,6 +38,7 @@
     "dormant": true,
     "offline": true,
     "archived": true,
+    "deletes_children": true,
     "created_at": "2026-09-20T09:00:00Z",
     "updated_at": "2026-09-26T12:00:00Z",
     "turn_ended_at": "2026-09-26T11:58:00.123Z",
@@ -81,6 +83,18 @@
       "local",
       "paradise-park"
     ],
+    "members": [
+      {
+        "key": "evener-0123456789",
+        "source": "local",
+        "working_dir": "/Users/jesse/git/evener"
+      },
+      {
+        "key": "evener-9876543210",
+        "source": "paradise-park",
+        "working_dir": "/remote/evener"
+      }
+    ],
     "session_count": 7
   },
   "pin_section": {
@@ -103,7 +117,8 @@
     "attentionSummary": {
       "needsYou": 4,
       "error": 1,
-      "working": 9
+      "working": 9,
+      "waiting": 2
     },
     "sections": {
       "live": {

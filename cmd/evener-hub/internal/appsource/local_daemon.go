@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/internal/appitempaging"
+	"primeradiant.com/evener/internal/daemonprocess"
 	"primeradiant.com/evener/rendezvous"
 )
 
@@ -86,10 +86,8 @@ type LocalDaemonEntry struct {
 	// into EvenerThread.Manager so hub views read the session's own property,
 	// never a hub-side record.
 	Manager bool
-	// PendingEscalation mirrors hubcore.LiveEntry.PendingEscalation — true
-	// while the daemon reports a blocked sandbox-exemption escalation. The
-	// unprobed fallback folds it out of Clear, matching the daemon's own
-	// clear gate (clearBlockedReasonLocked's unresolved-approval-work branch).
+	// PendingEscalation marks a native or ACP approval. It also blocks Clear
+	// when the source must project capabilities without a probe.
 	PendingEscalation bool
 	// PendingEscalations mirrors hubcore.LiveEntry.PendingEscalations: the
 	// blocked escalation cards in raise order. threadFromEntry carries them into
@@ -486,7 +484,7 @@ func (s *LocalDaemonSource) AcquireRelaySession(ref appwire.Ref) (RelaySessionRo
 				if resolveErr != nil {
 					return nil, nil, resolveErr
 				}
-				transport, dialErr := s.dial(ctx, currentEntry.Endpoint, s.client, daemonAuthHeader(currentEntry.HubToken))
+				transport, dialErr := s.dialDaemon(ctx, currentEntry)
 				if dialErr != nil {
 					if callerErr := ctx.Err(); callerErr != nil {
 						return nil, nil, callerErr
@@ -614,9 +612,7 @@ func (s *LocalDaemonSource) ListThreads(ctx context.Context, _ appwire.ThreadLis
 	if err := ctx.Err(); err != nil {
 		return appwire.ThreadListResponse{}, err
 	}
-	sort.SliceStable(out.Data, func(i, j int) bool {
-		return localThreadLess(out.Data[i], out.Data[j])
-	})
+	slices.SortStableFunc(out.Data, localThreadCompare)
 	if err := ctx.Err(); err != nil {
 		return appwire.ThreadListResponse{}, err
 	}
@@ -1129,7 +1125,7 @@ func localDaemonWindowSelectedBytes(turns []appwire.Turn, params appwire.ThreadW
 	total := 0
 	for _, turn := range turns {
 		for _, item := range turn.Items {
-			if !localDaemonWindowIncludesItem(params.ItemTypes, item) {
+			if !params.IncludesItem(item) {
 				continue
 			}
 			size := len(item.Text) + len(item.Delta) + len(item.ArgumentsJSON) + len(item.Description) + len(item.Output) + len(item.Error) + len(item.Raw)
@@ -1143,32 +1139,6 @@ func localDaemonWindowSelectedBytes(turns []appwire.Turn, params appwire.ThreadW
 		}
 	}
 	return total
-}
-
-// localDaemonWindowIncludesItem mirrors the packer's item type predicate,
-// including the source-aware "messages" alias, because the source decides how
-// far to walk a transfer page before the packer sees it.
-func localDaemonWindowIncludesItem(itemTypes []string, item appwire.ThreadItem) bool {
-	if len(itemTypes) == 0 {
-		return true
-	}
-	for _, itemType := range itemTypes {
-		if itemType == item.Type {
-			return true
-		}
-		if itemType != "messages" {
-			continue
-		}
-		switch item.Type {
-		case "agentMessage", "userMessage":
-			return true
-		case "steering":
-			if item.Source == "user" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // ReadThreadAtEntry reads an exact daemon endpoint, including before roster
@@ -1827,7 +1797,7 @@ func (s *LocalDaemonSource) withClientCallMapper(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	transport, err := s.dial(ctx, entry.Endpoint, s.client, daemonAuthHeader(entry.HubToken))
+	transport, err := s.dialDaemon(ctx, entry)
 	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -1851,6 +1821,24 @@ func (s *LocalDaemonSource) withClientCallMapper(
 		return mapCallError(err)
 	}
 	return nil
+}
+
+// dialDaemon dials one local daemon endpoint while holding the listener
+// lifetime lease, so a daemon shutdown cannot close and replace the listener
+// between dial admission and connection establishment.
+func (s *LocalDaemonSource) dialDaemon(ctx context.Context, entry rendezvous.Entry) (appwire.Transport, error) {
+	release, err := daemonprocess.AcquireListenerDial(ctx, entry)
+	if err != nil {
+		if callerErr := ctx.Err(); callerErr != nil {
+			return nil, callerErr
+		}
+		if errors.Is(err, daemonprocess.ErrListenerShuttingDown) {
+			return nil, appwire.RetryableSessionUnavailable("local daemon listener is shutting down")
+		}
+		return nil, appwire.RetryableSessionUnavailable("local daemon listener lifetime unavailable: " + err.Error())
+	}
+	defer release()
+	return s.dial(ctx, entry.Endpoint, s.client, daemonAuthHeader(entry.HubToken))
 }
 
 // localDaemonDialError maps transport-level failures observed during the
@@ -2127,6 +2115,9 @@ func (s *LocalDaemonSource) threadFromEntryAt(item LocalDaemonEntry, builtAt tim
 		},
 		Status: appwire.ThreadStatus{Type: status},
 	}
+	if status == appwire.ThreadStatusActive && item.ProbeState == appwire.ThreadProbeStateFresh && item.PendingEscalation {
+		thread.Status.ActiveFlags = []string{appwire.ThreadActiveFlagWaitingOnApproval}
+	}
 	if tally := item.Subagents; tally != (appwire.SubagentTally{}) {
 		thread.Evener.Subagents = &tally
 	}
@@ -2349,6 +2340,18 @@ func localThreadLess(a, b appwire.Thread) bool {
 		return cmp < 0
 	}
 	return compareLocalOrderText(firstLocalNonEmpty(a.ID, a.SessionID), firstLocalNonEmpty(b.ID, b.SessionID)) < 0
+}
+
+// localThreadCompare is the three-way form of localThreadLess for
+// slices.SortFunc.
+func localThreadCompare(a, b appwire.Thread) int {
+	if localThreadLess(a, b) {
+		return -1
+	}
+	if localThreadLess(b, a) {
+		return 1
+	}
+	return 0
 }
 
 func localThreadUpdatedAt(thread appwire.Thread) int64 {

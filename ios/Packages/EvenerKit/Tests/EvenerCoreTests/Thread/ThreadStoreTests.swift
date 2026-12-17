@@ -698,6 +698,8 @@ struct ThreadStoreTests {
         await settled(handle.store, reads: 2)
         #expect(handle.store.model?.history?.failed?.errorInfo == ErrorInfo.transcriptHistoryFailed.rawValue)
         #expect(handle.store.readFailure?.errorInfo == ErrorInfo.transcriptHistoryFailed.rawValue)
+        // No read can settle a message now, so none is taken before one.
+        #expect(handle.store.provisionalTarget == nil)
         clock.advance(by: .seconds(120))
         #expect(!handle.store.isReading)
         #expect(reads.count == 2)
@@ -708,6 +710,7 @@ struct ThreadStoreTests {
         await settled(handle.store, reads: 3)
         #expect(handle.store.model?.history?.failed == nil)
         #expect(handle.store.readFailure == nil)
+        #expect(handle.store.provisionalTarget != nil)
         handle.release()
     }
 
@@ -724,6 +727,15 @@ struct ThreadStoreTests {
         clock.advance(by: .milliseconds(1))
         await settled(handle.store, reads: 3)
         #expect(handle.store.readFailure == nil)
+        handle.release()
+    }
+
+    @Test func aFirstReadThatFindsTheHistoryFailedTakesNoMessageBeforeARead() async throws {
+        wire.fail(historyRead, with: try hubError(.transcriptHistoryFailed))
+        let handle = stores.open(K.ref)
+        await eventually { handle.store.readFailure != nil && !handle.store.isReading }
+        #expect(handle.store.model == nil)
+        #expect(handle.store.provisionalTarget == nil)
         handle.release()
     }
 
@@ -798,7 +810,7 @@ struct ThreadStoreTests {
         defer { handle.release() }
         let memory = InMemoryPersistence()
         func reader() -> SessionTranscript {
-            SessionTranscript(thread: handle.store, pendingInputs: { [] }, persistence: memory, readingKey: "notice-place")
+            SessionTranscript(thread: handle.store, pendingInputs: { [] }, hubReach: { .connected }, persistence: memory, readingKey: "notice-place")
         }
         let first = reader()
         first.project()
@@ -848,7 +860,7 @@ struct ThreadStoreTests {
         }
         let handle = await opened()
         defer { handle.release() }
-        let reader = SessionTranscript(thread: handle.store, pendingInputs: { [] }, persistence: InMemoryPersistence(), readingKey: "place")
+        let reader = SessionTranscript(thread: handle.store, pendingInputs: { [] }, hubReach: { .connected }, persistence: InMemoryPersistence(), readingKey: "place")
         reader.project(verbosity: preset)
         let presentation = TranscriptPresentation(transcript: reader, thread: handle.store)
         defer { presentation.close() }
@@ -880,11 +892,73 @@ struct ThreadStoreTests {
         if preset == .chat { #expect(!presentation.blocks.contains { $0.id == thoughtBlock }) }
     }
 
-    @Test func aColdOutlineFetchesOnlyTheDemandedBodyAndCachesItsVersion() async throws {
+    @Test func aFailedCallCanBeFoldedWithoutLosingItsFindMatch() async throws {
+        let call = K.item("t", 5) {
+            $0.type = "commandExecution"
+            $0.toolName = "exec_command"
+            $0.output = "partial receipt"
+            $0.error = "exit status 1"
+        }
+        serve([K.turn("t", 9, [call])])
+        let handle = await opened()
+        defer { handle.release() }
+        let reader = SessionTranscript(thread: handle.store, pendingInputs: { [] }, hubReach: { .connected }, persistence: InMemoryPersistence(), readingKey: "place")
+        reader.project(verbosity: .activity)
+        let presentation = TranscriptPresentation(transcript: reader, thread: handle.store)
+        defer { presentation.close() }
+        presentation.beginFind()
+        presentation.setFindQuery("receipt", near: nil)
+        let selected = try #require(presentation.find?.selected?.id)
+        func isOpen() -> Bool? {
+            guard case .row(_, let open) = presentation.blocks.first(where: { $0.id == selected.block })?.content else { return nil }
+            return open
+        }
+        #expect(isOpen() == true)
+        presentation.toggle(selected.block)
+        #expect(isOpen() == false)
+        #expect(presentation.find?.selected?.id == selected)
+        presentation.setFindQuery("partial", near: nil)
+        #expect(isOpen() == true)
+        presentation.endFind()
+        #expect(isOpen() == false)
+    }
+
+    @Test func aFoldedOutlinedThoughtOnScreenAsksForItsBody() async throws {
+        // Its folded line shows its opening words, which only its body has.
         wire.offersHistoryOutlines = true
-        let body = K.item("t", 5) { $0.type = "commandExecution"; $0.toolName = "shell"; $0.output = "body-only needle" }
+        var thought = K.item("t", 5) { $0.type = "reasoning" }
+        thought.bodyOmitted = true
+        thought.outlineMeta = .init(thoughtCharCount: 4_000, thoughtPreview: "So the budget goes in the dispatcher.")
+        serve([K.turn("t", 9, [thought])])
+        let handle = await opened()
+        defer { handle.release() }
+        let reader = SessionTranscript(thread: handle.store, pendingInputs: { [] }, hubReach: { .connected }, persistence: InMemoryPersistence(), readingKey: "place")
+        reader.project(verbosity: .activity)
+        let presentation = TranscriptPresentation(transcript: reader, thread: handle.store)
+        defer { presentation.close() }
+        await eventually { presentation.isReady }
+        let block = try #require(presentation.blocks.first {
+            guard case .row(let row, let open) = $0.content, case .activity(let activity) = row.content else { return false }
+            return activity.family == .reasoning && !open
+        })
+        #expect(presentation.visibleDemand(for: [block.id]).map(\.position) == [try #require(thought.position)])
+    }
+
+    @Test(arguments: [(TranscriptVerbosity.tools, nil as String?), (.tools, ""), (.tools, "harbor.yaml"),
+                      (.activity, "harbor.yaml"), (.full, "harbor.yaml")])
+    func aColdOutlineFetchesOnlyTheDemandedBodyAndCachesItsVersion(preset: TranscriptVerbosity, queryAtTap: String?) async throws {
+        wire.offersHistoryOutlines = true
+        let path = "config/harbor.yaml"
+        let body = K.item("t", 5) {
+            $0.type = "commandExecution"
+            $0.toolName = "read_file"
+            $0.argumentsJson = #"{"file_path":"config/harbor.yaml"}"#
+            $0.output = "1\tretries: 3"
+        }
         var outline = body
         outline.bodyOmitted = true
+        outline.argumentsJson = ""
+        outline.outlineMeta = .init(summaryTarget: path)
         outline.output = ""
         let other = K.item("t", 6) { $0.bodyOmitted = true }
         serve([K.turn("t", 9, [outline, other])])
@@ -895,7 +969,36 @@ struct ThreadStoreTests {
         #expect(try wire.calls(to: historyRead.name).first?.decoded(ThreadReadParams.self).itemsView == "outline")
         #expect(wire.calls(to: fetch.name).isEmpty)
         let position = try #require(body.position)
-        try await handle.store.hydrateBodies(at: [position])
+        let reader = SessionTranscript(thread: handle.store, pendingInputs: { [] }, hubReach: { .connected }, persistence: InMemoryPersistence(), readingKey: "place")
+        reader.project(verbosity: preset)
+        let presentation = TranscriptPresentation(transcript: reader, thread: handle.store)
+        defer { presentation.close() }
+        await eventually { presentation.isReady }
+        presentation.beginFind()
+        presentation.setFindQuery(path, near: nil)
+        let match = try #require(presentation.find?.selected?.id.block)
+        func isOpen() -> Bool? {
+            guard case .step(_, let isOpen) = presentation.blocks.first(where: { $0.id == match })?.content else { return nil }
+            return isOpen
+        }
+        await presentation.hydrateVisible(presentation.visibleDemand(for: [match]))
+        #expect(wire.calls(to: fetch.name).isEmpty)
+        presentation.setFindQuery("", near: nil)
+        #expect(isOpen() == (preset == .activity || preset == .full))
+        if let queryAtTap {
+            presentation.setFindQuery(queryAtTap, near: nil)
+            if !queryAtTap.isEmpty { #expect(presentation.find?.selected?.id.block == match) }
+        } else {
+            presentation.endFind()
+        }
+        try #require(isOpen() == false)
+        presentation.toggle(match)
+        #expect(isOpen() == true)
+        if let queryAtTap, !queryAtTap.isEmpty { #expect(presentation.find?.selected?.id.block == match) }
+        let demand = presentation.visibleDemand(for: [match])
+        if queryAtTap == nil { #expect(demand.map(\.position) == [position]) }
+        await presentation.hydrateVisible(demand)
+        await eventually { handle.store.conversationCheckpoint?.turns.first?.items.first?.output == body.output }
         try await handle.store.hydrateBodies(at: [position])
         #expect(try wire.calls(to: fetch.name).map { try $0.decoded(ThreadHistoryItemsFetchParams.self).positions } == [[position]])
         let items = try #require(handle.store.conversationCheckpoint?.turns.first?.items)

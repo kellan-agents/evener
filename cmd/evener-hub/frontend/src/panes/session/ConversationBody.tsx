@@ -2,6 +2,7 @@ import {
   configFingerprint,
   createTranscriptProjector,
   formatQuoteBlock,
+  needsHarnessReconnect,
   resolveEffectiveConfig,
   sessionActionError,
   type ThreadHistoryItemsFetchResponse,
@@ -22,25 +23,37 @@ import { useStore } from "zustand";
 import { chromeStore, ReaderHeaderPinContext } from "../../shell/chromeStore";
 import { focusedSessionRef } from "../../shell/focusedSession";
 import { useOptionalNeedsYouController } from "../../shell/NeedsYouProvider";
+import { usePaneVisible } from "../../shell/paneVisibility";
 import { navigate, paneToURL, refParam } from "../../shell/routing";
+import { openSessionByRef } from "../../shell/sessionPlacement";
 import { cadenceStateFor } from "../../shell/sessionStatus";
 import { useIsMobile } from "../../shell/useIsMobile";
-import { workspaceStore } from "../../shell/workspace";
-import { controlsFor, recoveryFence } from "../../stores/liveControls";
+import { requestPaneFocus, workspaceStore } from "../../shell/workspace";
+import { controlsFor } from "../../stores/liveControls";
+import { navigationStore } from "../../stores/navigation/store";
 import {
   currentTranscriptCachePort,
   outlineCacheKey,
   transcriptCacheHubScope,
 } from "../../stores/outlineTranscriptSync";
 import { usePrefsStore } from "../../stores/prefs";
-import { ownerRetainedRef } from "../../stores/recoveryFence";
+import { ownerHandoffRef } from "../../stores/recoveryFence";
 import { threadsStore, useOutlineHydrator, useThreadsStore } from "../../stores/threads";
 import { transcriptDisplayStore, useTranscriptDisplayStore } from "../../stores/transcriptDisplay";
 import { useThreadClaim } from "../../stores/useThreadModel";
 import { getWiredClient } from "../../stores/wiredClient";
-import { Button, Cadence, EmptyState, InlineNotice, type VirtualListHandle, VisuallyHidden } from "../../widgets";
+import {
+  Button,
+  Cadence,
+  EmptyState,
+  InlineNotice,
+  useToasts,
+  type VirtualListHandle,
+  VisuallyHidden,
+} from "../../widgets";
 import { useOwnedDocument } from "../../widgets/internal/useOwnedDocument";
 import { zoomPaneCoversConversation } from "../zoom/cascadeCoverage";
+import { ACPPermissionCard } from "./ACPPermissionCard";
 import { SessionChrome } from "./chrome/SessionChrome";
 import { TopNotesPanel } from "./chrome/TopNotesPanel";
 import { ColdStartSkeleton, useColdStartSkeleton } from "./coldStart";
@@ -48,7 +61,6 @@ import { AskDock, AskDockAnnouncements, useAskDockActivationEpoch, useAskDockPen
 import { Composer } from "./composer/Composer";
 import {
   useBlockedMessageEntries,
-  useBlockedMutationEntries,
   useCanceledMessageEntries,
   useEditablePendingMutationIds,
   usePendingMessages,
@@ -86,6 +98,7 @@ import {
   transcriptSourceTurnRowIndexesForRows,
 } from "./transcript/TranscriptBody";
 import { TranscriptDetailControl } from "./transcript/TranscriptDetailControl";
+import { SnapshotSession } from "./transcript/tools/SnapshotWorkspace";
 import { SandboxEscalationOwner, SandboxEscalationRail } from "./transcript/tools/sandboxEscalation";
 import type { TranscriptReadView } from "./transcript/transcriptReadView";
 import { isDormantTranscript } from "./transcript/transcriptVisibility";
@@ -196,6 +209,13 @@ export function ConversationBody({
   render: (parts: ConversationParts) => React.ReactNode;
 }) {
   useThreadClaim(ref, seat.readView ?? undefined);
+
+  // A child can own the route while its parent stays visible. Keep the
+  // parent's placement even when a question replaces the composer menu.
+  const visible = usePaneVisible();
+  useEffect(() => {
+    if (visible) return navigationStore.getState().retainLocation(ref);
+  }, [visible, ref]);
 
   // Opening a conversation marks its session seen on the hub, so the
   // session's unseen dot clears on the phone too.
@@ -334,6 +354,7 @@ function LiveConversationBody({
   // transcript's trailing row below (scrollable content, not the footer).
   const askPending = useAskDockPending(ref);
   const askEpoch = useAskDockActivationEpoch(ref);
+  const acpPermission = model?.pendingAcpPermissions?.[0];
   const approvalPending = (model?.pendingEscalations.length ?? 0) > 0;
   // Editing is an in-progress IME composition, reported by the composer.
   // Editor focus never hides the floating control: a session open autofocuses
@@ -379,7 +400,7 @@ function LiveConversationBody({
   useEffect(() => {
     if (!attentionOwner) setOverlayHeight(0);
   }, [attentionOwner]);
-  const attentionHidden = editing || askPending || approvalPending;
+  const attentionHidden = editing || askPending || approvalPending || !!acpPermission;
   // Production panes borrow the shell's shared owner; a bare conversation
   // fixture outside AppShell has no floating control. The mount flag is one
   // subscribed boolean (see useNextNeedsYouMount), so queue churn re-renders
@@ -693,10 +714,14 @@ function LiveConversationBody({
 
   const showColdStartSkeleton = useColdStartSkeleton(ref, model);
 
-  // A deleted ref never hydrates a fresh model and its cached snapshot is
-  // stale: the seat's deleted face outranks anything this body could render.
-  if (deletedRef) return render({ state: "deleted", content: null, footer: null, cadence: null });
-  if (!model) return render({ state: "loading", content: null, footer: null, cadence: null });
+  // A deleted ref outranks this body and retires its documents; loading has no
+  // owner yet. One keyed provider keeps the seat's identity through the swap.
+  if (deletedRef || !model)
+    return (
+      <SnapshotSession key={ref} sessionRef={deletedRef ? ref : undefined} retire={Boolean(deletedRef)}>
+        {render({ state: deletedRef ? "deleted" : "loading", content: null, footer: null, cadence: null })}
+      </SnapshotSession>
+    );
 
   // A pending row is mounted content even on a turnless transcript: the
   // dormant empty surface yields to the transcript subtree so the pending
@@ -712,7 +737,7 @@ function LiveConversationBody({
     />
   );
 
-  const recoveryOwnerRef = ownerRetainedRef(model, mutationStateAuthoritative);
+  const recoveryOwnerRef = ownerHandoffRef(model, mutationStateAuthoritative);
 
   const cadence = (
     <Cadence
@@ -730,15 +755,19 @@ function LiveConversationBody({
     <div className={styles.transcript} ref={transcriptContainerRef}>
       <SelectionQuote
         containerRef={transcriptContainerRef}
-        actions={[
-          {
-            label: "Quote in reply",
-            onInvoke: (selectedText) => {
-              const quoted = formatQuoteBlock(selectedText);
-              if (quoted !== "") requestQuoteInsert(ref, quoted, "append", seat.viewFallbackId);
-            },
-          },
-        ]}
+        actions={
+          recoveryOwnerRef === undefined
+            ? [
+                {
+                  label: "Quote in reply",
+                  onInvoke: (selectedText) => {
+                    const quoted = formatQuoteBlock(selectedText);
+                    if (quoted !== "") requestQuoteInsert(ref, quoted, "append", seat.viewFallbackId);
+                  },
+                },
+              ]
+            : []
+        }
       />
       <TranscriptBody
         model={hydratedModel ?? model}
@@ -860,13 +889,17 @@ function LiveConversationBody({
           primaryModel={model.model}
         />
         <ConversationRecoveryNotices sessionRef={ref} />
+        {acpPermission && (
+          <ACPPermissionCard key={`${ref}:${acpPermission.requestId}`} sessionRef={ref} card={acpPermission} />
+        )}
         {/* Recovery keeps the composer and its menu mounted. Retain the
             fallback for other local snapshots with no Send surface, and for
             remote ones on a phone: the composer never mounts for a
             notLoaded remote share, and a single-pane phone hides the rail.
             This fallback keeps session actions available; StackHost's top bar
             supplies Find and Overview.
-            Owner-retained sessions still direct recovery to their owner. */}
+            Owner-retained sessions replace the composer with the parent
+            handoff instead. */}
         {model.status.type === "notLoaded" &&
           !recoveryOwnerRef &&
           (ref.startsWith("local:") || isMobile) &&
@@ -877,47 +910,79 @@ function LiveConversationBody({
             transcript row in the live-edge trailing region (the
             one-rendering rule), so the composer's measure row carries no
             message renderings. */}
-        {seat.composerSource && (
-          <Composer
-            ref={ref}
-            paneId={seat.viewFallbackId}
-            source={seat.composerSource}
-            submission={submission}
-            focused={seat.focused}
-            mountAutofocus={seat.mountAutofocus}
-            onEditingChange={handleEditingChange}
-          />
+        {recoveryOwnerRef ? (
+          <>
+            {seat.sessionMenu && <SessionChrome ref={ref} paneId={seat.viewFallbackId} placement="menu" />}
+            <OwnerHandoff ownerRef={recoveryOwnerRef} />
+          </>
+        ) : (
+          seat.composerSource && (
+            <Composer
+              ref={ref}
+              paneId={seat.viewFallbackId}
+              source={seat.composerSource}
+              submission={submission}
+              focused={seat.focused}
+              mountAutofocus={seat.mountAutofocus}
+              onEditingChange={handleEditingChange}
+            />
+          )
         )}
       </div>
     </div>
   );
 
-  return render({ state: "live", content, footer, cadence });
+  return (
+    <SnapshotSession key={ref} sessionRef={ref} serving={model.imageSessionId}>
+      {render({ state: "live", content, footer, cadence })}
+    </SnapshotSession>
+  );
 }
 
 function ConversationRecoveryNotices({ sessionRef }: { sessionRef: string }) {
   const model = useThreadsStore((state) => state.threads.get(sessionRef));
-  const restartPending = useThreadsStore((state) => state.restartBlockingObligations.has(sessionRef));
-  const authoritative = useThreadsStore((state) => state.mutationAuthorityRefs.has(sessionRef));
   const reconciliationFailed = useThreadsStore((state) => state.mutationReconciliationFailures.has(sessionRef));
-  const blocked = useBlockedMutationEntries(sessionRef);
   if (!model) return null;
-  // Send recovers ordinary stopped sessions. Only version mismatch and owner-retained
-  // uncertainty need a separate explanation in either presentation.
-  const ownerRef = ownerRetainedRef(model, authoritative);
-  const fence = recoveryFence(model, restartPending, { uncertainMessages: blocked.length > 0 });
-  const showRestartNotice =
-    model.status.type === "restartRequired" ||
-    (ownerRef !== undefined && (restartPending || blocked.length > 0) && !fence.sendDriven);
   return (
     <>
-      {showRestartNotice && <RestartRequiredNotice sessionRef={sessionRef} ownerRef={ownerRef} />}
+      {model.status.type === "restartRequired" && <RestartRequiredNotice />}
+      {needsHarnessReconnect(model) && <HarnessReconnect key={sessionRef} sessionRef={sessionRef} />}
+      {/* An owner whose harness generation failed serves a read-only transcript
+          and names the reason in the envelope's failure title: the restore
+          failure or vendor exit no transcript row explains. Nothing in this
+          conversation can restart that generation, so the notice carries the
+          title's own way out ("start a new thread") rather than an action. */}
+      {model.status.type === "systemError" && model.failureTitle && (
+        <InlineNotice live="alert" data-testid="harness-failure-notice">
+          {model.failureTitle}
+        </InlineNotice>
+      )}
       {reconciliationFailed && (
         <InlineNotice live="alert" data-testid="message-recovery-pending">
           Message recovery has not completed. Sending will resume after recovery succeeds.
         </InlineNotice>
       )}
     </>
+  );
+}
+
+function HarnessReconnect({ sessionRef }: { sessionRef: string }) {
+  const [pending, setPending] = useState(false);
+  const toasts = useToasts();
+  const reconnect = async () => {
+    setPending(true);
+    try {
+      await threadsStore.getState().reconnectHarness(sessionRef);
+    } catch (error) {
+      toasts.push("error", sessionActionError("Could not resume harness", error));
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <Button data-testid="reconnect-harness" disabled={pending} onClick={() => void reconnect()}>
+      Resume harness
+    </Button>
   );
 }
 
@@ -946,44 +1011,26 @@ const DEGRADED_VERSION_EMPTY_TITLE = "This session is on a different Evener vers
 const DEGRADED_VERSION_EMPTY_HINT =
   "To use it, stop it with Force shutdown in the session menu, then send a message to start it.";
 
-// Failure-feedback convention: a USER-INITIATED action that fails surfaces
-// via the useToasts() singleton; the resume the Send-resumes face drives
-// keeps no inline sequence of its own — the store owns the one resume
-// sequence.
-function RestartRequiredNotice({ sessionRef, ownerRef }: { sessionRef: string; ownerRef?: string }) {
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const refresh = async () => {
-    setRefreshing(true);
-    setError(null);
-    try {
-      await threadsStore.getState().refreshThread(sessionRef);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRefreshing(false);
-    }
+function RestartRequiredNotice() {
+  return (
+    <InlineNotice tone="danger" live="alert" data-reason="version-mismatch">
+      {DEGRADED_VERSION_NOTICE}
+    </InlineNotice>
+  );
+}
+
+// A child session has no direct composer: its parent agent owns input. Keep the
+// next step in the composer's place rather than offering a field that cannot
+// accept a message.
+function OwnerHandoff({ ownerRef }: { ownerRef: string }) {
+  const openParent = () => {
+    openSessionByRef(ownerRef);
+    const paneId = workspaceStore.getState().focusedPaneId;
+    if (paneId !== null) requestPaneFocus(paneId);
   };
   return (
-    <InlineNotice
-      tone="danger"
-      live="alert"
-      data-reason={ownerRef ? "owner-retained" : "version-mismatch"}
-      action={
-        ownerRef ? (
-          <>
-            <Button disabled={refreshing} onClick={() => void refresh()}>
-              Refresh session
-            </Button>
-            {error && <span>{error}</span>}
-          </>
-        ) : undefined
-      }
-    >
-      {ownerRef
-        ? "This session is retained by its owning session. Its uncertain messages cannot be checked here until the owner releases it."
-        : DEGRADED_VERSION_NOTICE}
-      {ownerRef && <a href={paneToURL("session", { ref: ownerRef }) ?? undefined}>Open owning session</a>}
+    <InlineNotice tone="neutral" live="off" action={<Button onClick={openParent}>Open parent</Button>}>
+      This session is managed by another agent.
     </InlineNotice>
   );
 }

@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"strings"
+
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"time"
 
 	agentevent "primeradiant.com/evener/agent/events"
@@ -46,7 +49,7 @@ func repairStableShellAttentionForBootstrap(c *delegateTreeController) error {
 		})
 	}
 	c.mu.Unlock()
-	sort.Slice(targets, func(i, j int) bool { return targets[i].delegateID < targets[j].delegateID })
+	slices.SortFunc(targets, func(a, b stableShellAttentionBootstrapTarget) int { return cmp.Compare(a.delegateID, b.delegateID) })
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
@@ -87,7 +90,7 @@ func repairStableShellAttentionTarget(target stableShellAttentionBootstrapTarget
 			jobIDs = append(jobIDs, jobID)
 		}
 	}
-	sort.Strings(jobIDs)
+	slices.Sort(jobIDs)
 	path, sessionID, err := delegateTranscriptPathFromRef(stateDir, target.descriptor.TranscriptRef)
 	if err != nil {
 		return err
@@ -123,16 +126,28 @@ func repairStableShellAttentionTarget(target stableShellAttentionBootstrapTarget
 
 func stableShellAttentionContent(storePath string, descriptor delegatestore.Descriptor, record *jobstore.JobRecord) string {
 	notification := jobNotificationFromRecord(record)
-	canReadTranscript := hasString(descriptor.ToolNameCeiling, "read_transcript")
-	excerpt := stableShellNotificationExcerptWithReadTranscript(storePath, record, canReadTranscript)
-	return formatJobNotificationBlock(notification, excerpt, canReadTranscript)
+	// The descriptor persists the child's code-mode settings: a
+	// code_mode_only delegate reads through run_code's tools.read_transcript,
+	// and the replay must stay byte-identical to the live path's wording or
+	// the durable append refuses the conflicting body under the same
+	// attention ID and the restore cannot resume.
+	reader := transcriptReaderAbsent
+	if hasString(descriptor.ToolNameCeiling, "read_transcript") {
+		reader = transcriptReaderDirect
+		if hasString(descriptor.ToolNameCeiling, "run_code") &&
+			strings.EqualFold(strings.TrimSpace(descriptor.Config.ToolMode), ToolModeCodeModeOnly) {
+			reader = transcriptReaderNested
+		}
+	}
+	excerpt := stableShellNotificationExcerptWithReadTranscript(storePath, record, reader)
+	return formatJobNotificationBlock(notification, excerpt, reader)
 }
 
 func stableShellNotificationExcerpt(storePath string, record *jobstore.JobRecord) notificationExcerpt {
-	return stableShellNotificationExcerptWithReadTranscript(storePath, record, false)
+	return stableShellNotificationExcerptWithReadTranscript(storePath, record, transcriptReaderAbsent)
 }
 
-func stableShellNotificationExcerptWithReadTranscript(storePath string, record *jobstore.JobRecord, canReadTranscript bool) notificationExcerpt {
+func stableShellNotificationExcerptWithReadTranscript(storePath string, record *jobstore.JobRecord, reader transcriptReaderMode) notificationExcerpt {
 	if record == nil || !record.Status.IsTerminal() {
 		return notificationExcerpt{}
 	}
@@ -145,7 +160,8 @@ func stableShellNotificationExcerptWithReadTranscript(storePath string, record *
 		if err != nil {
 			return notificationExcerpt{}
 		}
-		return formatShellNotificationExcerpt(parts, notificationTranscriptRef(jobNotificationFromRecord(record)), canReadTranscript)
+		n := jobNotificationFromRecord(record)
+		return formatShellNotificationExcerpt(parts, notificationTranscriptRef(n), reader)
 	}
 	excerpt, _, truncated, err := readClosedJobOutput(path, record, terminalExcerptBytes, true)
 	if err != nil || excerpt == "" {
@@ -172,7 +188,7 @@ func collectDelegateReconcileEvidence(stateDir string, requirements delegateReco
 	for id := range ids {
 		ordered = append(ordered, id)
 	}
-	sort.Strings(ordered)
+	slices.Sort(ordered)
 	for _, delegateID := range ordered {
 		// The source shell ledger is always read before its receiver transcript.
 		// A durable source acknowledgement follows receiver fsync, so this order
@@ -210,7 +226,7 @@ func collectShellRuntimeLossEvidence(path string) (shellRuntimeLossEvidence, err
 	for jobID := range records {
 		ids = append(ids, jobID)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	var evidence shellRuntimeLossEvidence
 	for _, jobID := range ids {
 		record := records[jobID]
@@ -310,7 +326,7 @@ func executeDelegateShellRepair(plan delegateShellRepairPlan, now time.Time) (er
 	spoke := watchGenerationsThatSpoke(stored)
 
 	runningIDs := append([]string(nil), plan.runningJobIDs...)
-	sort.Strings(runningIDs)
+	slices.Sort(runningIDs)
 	events := make([]jobstore.Event, 0, len(runningIDs)*3+len(plan.pendingNotification))
 	clearedJobs := make(map[string]struct{})
 	seenRunning := make(map[string]struct{})
@@ -362,11 +378,11 @@ func executeDelegateShellRepair(plan delegateShellRepairPlan, now time.Time) (er
 	}
 
 	pending := append([]shellNotificationIdentity(nil), plan.pendingNotification...)
-	sort.Slice(pending, func(i, j int) bool {
-		if pending[i].jobID != pending[j].jobID {
-			return pending[i].jobID < pending[j].jobID
+	slices.SortFunc(pending, func(a, b shellNotificationIdentity) int {
+		if c := cmp.Compare(a.jobID, b.jobID); c != 0 {
+			return c
 		}
-		return pending[i].terminalGeneration < pending[j].terminalGeneration
+		return cmp.Compare(a.terminalGeneration, b.terminalGeneration)
 	})
 	seenPending := make(map[shellNotificationIdentity]struct{})
 	for _, identity := range pending {
@@ -422,7 +438,7 @@ func executeDelegateShellRepair(plan delegateShellRepairPlan, now time.Time) (er
 	for jobID := range clearedJobs {
 		clearedIDs = append(clearedIDs, jobID)
 	}
-	sort.Strings(clearedIDs)
+	slices.Sort(clearedIDs)
 	for _, jobID := range clearedIDs {
 		events = append(events, recoveredTerminalSendWatchClearEvents(watches, jobID, now)...)
 	}
@@ -456,7 +472,7 @@ func watchEndNoticeEvents(watches map[string]*jobstore.WatchRecord, record *jobs
 		}
 		watchIDs = append(watchIDs, watchID)
 	}
-	sort.Strings(watchIDs)
+	slices.Sort(watchIDs)
 	var events []jobstore.Event
 	for _, watchID := range watchIDs {
 		watch := watches[watchID]

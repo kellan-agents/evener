@@ -8,7 +8,7 @@ import Foundation
 // sentence is made of (the tool, its target, its counts) and leaves the
 // words to the views.
 
-/// The family a run's summary counts a step under.
+/// The kind of work a tool performs.
 public enum ToolFamily: String, Hashable, Sendable, CaseIterable {
     case read, edit, search, fetch, webSearch, shell, skill, tasks, transcript, sessions, worktree, ask, jobs, memory,
         message, mcp, tool
@@ -77,16 +77,11 @@ public func toolNameWords(_ name: String) -> String {
     toolNameSeparators.replacing(in: name, with: " ").trimmed
 }
 
-/// The family a run's summary counts a step of this tool under.
+/// The family used to present this tool's activity and evidence.
 public func toolFamily(_ toolName: String) -> ToolFamily {
     if let family = toolFamilies[toolName] { return family }
     if toolName.hasPrefix("job_") { return .jobs }
     return MCPToolName(toolName) == nil ? .tool : .mcp
-}
-
-/// A memory tool call that changes a page rather than only reading one.
-func isMemoryMutation(_ toolName: String) -> Bool {
-    toolName == "memory_write" || toolName == "memory_edit" || toolName == "memory_delete"
 }
 
 /// The process exit code a tool call records: the typed wire field first,
@@ -162,6 +157,7 @@ public enum ToolSummary: Hashable, Sendable {
     case job(toolName: String, operation: String?)
     /// A delegate call reads as the model's own intent for it.
     case delegate(intent: String?)
+    case message(to: String?)
     case mcp(MCPToolName)
     case housekeeping(HousekeepingAction, target: String?)
     /// A tool no summary covers, by name.
@@ -187,7 +183,7 @@ extension ToolSummary {
         case "edit_file":
             let path = filePath(args)
             let diff = path.flatMap { path in
-                editOperations(args).map { diffStats(editDiffText(path: path, edits: $0)) }
+                editOperations(args).map { DiffStats(editDiff(path: path, edits: $0)) }
             }
             self = .editFile(path: path, diff: diff)
         case "write_file":
@@ -252,6 +248,8 @@ extension ToolSummary {
             }
         case "delegate":
             self = .delegate(intent: item.description?.trimmed.nonEmpty)
+        case "delegate_send":
+            self = .message(to: item.raw?["name"]?.stringValue?.nonEmpty ?? args.string("to")?.nonEmpty)
         default:
             if name.hasPrefix("job_") {
                 self = .job(toolName: name, operation: args.string("operation")?.nonEmpty)

@@ -55,6 +55,21 @@ Controls follow that ownership, not the preview text or connection status.
   edited from delivers. Mentions travel through the pending row, so editing
   preserves literal `/name` references instead of turning them into selections.
 
+The browser checks a newly uncertain send against session history. While it
+waits for proof, one IndexedDB transaction every two seconds checks for changes
+another tab may have made without announcing them. An unchanged, parked queue
+gets another history check after a minute. A new send, a peer notification,
+reconnect or renewed focus wakes recovery immediately. A failed check stays
+eligible for the next scan. Waiting never authorizes a resend.
+
+On connection or reconnect, the browser runs at most two offscreen history
+recovery reads at once. Open panes and independent watches read immediately.
+Opening a retained conversation starts its queued read or reuses the read
+already in flight. Once the pane reconciles with the current connection,
+its durable queue can drain even if messages arrived during that read or
+another session is still recovering. Recovery of previously accepted copies
+still waits for the connection-wide check.
+
 The shared pending-message projection owns row membership and ordering. The
 browser's pending stack adds the controls for the message's current owner.
 A queue source and its promotion command share a row through their queue-entry
@@ -194,6 +209,19 @@ When submitting a draft, the Swift composer saves a submission identifier with
 its contents. The outbox records that identifier in the same write as the
 message. If clearing the draft fails, reopening recognizes the handoff even
 after the row settles. Typing the same message again starts a new submission.
+
+The Swift composer takes a message before the app has read the session on
+the current connection: on first open, and after a reconnect, a resync or a
+return from the background. Send records it at once as a provisional outbox
+row against the identity the phone shows (a held thread, else the saved
+checkpoint, else the bare ref) and the transcript shows it as sending. It
+holds every later message on its session until the mutation runtime's own
+settle read binds it: the read's identity, and the verb the composer's send
+gate chooses from the read's status and capabilities (send, queue behind the
+working agent, or resume). A message written against an instance that has
+since restarted, or that the session cannot take, never leaves the phone; it
+waits with the refused messages, saying why, for the person to edit or
+discard. A Stop holds provisional rows exactly as it holds other unsent ones.
 
 The share extension saves text, links, photos and files to the App Group.
 If another sheet is open, the destination chooser waits until the reader

@@ -3,12 +3,14 @@ package apptranscript
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"primeradiant.com/evener/agent/schema"
 	"primeradiant.com/evener/agent/searchresult"
 	"primeradiant.com/evener/agent/transcript"
 	"primeradiant.com/evener/appwire"
@@ -104,6 +106,8 @@ func extractCommandOutlineMeta(meta *appwire.ThreadItemOutlineMeta, item appwire
 	// arguments named no file leaves it empty rather than falling back to the
 	// tool name, which a client would read as a path to open.
 	namesFile := false
+	// A missing command or code phase stays empty; the tool name is neither.
+	targetMayBeEmpty := false
 	switch item.ToolName {
 	case "read_file", "write_file", "edit_file":
 		namesFile = true
@@ -151,7 +155,8 @@ func extractCommandOutlineMeta(meta *appwire.ThreadItemOutlineMeta, item appwire
 			meta.SummaryTarget = path
 			meta.SummaryDetail = listDirSummary(item.Output)
 		}
-	case "shell":
+	case "shell", "exec_command", "run_shell_command":
+		targetMayBeEmpty = true
 		meta.SummaryTarget = clipBytes(firstLine(envvars.FirstNonEmpty(stringArg(args, "command"), stringArg(args, "cmd"))), outlineSummaryTargetClip)
 	case "web_fetch":
 		meta.SummaryTarget = stringArg(args, "url")
@@ -163,6 +168,22 @@ func extractCommandOutlineMeta(meta *appwire.ThreadItemOutlineMeta, item appwire
 			meta.SummaryTarget = `"` + clipBytes(query, outlineSummaryTargetClip) + `"`
 			meta.SummaryDetail = searchResultCount(item.Output, "results")
 		}
+	case "use_skill":
+		meta.SummaryTarget = envvars.FirstNonEmpty(stringArg(args, "skill_name"), stringArg(args, "name"))
+		meta.SummaryDetail = strings.TrimSpace(stringArg(args, "doc"))
+	case "memory_read":
+		meta.SummaryTarget = memoryFileTarget(args)
+	case "run_code":
+		targetMayBeEmpty = true
+		var envelope struct {
+			CodeCall *schema.CodeCallEvidence `json:"code_call"`
+		}
+		if err := json.Unmarshal(item.Raw, &envelope); err == nil && envelope.CodeCall != nil {
+			if phases := envelope.CodeCall.Phases; len(phases) > 0 {
+				meta.SummaryTarget = clipBytes(phases[len(phases)-1].Phase, outlineSummaryTargetClip)
+			}
+			meta.SummaryDetail = outlineCodeCallCounts(envelope.CodeCall)
+		}
 	case "ask_user":
 		if ask := outlineAskUser(args); ask != nil {
 			meta.AskUser = ask
@@ -170,9 +191,12 @@ func extractCommandOutlineMeta(meta *appwire.ThreadItemOutlineMeta, item appwire
 			meta.SummaryDetail = pluralCount(len(ask.Questions), "question", "questions")
 		}
 	case "task_list":
-		mutation := taskListMutates(args)
-		meta.TaskMutation = new(mutation)
+		visible, summary := taskOutlineCard(item, args)
+		meta.TaskMutation = new(visible)
 		meta.TaskSummary = taskSummary(item, args)
+		if visible {
+			meta.SummaryDetail = summary
+		}
 	case "delegate", "delegate_send":
 		meta.Delegate = outlineDelegate(item, args)
 	case "job_status", "job_stop":
@@ -193,9 +217,64 @@ func extractCommandOutlineMeta(meta *appwire.ThreadItemOutlineMeta, item appwire
 	if len(meta.OutputImagePaths) == 0 && ProducesOutputImages(item.ToolName) {
 		meta.OutputImagePaths = ScanOutputImagePaths(item.Output, outlineOutputImagePathLimit)
 	}
-	if meta.SummaryTarget == "" && !namesFile {
+	if meta.SummaryTarget == "" && !namesFile && !targetMayBeEmpty {
 		meta.SummaryTarget = item.ToolName
 	}
+}
+
+// outlineCodeCallCounts formats a code cell's nested work exactly as the
+// TypeScript codeCallCounts does, so a stripped row's detail reads the same as
+// the live one.
+func outlineCodeCallCounts(ev *schema.CodeCallEvidence) string {
+	toolFailures := 0
+	for _, call := range ev.ToolCalls {
+		if !call.OK {
+			toolFailures++
+		}
+	}
+	llmFailures := 0
+	for _, call := range ev.LLMCalls {
+		if outlineCodeCallStatusFailed(call.Status) {
+			llmFailures++
+		}
+	}
+	agentFailures := 0
+	for _, call := range ev.AgentCalls {
+		if outlineCodeCallStatusFailed(call.Status) {
+			agentFailures++
+		}
+	}
+	var parts []string
+	add := func(count, failed int, singular, plural string) {
+		if count == 0 {
+			return
+		}
+		word := plural
+		if count == 1 {
+			word = singular
+		}
+		part := fmt.Sprintf("%d %s", count, word)
+		if failed > 0 {
+			part += fmt.Sprintf(" (%d failed)", failed)
+		}
+		parts = append(parts, part)
+	}
+	add(len(ev.ToolCalls), toolFailures, "tool", "tools")
+	add(len(ev.LLMCalls), llmFailures, "sub-LM call", "sub-LM calls")
+	add(len(ev.AgentCalls), agentFailures, "agent", "agents")
+	if ev.OmittedCalls > 0 {
+		noun := "records"
+		if ev.OmittedCalls == 1 {
+			noun = "record"
+		}
+		parts = append(parts, fmt.Sprintf("%d %s omitted", ev.OmittedCalls, noun))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// An absent status is unknown, not failed.
+func outlineCodeCallStatusFailed(status string) bool {
+	return status != "" && status != "ok" && status != "completed"
 }
 
 // outlineStoreBodyLimit is the body size above which keeping a pre-stripped
@@ -243,7 +322,7 @@ func OutlineStorageNeeded(item appwire.ThreadItem) bool {
 		return len(item.ArgumentsJSON) > argsLimit ||
 			len(item.ArgumentsJSON) > outlineStoreBodyLimit ||
 			len(item.Output) > outlineCommandOutputLimit ||
-			len(item.Raw) > outlineCommandRawLimit
+			(len(item.Raw) > outlineCommandRawLimit && !item.IsHTMLDisplay())
 	case "reasoning":
 		return len(item.Text) > outlineReasoningInlineLimit
 	}
@@ -358,7 +437,7 @@ func stripCommandToOutline(item appwire.ThreadItem) appwire.ThreadItem {
 		item.Output = ""
 		stripped = true
 	}
-	if originalRaw > outlineCommandRawLimit {
+	if originalRaw > outlineCommandRawLimit && !item.IsHTMLDisplay() {
 		item.Raw = nil
 		stripped = true
 	}
@@ -607,6 +686,21 @@ func numberArg(args map[string]any, key string) (float64, bool) {
 
 func filePathArg(args map[string]any) string {
 	return envvars.FirstNonEmpty(stringArg(args, "file_path"), stringArg(args, "path"))
+}
+
+// memoryFileTarget mirrors appwire-client's memoryFileTarget: carry the
+// scope only when it is one of the tool's scopes, and keep historical bare
+// paths readable when the request carried none.
+func memoryFileTarget(args map[string]any) string {
+	path := filePathArg(args)
+	if path == "" {
+		return ""
+	}
+	switch scope := stringArg(args, "scope"); scope {
+	case "personal", "project", "session":
+		return scope + "/" + path
+	}
+	return path
 }
 
 func patchTargets(args map[string]any) string {
@@ -958,6 +1052,250 @@ func taskListMutates(args map[string]any) bool {
 	return false
 }
 
+var (
+	taskTouchByStatus = map[string]string{
+		"done":        "done",
+		"cancelled":   "cancelled",
+		"in_progress": "started",
+	}
+	taskTouchMark = map[string]string{
+		"added":     "☐",
+		"done":      "☑",
+		"cancelled": "☒",
+		"started":   "→",
+	}
+)
+
+type taskTouchedRow struct {
+	touch string
+	label string
+}
+
+type taskUpdateEntry struct {
+	index  int
+	update map[string]any
+}
+
+type taskNoteEntry struct {
+	index int
+	note  string
+}
+
+// taskOutlineCard resolves the collapsed card's visibility and folded summary
+// from the complete request and recorded task state before the body is
+// stripped. A status reassertion earns neither, while a real status change or
+// statusless note keeps its card and detail stable across hydration.
+func taskOutlineCard(item appwire.ThreadItem, args map[string]any) (bool, string) {
+	if !taskListMutates(args) {
+		return false, ""
+	}
+	summary := ""
+	if rows := taskTouchedRows(item, args); len(rows) > 0 {
+		last := rows[len(rows)-1]
+		summary = taskTouchMark[last.touch] + " " + last.label
+	} else {
+		summary = taskStatuslessNoteSummary(item, args)
+	}
+	if summary == "" {
+		return false, ""
+	}
+	return true, clipBytes(summary, outlineTaskSummaryClip)
+}
+
+func taskTouchedRows(item appwire.ThreadItem, args map[string]any) []taskTouchedRow {
+	switch action := stringArg(args, "action"); action {
+	case "append":
+		return taskAppendRows(taskObjectList(args["tasks"]), true)
+	case "update":
+		updates := finalTaskUpdates(taskObjectList(args["updates"]))
+		if len(updates) == 0 {
+			return nil
+		}
+		return taskUpdateRows(item, updates)
+	case "":
+		adds := taskObjectList(args["add"])
+		updates := finalTaskUpdates(taskObjectList(args["update"]))
+		if len(adds) == 0 && len(updates) == 0 {
+			return nil
+		}
+		rows := taskAppendRows(adds, false)
+		return append(rows, taskUpdateRows(item, updates)...)
+	default:
+		return nil
+	}
+}
+
+func taskObjectList(value any) []map[string]any {
+	list, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	objects := make([]map[string]any, 0, len(list))
+	for _, raw := range list {
+		if object, ok := raw.(map[string]any); ok {
+			objects = append(objects, object)
+		}
+	}
+	return objects
+}
+
+func taskAppendRows(tasks []map[string]any, legacy bool) []taskTouchedRow {
+	rows := make([]taskTouchedRow, 0, len(tasks))
+	for _, task := range tasks {
+		label := "(untitled task)"
+		if description, ok := task["description"].(string); ok {
+			label = description
+		} else if title, ok := task["title"].(string); ok {
+			label = title
+		} else if legacy {
+			if prompt, ok := task["prompt"].(string); ok {
+				label = prompt
+			}
+		}
+		rows = append(rows, taskTouchedRow{touch: "added", label: label})
+	}
+	return rows
+}
+
+func finalTaskUpdates(updates []map[string]any) []taskUpdateEntry {
+	latestStatus := make(map[float64]taskUpdateEntry)
+	lastNotes := make(map[float64]taskNoteEntry)
+	unmarked := make([]taskUpdateEntry, 0, len(updates))
+	for index, update := range updates {
+		id, hasID := numberArg(update, "id")
+		if !hasID {
+			unmarked = append(unmarked, taskUpdateEntry{index: index, update: update})
+			continue
+		}
+		if stringArg(update, "status") != "" {
+			latestStatus[id] = taskUpdateEntry{index: index, update: update}
+		}
+		if note := stringArg(update, "notes"); note != "" {
+			lastNotes[id] = taskNoteEntry{index: index, note: note}
+		}
+	}
+	entries := make([]taskUpdateEntry, 0, len(latestStatus)+len(unmarked))
+	for id, entry := range latestStatus {
+		merged := make(map[string]any, len(entry.update)+1)
+		maps.Copy(merged, entry.update)
+		index := entry.index
+		if note, ok := lastNotes[id]; ok {
+			merged["notes"] = note.note
+			if note.index > index {
+				index = note.index
+			}
+		}
+		entries = append(entries, taskUpdateEntry{index: index, update: merged})
+	}
+	entries = append(entries, unmarked...)
+	slices.SortFunc(entries, func(a, b taskUpdateEntry) int {
+		return a.index - b.index
+	})
+	return entries
+}
+
+func taskUpdateRows(item appwire.ThreadItem, updates []taskUpdateEntry) []taskTouchedRow {
+	states := recordedTaskStates(item.Raw)
+	statesByID := make(map[float64]recordedTaskState, len(states))
+	for _, state := range states {
+		statesByID[state.ID] = state
+	}
+	rows := make([]taskTouchedRow, 0, len(updates))
+	touched := make(map[float64]bool)
+	completedAny := false
+	for _, entry := range updates {
+		update := entry.update
+		touch := taskTouchByStatus[stringArg(update, "status")]
+		if touch == "" {
+			continue
+		}
+		id, hasID := numberArg(update, "id")
+		var stateTask *recordedTaskState
+		if hasID {
+			touched[id] = true
+			if state, ok := statesByID[id]; ok {
+				task := state
+				stateTask = &task
+			}
+		}
+		if touch == "started" && stateTask != nil && stateTask.Started != nil && !*stateTask.Started {
+			continue
+		}
+		if (touch == "done" || touch == "cancelled") &&
+			stateTask != nil && stateTask.Settled != nil && !*stateTask.Settled {
+			continue
+		}
+		if touch == "done" || touch == "cancelled" {
+			completedAny = true
+		}
+		rows = append(rows, taskTouchedRow{touch: touch, label: taskLabelForID(statesByID, id, hasID)})
+	}
+	if started := autoStartedTask(states, touched, completedAny); started != nil {
+		rows = append(rows, taskTouchedRow{
+			touch: "started",
+			label: taskLabelForID(statesByID, started.ID, true),
+		})
+	}
+	return rows
+}
+
+func taskLabelForID(statesByID map[float64]recordedTaskState, id float64, hasID bool) string {
+	if !hasID {
+		return "(task)"
+	}
+	if state, ok := statesByID[id]; ok && state.Description != "" {
+		return state.Description
+	}
+	return "#" + strconv.FormatFloat(id, 'f', -1, 64)
+}
+
+func taskStatuslessNoteSummary(item appwire.ThreadItem, args map[string]any) string {
+	var updates []map[string]any
+	switch action := stringArg(args, "action"); action {
+	case "update":
+		updates = taskObjectList(args["updates"])
+	case "":
+		updates = taskObjectList(args["update"])
+	default:
+		return ""
+	}
+	notes := make(map[float64]string)
+	order := make([]float64, 0, len(updates))
+	statused := make(map[float64]bool)
+	for _, update := range updates {
+		id, hasID := numberArg(update, "id")
+		if !hasID {
+			continue
+		}
+		if note := stringArg(update, "notes"); note != "" {
+			if _, seen := notes[id]; !seen {
+				order = append(order, id)
+			}
+			notes[id] = note
+		}
+		if stringArg(update, "status") != "" {
+			statused[id] = true
+		}
+	}
+	lastID := 0.0
+	found := false
+	for _, id := range order {
+		if statused[id] {
+			continue
+		}
+		lastID = id
+		found = true
+	}
+	if !found {
+		return ""
+	}
+	statesByID := make(map[float64]recordedTaskState)
+	for _, state := range recordedTaskStates(item.Raw) {
+		statesByID[state.ID] = state
+	}
+	return "✎ " + taskLabelForID(statesByID, lastID, true)
+}
+
 // taskSummary names the last task mutation the call made, in the order the
 // full-history folded line reads it: additions first, then updates, then the
 // task the daemon started on the call's behalf. Recorded state fills in a
@@ -1064,6 +1402,9 @@ type recordedTaskState struct {
 	// in_progress task of a mutation snapshot: true only when this call moved
 	// the task into progress. Older snapshots lack it.
 	Started *bool `json:"started"`
+	// Settled is the terminal-status analogue: true only when this call
+	// transitioned the task into done/cancelled. Older snapshots lack it.
+	Settled *bool `json:"settled"`
 }
 
 func recordedTaskStates(raw json.RawMessage) []recordedTaskState {
@@ -1081,7 +1422,7 @@ func recordedTaskStates(raw json.RawMessage) []recordedTaskState {
 // arguments describe a pending send; a settled result state, when present,
 // carries the child identity and outcome.
 func outlineDelegate(item appwire.ThreadItem, args map[string]any) *appwire.OutlineDelegateMeta {
-	prompt := envvars.FirstNonEmpty(stringArg(args, "prompt"), stringArg(args, "message"))
+	prompt := envvars.FirstNonEmpty(stringArg(args, "prompt"), stringArg(args, "content"), stringArg(args, "message"))
 	meta := &appwire.OutlineDelegateMeta{
 		DelegateID:    envvars.FirstNonEmpty(stringArg(args, "delegate_id"), stringArg(args, "target"), stringArg(args, "to")),
 		PromptPreview: clipBytes(prompt, outlineSummaryTargetClip),

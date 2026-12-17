@@ -5,6 +5,29 @@ import EvenerMarkdown
 import SwiftUI
 import UIKit
 
+struct TranscriptTime: ViewModifier {
+    let timestamp: Date?
+    @Environment(\.transcriptTimeReveal) private var timeReveal
+    @ScaledMetric(relativeTo: .caption) private var timeGutter: CGFloat = 88
+
+    func body(content: Content) -> some View {
+        content.disabled(timeReveal > 0)
+            .overlay(alignment: .topTrailing) {
+                if let timestamp {
+                    // Keep the clock in bounds for VoiceOver even at rest.
+                    Text(timestamp, style: .time)
+                        .textStyle(.caption)
+                        .foregroundStyle(timeReveal > 0 ? Theme.inkTertiary : Color.clear)
+                        .fixedSize()
+                        .offset(x: timeReveal > 0 ? timeGutter : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("transcript.timestamp")
+                }
+            }
+            .offset(x: -min(timeReveal, timeGutter))
+    }
+}
+
 /// One block of the transcript and the space above it.
 ///
 /// The block is a value, and the view is Equatable on it: a block that did
@@ -18,6 +41,8 @@ struct TranscriptBlockView: View, Equatable {
     /// The words Find looks for, marked where they stand; "" while Find is
     /// closed or empty.
     let findWords: String
+    var matchedProse: MarkdownRow?
+    var matchedMessage: TranscriptMatch?
     let scope: SessionScope
     let shelf: TranscriptImageShelf
     let openImage: (AttachmentImage) -> Void
@@ -26,9 +51,13 @@ struct TranscriptBlockView: View, Equatable {
     // Gaps are set in points at the default text size and grow with the text.
     @Environment(\.comfortableSpacing) private var comfortableSpacing
     @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
+    /// The kind glyph's box, scaled with the caption it is set in, so the
+    /// images an opened step produced stand in the same column as its words.
+    @ScaledMetric(relativeTo: .caption) private var markSlot: CGFloat = StepColumn.mark
 
     nonisolated static func == (lhs: TranscriptBlockView, rhs: TranscriptBlockView) -> Bool {
         lhs.block == rhs.block && lhs.isFound == rhs.isFound && lhs.findWords == rhs.findWords
+            && lhs.matchedProse == rhs.matchedProse && lhs.matchedMessage == rhs.matchedMessage
             && lhs.scope === rhs.scope
     }
 
@@ -38,6 +67,9 @@ struct TranscriptBlockView: View, Equatable {
         VStack(alignment: .leading, spacing: 0) {
             content
         }
+        // An open group's members stand in from its header, so the eye
+        // sees where the group ends.
+        .padding(.leading, block.memberOf == nil ? 0 : Metrics.listMemberIndent)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if isFound {
@@ -48,20 +80,20 @@ struct TranscriptBlockView: View, Equatable {
                     .accessibilityHidden(true)
             }
         }
+        .modifier(TranscriptTime(timestamp: block.memberOf == nil ? block.timestamp : nil))
         .padding(.top, gap * unit * (comfortableSpacing ? 1 : 0.65))
     }
 
     @ViewBuilder private var content: some View {
         switch block.content {
         case .prose(let prose):
-            ReplyRowView(prose: prose, findWords: findWords, passage: { block.searchText })
+            ReplyRowView(prose: prose, findWords: findWords, matched: matchedProse, passage: { block.searchText })
         case .row(let row, let isOpen):
             rowContent(row, isOpen: isOpen)
-        case .fold(let fold):
-            FoldLine(fold: fold, toggle: toggle)
-                .equatable()
-        case .step(let step):
-            stepLine(step)
+        case .actionGroup(let count, let isOpen):
+            ActionGroupLine(count: count, isOpen: isOpen) { toggleDisclosure(isOpen: isOpen) }
+        case .step(let step, let isOpen):
+            stepLine(step, isOpen: isOpen)
         case .seenDivider:
             SeenDivider()
         case .pending(let pending):
@@ -83,29 +115,37 @@ struct TranscriptBlockView: View, Equatable {
     private func rowContent(_ row: TranscriptRow, isOpen: Bool) -> some View {
         switch row.content {
         case .user(let message):
-            ForEach(Array(message.files.enumerated()), id: \.offset) { _, attachment in
-                let label = Label(attachment.name, systemImage: "paperclip")
-                if let model = scope.thread.model,
-                   let file = WorkingFile(attachment: attachment, inherited: message.inherited, model: model) {
-                    Button { app.router.push(.document(file)) } label: { label }
-                        .frame(minHeight: Metrics.minimumTarget)
-                        .accessibilityIdentifier("transcript.openFile")
-                } else {
-                    label.foregroundStyle(Theme.inkSecondary)
+            if !message.files.isEmpty {
+                VStack(alignment: .trailing, spacing: 0) {
+                    ForEach(Array(message.files.enumerated()), id: \.offset) { _, attachment in
+                        let label = Label(attachment.name, systemImage: "paperclip")
+                        if let model = scope.thread.model,
+                           let file = WorkingFile(attachment: attachment, inherited: message.inherited, model: model) {
+                            Button { app.router.push(.document(file)) } label: { label }
+                                .frame(minHeight: Metrics.minimumTarget)
+                                .accessibilityIdentifier("transcript.openFile")
+                        } else {
+                            label.foregroundStyle(Theme.inkSecondary)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            PersonBubble(message: message, findWords: findWords, scope: scope, sourceItemKey: row.transcriptKey)
+            PersonBubble(message: message, findWords: findWords, findMatch: matchedMessage, scope: scope, sourceItemKey: row.transcriptKey)
                 .equatable()
         case .note(let text):
             NoteLine(text: text)
         case .activity(let activity):
             if activity.family == .reasoning {
-                ThoughtLine(text: activity.thought ?? "", duration: activity.duration, isOpen: isOpen, toggle: toggle)
+                ThoughtLine(
+                    text: activity.thought ?? "",
+                    recordedLength: activity.item.bodyOmitted == true ? activity.item.outlineMeta?.thoughtCharCount : nil,
+                    duration: activity.duration, isOpen: isOpen, toggle: toggle)
                     .equatable()
             } else {
                 // A delegate's start, an answered question, an item of a kind
                 // this build does not know: each a line of its own.
-                stepLine(row)
+                stepLine(row, isOpen: isOpen)
             }
         case .notice(let notice):
             NoticeView(
@@ -119,7 +159,7 @@ struct TranscriptBlockView: View, Equatable {
             case .warning(let warning):
                 WarningChip(title: warning.title, message: Text(verbatim: warning.message), hint: warning.hint)
             case .thought(let text, _):
-                ThoughtLine(text: text, duration: nil, isOpen: isOpen, toggle: toggle)
+                ThoughtLine(text: text, recordedLength: nil, duration: nil, isOpen: isOpen, toggle: toggle)
                     .equatable()
             }
         case .attachments(let attachments):
@@ -156,19 +196,25 @@ struct TranscriptBlockView: View, Equatable {
     }
 
     @ViewBuilder
-    private func stepLine(_ step: TranscriptRow) -> some View {
-        StepLine(step: step, scope: scope, agents: scope.inlineAgents(for: step), expandsTools: scope.transcript.verbosity.expandsTools,
-                 file: workingFile(in: step), openFile: { app.router.push(.document($0)) },
-                 openAgent: openAgent) {
-            app.router.push(.evidence(ref: scope.ref, rowKey: step.key))
-        }
+    private func stepLine(_ step: TranscriptRow, isOpen: Bool) -> some View {
+        if case .activity(let activity) = step.content {
+            StepLine(step: step, scope: scope, agents: isOpen ? scope.inlineAgents(for: step) : [], isOpen: isOpen,
+                     toggle: { toggleDisclosure(isOpen: isOpen) },
+                     file: isOpen ? workingFile(in: step) : nil, openFile: { app.router.push(.document($0)) },
+                     openAgent: openAgent) {
+                app.router.push(.evidence(ref: scope.ref, rowKey: step.key))
+            }
             .equatable()
-        if case .activity(let activity) = step.content, !activity.images.isEmpty {
-            ImageStrip(
-                images: activity.images, fromSender: false, shelf: shelf,
-                read: { [scope] in try await scope.imageData(for: $0) }, open: openImage
-            )
-            .padding(.bottom, 8)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("transcript.call.\(activity.toolName ?? activity.item.type).\(step.key)")
+            if isOpen, !activity.images.isEmpty {
+                ImageStrip(
+                    images: activity.images, fromSender: false, shelf: shelf,
+                    read: { [scope] in try await scope.imageData(for: $0) }, open: openImage
+                )
+                .padding(.leading, StepColumn.width(mark: markSlot))
+                .padding(.bottom, 8)
+            }
         }
     }
 
@@ -190,24 +236,34 @@ struct TranscriptBlockView: View, Equatable {
         { [presentation = scope.presentation, id = block.id] in presentation.toggle(id) }
     }
 
-    /// The space above the block at the default text size. A machinery line
-    /// is a tap target tall, so it brings most of its own space.
+    private func toggleDisclosure(isOpen: Bool) {
+        // Keep the control where the reader tapped as the content below it grows.
+        if !isOpen { scope.presentation.leftEnd() }
+        toggle()
+    }
+
+    /// The space above the block at the default text size.
+    ///
+    /// Small things in a row sit a small gap apart; a different kind of thing
+    /// stands a full gap from its neighbours. A machinery line is a tap
+    /// target tall and brings the small gap itself, so beside one an aside
+    /// needs no more, and `smallGap` more reads as a full gap.
     private var gap: CGFloat {
         switch block.lead {
-        case .first:
+        case .first, .besideMachinery:
             return 0
         case .continues:
-            if isMachinery { return 0 }
+            if block.content.isMachinery { return 0 }
             switch block.content {
             // A reply's rows bring the gaps their Markdown calls for.
             case .prose: return 0
             case .moreQueued: return 6
             default: return 8
             }
-        case .followsMachinery:
-            return 10
+        case .followsAside, .followsMachinery:
+            return Self.smallGap
         case .follows:
-            if isMachinery { return 10 }
+            if block.content.isMachinery { return Self.smallGap }
             switch block.content {
             case .seenDivider:
                 return 28
@@ -220,22 +276,7 @@ struct TranscriptBlockView: View, Equatable {
         }
     }
 
-    private var isMachinery: Bool {
-        switch block.content {
-        case .fold, .step:
-            return true
-        case .row(let row, _):
-            switch row.content {
-            case .activity: return true
-            case .failure(let failure):
-                if case .thought = failure.kind { return true }
-                return false
-            default: return false
-            }
-        default:
-            return false
-        }
-    }
+    private static let smallGap: CGFloat = 10
 }
 
 /// One row of a reply's Markdown. It reads the row from the reply, so text
@@ -243,15 +284,17 @@ struct TranscriptBlockView: View, Equatable {
 private struct ReplyRowView: View {
     let prose: ReplyRow
     let findWords: String
+    let matched: MarkdownRow?
     let passage: () -> String
 
     var body: some View {
         if let row = prose.row {
             MarkdownRowView(
-                findWords.isEmpty ? row : row.marking(findWords),
+                matched ?? (findWords.isEmpty ? row : row.marking(findWords)),
                 trailsCaret: prose.isLast && prose.reply.isStreaming
             )
                 .equatable()
+                .drawsMermaidDiagrams()
                 .contextMenu {
                     MessageQuoteMenu(passage: passage, source: { prose.messageText })
                     ReplyMenu(reply: prose.reply)

@@ -319,8 +319,11 @@ var facetsByEvent = map[events.EventKind]envelopeFacet{
 	events.EventVisionModelChanged:     facetVision,
 
 	// Goal state. GOAL_UPDATED is the direct structured carrier for every mutation.
-	// The older lifecycle events remain refresh triggers for compatibility with
-	// producers that predate the structured update.
+	// It also refreshes diagnostics because update_goal enters the tool surface
+	// exactly when a goal is configured. The older lifecycle events remain
+	// refresh triggers for compatibility with producers that predate the
+	// structured update.
+	events.EventGoalUpdated:      facetDiagnostics,
 	events.EventGoalContinuation: facetGoal | facetQueue | facetAsk | facetFrontier,
 	events.EventGoalEnded:        facetGoal,
 
@@ -339,10 +342,11 @@ var facetsByEvent = map[events.EventKind]envelopeFacet{
 	// a correctness field: no notification announces diagnostics, so nothing
 	// about the response cut depends on it, and no consumer treats it as
 	// terminal.
-	events.EventJobStarted:      facetDiagnostics,
-	events.EventJobFinished:     facetDiagnostics,
-	events.EventDelegateUpdated: facetDiagnostics,
-	events.EventPluginLoaded:    facetDiagnostics,
+	events.EventJobStarted:           facetDiagnostics,
+	events.EventJobFinished:          facetDiagnostics,
+	events.EventDelegateUpdated:      facetDiagnostics,
+	events.EventPluginLoaded:         facetDiagnostics,
+	events.EventToolInventoryChanged: facetDiagnostics,
 }
 
 // SetThreadEnvelopeSource installs the seam the bridge samples session state
@@ -385,6 +389,13 @@ func (s *Server) refreshThreadEnvelopeForEvent(ev events.SessionEvent) {
 	facets, ok := facetsByEvent[ev.Kind]
 	if !ok {
 		return
+	}
+	if data, ok := ev.Data.(events.TurnStartedData); ev.Kind == events.EventTurnStarted && ok && data.GoalResume {
+		// A silent goal resume opens a turn with no GOAL_CONTINUATION behind
+		// it, so the goal, queue, ask and frontier facets would ride stale
+		// until some later event sampled them. Only the goal-resume flavor
+		// broadens; an ordinary turn start keeps its facetWork-only row.
+		facets |= facetsByEvent[events.EventGoalContinuation]
 	}
 	s.refreshFacets(facets)
 }

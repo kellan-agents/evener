@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,7 +206,7 @@ func catalogTools(reg *registry.Registry, modelRef string) ([]catalogTool, error
 	for _, def := range defs {
 		out = append(out, catalogTool{Name: def.Name, Description: def.Description, Strict: def.Strict})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b catalogTool) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -355,8 +355,8 @@ type runConfig struct {
 	sandbox            string
 	sandboxNet         string
 	// sandboxExplicit records that the operator named a --sandbox mode rather
-	// than leaving the default in place, so a person-backed probe's own default
-	// (restricted) cannot override a deliberate choice.
+	// than leaving the default in place, so the probe's own default (restricted)
+	// cannot override a deliberate choice.
 	sandboxExplicit    bool
 	inheritOperatorEnv bool // --inherit-operator-env: debugging escape hatch, restores the operator's real skills, plugins, and memory (#3227, #8377)
 	// omitDisableMemory records that the resolved evener binary predates
@@ -418,11 +418,14 @@ func defineRunFlags(fs *flag.FlagSet, cfg *runConfig, systemPromptAppend *cmduti
 	fs.DurationVar(&cfg.postTurnWait, "post-turn-wait", 45*time.Second, "live harness post-root-turn wait window")
 	fs.StringVar(&cfg.reasoningEffort, "reasoning-effort", "high", "reasoning effort")
 	fs.BoolVar(&cfg.clearOpenAIAPIKey, "clear-openai-api-key", false, "clear "+envvars.OpenAIAPIKey.Name+" for OAuth-backed OpenAI runs")
-	// workspace-write is the default because an unconfined probe can write
+	// workspace-write is the flag default because an unconfined probe can write
 	// anywhere the operator can: one wrote a CSV into the directory holding the
-	// operator's repositories (#3724). Pass --sandbox off for a task that needs
-	// the whole host.
-	fs.StringVar(&cfg.sandbox, "sandbox", defaultSandboxMode, "sandbox `mode`: workspace-write (default), off, read-only, or restricted; person-backed probes default to restricted because the task manifest carries the person's brief, so their reads stay inside the probe's work tree (a named mode wins; applies to both harnesses; off lets probes write anywhere the operator can)")
+	// operator's repositories (#3724). probeSandbox narrows probes to restricted
+	// so file tools read only their work tree and spawned commands only its
+	// system/toolchain roots; keep --out outside those roots to hide sibling
+	// repetitions' run artifacts and the task manifest. Pass --sandbox off for a
+	// task that needs the whole host.
+	fs.StringVar(&cfg.sandbox, "sandbox", defaultSandboxMode, "sandbox `mode`: workspace-write (default), off, read-only, or restricted; probes default to restricted so file tools read only the work tree and spawned commands only its system/toolchain roots (keep --out outside those roots to hide sibling runs; naming workspace-write or read-only allows host reads; a named mode wins; applies to both harnesses; off is unconfined)")
 	fs.StringVar(&cfg.sandboxNet, "sandbox-net", "on", "sandbox network egress `on|off` (default on; only applies with a non-off --sandbox mode)")
 	fs.BoolVar(&cfg.inheritOperatorEnv, "inherit-operator-env", false, "debugging only: restore the operator's real skills, plugins, and memory instead of running hermetic (#3227, #8377)")
 }
@@ -648,7 +651,7 @@ func loadProbes(dir, filter string) ([]probeFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(probes, func(i, j int) bool { return probes[i].ID < probes[j].ID })
+	slices.SortFunc(probes, func(a, b probeFile) int { return cmp.Compare(a.ID, b.ID) })
 	return probes, nil
 }
 
@@ -662,7 +665,7 @@ func selectionSummary(cfg runConfig, probes []probeFile) string {
 	for _, p := range probes {
 		ids = append(ids, p.ID)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return fmt.Sprintf("[evener-fluency] model=%s probe-filter=%q probes-dir=%s selected=%d out=%s\n  probes: %s\n",
 		cfg.model, cfg.probeFilter, cfg.probesDir, len(ids), cfg.outDir, strings.Join(ids, ", "))
 }
@@ -1098,19 +1101,22 @@ func cliProbeCommand(ctx context.Context, cfg runConfig, probe probeFile, res pr
 // than the default: --sandbox "$MODE" with MODE unset names the flag but not a
 // mode, so the run default still applies. Both the run and matrix command
 // settle cfg.sandboxExplicit through this rule, because probeSandbox lets a
-// named mode win over a person-backed probe's restricted default.
+// named mode win over a probe's restricted default.
 func sandboxNamed(value string) bool { return strings.TrimSpace(value) != "" }
 
-// probeSandbox is the sandbox mode a probe runs under. A person-backed probe
-// defaults to restricted even when the run left --sandbox at its own default:
-// workspace-write reads anywhere outside the denylist, and a person-backed
-// probe's answer key is the task manifest it was loaded from, which sits in the
-// operator's checkout (#8001). Restricted confines reads to the probe's work
-// tree, so the manifest — and the person's brief inside it — is out of reach
-// while the fixture stays readable. A mode the operator named still wins, for
-// debugging a probe that needs the wider host.
+// probeSandbox is the sandbox mode a probe runs under. A probe defaults to
+// restricted even when the run left --sandbox at its own default:
+// workspace-write reads anywhere outside the denylist, so a probe could read
+// the harness's own run directory beside work/ (another repetition's asks.jsonl
+// and result.json, and state/), and a person-backed probe's answer key in the
+// task manifest in the operator's checkout (#8001, #8207). Restricted confines
+// file-tool reads to the probe's work tree and spawned reads to it plus the
+// system/toolchain roots, keeping the manifest, the person's brief and the
+// harness's artifacts out of reach when --out is outside those roots while the
+// fixture stays readable. A mode the operator named still wins, for debugging a
+// probe that needs the wider host.
 func probeSandbox(cfg runConfig, probe probeFile) string {
-	if probe.Person != nil && !cfg.sandboxExplicit && sandboxModeOrDefault(cfg.sandbox) == defaultSandboxMode {
+	if !cfg.sandboxExplicit && sandboxModeOrDefault(cfg.sandbox) == defaultSandboxMode {
 		return sandbox.ModeRestricted.String()
 	}
 	return cfg.sandbox
@@ -1491,7 +1497,7 @@ func walkTranscripts(ctx context.Context, stateDir string, opts doctor.Transcrip
 	if err != nil {
 		return err
 	}
-	sort.Strings(matches)
+	slices.Sort(matches)
 	for _, path := range matches {
 		id, ok := strings.CutSuffix(filepath.Base(path), schema.SessionTranscriptSuffix)
 		if !ok || id == "" {
@@ -1949,7 +1955,7 @@ func formatCounts(counts map[string]int) string {
 	for name := range counts {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	parts := make([]string, 0, len(names))
 	for _, name := range names {
 		parts = append(parts, fmt.Sprintf("%s:%d", name, counts[name]))

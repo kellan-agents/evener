@@ -45,6 +45,7 @@ import { resetThreadsStoreForTests, setMutationStorageForTests, threadsStore } f
 import { resetTranscriptDisplayStoreForTests, transcriptDisplayStore } from "../../stores/transcriptDisplay";
 import { chordLabel, Dialog, Toast } from "../../widgets";
 import chipStyles from "../../widgets/chip/chip.module.css";
+import { noteMermaidRender, resetMermaidRenderStateForTests } from "../../widgets/mermaid/renderState";
 import { getToasts, resetToastStoreForTests } from "../../widgets/toast/store";
 import { currentAttentionEntryToken } from "../attentionHistory";
 import { NeedsYouProvider } from "../NeedsYouProvider";
@@ -151,6 +152,7 @@ beforeEach(() => {
   resetQuoteInsertStoreForTests();
   resetComposerFocusStoreForTests();
   resetTranscriptDisplayStoreForTests();
+  resetMermaidRenderStateForTests();
   resetFindRequestsForTests();
   localStorage.clear();
   window.history.pushState({}, "", "/");
@@ -162,6 +164,7 @@ afterEach(() => {
   cleanup();
   resetTranscriptPagingForTests();
   resetTranscriptDisplayStoreForTests();
+  resetMermaidRenderStateForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -1424,6 +1427,53 @@ test("in-session search scans the focused ThreadModel's turns", async () => {
   expect(rows[0]?.textContent).toContain("2");
 });
 
+test("In session rows react to a display config change mid-query", async () => {
+  const user = userEvent.setup();
+  scriptSearch({ live: [], past: [] });
+  transcriptDisplayStore.getState().setLocal("desktop", makeTranscriptDisplayConfig({ kind: "preset", level: "chat" }));
+  focusSession("ref_a", {
+    turns: [turn([reasoningItem("think1", "hidden frobnitz plan")])],
+  });
+
+  render(
+    <NeedsYouProvider>
+      <CommandPalette />
+    </NeedsYouProvider>,
+  );
+  act(() => openPalette());
+  await user.type(screen.getByRole("combobox"), "frobnitz");
+  expect(paletteRowsOfKind("insession")).toHaveLength(0);
+
+  act(() =>
+    transcriptDisplayStore
+      .getState()
+      .setLocal("desktop", makeTranscriptDisplayConfig({ kind: "preset", level: "intent" })),
+  );
+  await waitFor(() => expect(paletteRowsOfKind("insession")).toHaveLength(1));
+});
+
+test("In session rows react to a mermaid render change mid-query", async () => {
+  const user = userEvent.setup();
+  scriptSearch({ live: [], past: [] });
+  const source = "flowchart TD\n  A --> hiddenDiagram";
+  const reply = `The flow:\n\n\`\`\`mermaid\n${source}\n\`\`\`\n\nDone.`;
+  focusSession("ref_a", {
+    turns: [turn([item("drawn", reply)])],
+  });
+
+  render(
+    <NeedsYouProvider>
+      <CommandPalette />
+    </NeedsYouProvider>,
+  );
+  act(() => openPalette());
+  await user.type(screen.getByRole("combobox"), "hiddenDiagram");
+  expect(paletteRowsOfKind("insession")).toHaveLength(0);
+
+  act(() => noteMermaidRender(source, "error"));
+  await waitFor(() => expect(paletteRowsOfKind("insession")).toHaveLength(1));
+});
+
 test("choosing a thought or action row in In session hands Find the words and the item", async () => {
   const user = userEvent.setup();
   scriptSearch({ live: [], past: [] });
@@ -2205,6 +2255,35 @@ test("Enter on a plugin command with arguments hands off the FULL typed text, ar
   const { result: insert } = renderHook(() => useQuoteInsertRequest("ref_a"));
   expect(insert.current?.text).toBe("/review main ");
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a managed child's command handoff is unavailable until its composer returns", async () => {
+  const user = userEvent.setup();
+  const send = vi.spyOn(threadsStore.getState(), "send").mockResolvedValue();
+  useCommandCatalog.setState({
+    commands: [{ name: "review", pluginName: "p", source: "plugin" }],
+  });
+  focusSession("ref_a", {
+    kind: "subagent",
+    parentRef: "local:parent",
+    instanceId: "parent-instance",
+    diagnostics: { plugins: [{ name: "p" }] },
+  });
+  render(
+    <NeedsYouProvider>
+      <CommandPalette />
+    </NeedsYouProvider>,
+  );
+  act(() => openPalette("/review"));
+  const rows = paletteRowsOfKind("handoff");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.getAttribute("aria-disabled")).toBe("true");
+  await user.keyboard("{Enter}");
+  expect(send).not.toHaveBeenCalled();
+  const { result: insert } = renderHook(() => useQuoteInsertRequest("ref_a"));
+  expect(insert.current).toBeUndefined();
+  const { result: focus } = renderHook(() => useComposerFocusRequest("ref_a"));
+  expect(focus.current).toBeUndefined();
 });
 
 test("two catalog entries sharing a name still collapse to ONE handoff row, not one per entry", async () => {

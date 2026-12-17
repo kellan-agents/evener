@@ -1,6 +1,6 @@
 import type { NavigationSessionSummary, Source } from "@evener/appwire-client";
 import { errorText, LOCAL_HOST } from "@evener/appwire-client";
-import { LIVE_BAND_ORDER, type ProjectSortKey } from "@evener/appwire-client/state/navigation";
+import { type ProjectSortKey, projectAddress } from "@evener/appwire-client/state/navigation";
 import {
   type CSSProperties,
   type KeyboardEvent,
@@ -30,7 +30,7 @@ import {
 } from "../../stores/navigation/selectors";
 import { buildShutdownConvergence } from "../../stores/navigation/shutdownConvergence";
 import { navigationStore, useNavigationStore } from "../../stores/navigation/store";
-import { syncOutlineCacheArchived, syncOutlineCacheArchivedValue } from "../../stores/outlineTranscriptSync";
+import { syncOutlineCacheArchivedValue } from "../../stores/outlineTranscriptSync";
 import {
   defaultSessionListStyle,
   type ProjectSessionOrderPref,
@@ -65,6 +65,7 @@ import { EvenerMark } from "../EvenerMark";
 import { iPhoneHost } from "../iPhoneHost";
 import { useDismissNavigationChrome } from "../navigationChrome";
 import { navigate } from "../routing";
+import { SESSION_ORDER_OPTIONS } from "../sessionOrder";
 import { openSessionByRef } from "../sessionPlacement";
 import { useIsMobile, useWebLayout } from "../useIsMobile";
 import { currentSessionRef, useWorkspaceStore, workspaceStore } from "../workspace";
@@ -77,16 +78,17 @@ import {
   projectOwnership,
   setArchived,
   setFavorite,
+  setSessionArchived,
   unpinSession,
 } from "./actions";
-import { holdLiveBands, liveBandNodes, railLiveBands, railUnreadClassifier } from "./liveBands";
+import { holdLiveBands, liveBandNodes, RAIL_BAND_ORDER, railLiveBands, railUnreadClassifier } from "./liveBands";
 import { comparePinSections } from "./PinSectionPicker";
 import styles from "./Rail.module.css";
 import { RailCreateButton } from "./RailCreateButton";
 import { RailNavigationActions } from "./RailNavigationActions";
 import { RAIL_WIDTH_PROPERTY, RailResizeHandle } from "./RailResizeHandle";
 import { RailFlatContext, RailRow, type RailRowActions } from "./RailRow";
-import { ARCHIVED_SECTION_KEY, LIVE_SECTION_KEY, PROJECTS_SECTION_KEY, TEST_RUNS_SECTION_KEY } from "./railExpansion";
+import { ARCHIVED_SECTION_KEY, LIVE_SECTION_KEY, PROJECTS_SECTION_KEY } from "./railExpansion";
 import { countSessionNodes, createRailFilterContext, filterRailNodes } from "./railFilter";
 import { useHideRailCreateAction, useRailHeaderAction } from "./railHeaderAction";
 import { MoreIcon, SidebarIcon, TuneIcon } from "./railIcons";
@@ -114,7 +116,7 @@ import {
   sectionOverflowNode,
   sessionNodes,
 } from "./railNodes";
-import { RailTickProvider } from "./railNow";
+import { RailTickProvider, useRailArchiveDay } from "./railNow";
 import { applyPending, buildPinSourceIndex, type PendingOp } from "./railPending";
 import {
   allRailProjects,
@@ -148,14 +150,14 @@ const CLASS = {
   parentScrollRailCompact: requireClass(styles.parentScrollRailCompact, "Rail.module.css", "parentScrollRailCompact"),
   parentScrollBody: requireClass(styles.parentScrollBody, "Rail.module.css", "parentScrollBody"),
   section: requireClass(styles.section, "Rail.module.css", "section"),
-  organizeRow: requireClass(styles.organizeRow, "Rail.module.css", "organizeRow"),
-  organizePanel: requireClass(styles.organizePanel, "Rail.module.css", "organizePanel"),
+  optionsPanel: requireClass(styles.optionsPanel, "Rail.module.css", "optionsPanel"),
   newSessionRow: requireClass(styles.newSessionRow, "Rail.module.css", "newSessionRow"),
   archiveOverflowObserver: requireClass(styles.archiveOverflowObserver, "Rail.module.css", "archiveOverflowObserver"),
 };
 
 interface RailSectionProps {
   title: string;
+  action?: ReactNode;
   nodes: RailNode[];
   open: boolean;
   onToggleOpen: () => void;
@@ -203,19 +205,20 @@ function RailSectionShell({
   );
 }
 
-// The rail's organize-by switcher: an icon-only quiet trigger opening the
-// RadioGroup popover. The Tooltip carries the name the icon drops, and the
-// popover's checked option plus the re-titled section below state the
-// current mode, so nothing else on the row needs to. Rendered hard right in
-// its own row between the Live section and the Hosts/Projects section it
-// controls, so it reads as a toolbar for the section below and never as a
-// Live affordance.
+// The rail's organize-by switcher: an icon-only quiet trigger in the
+// Projects/Hosts heading action slot, opening the RadioGroup popover. The
+// Tooltip carries the name the icon drops, and the popover states both the
+// grouping and the order sessions read in inside each project + host.
 function OrganizeByControl({
   mode,
   onChange,
+  sessionOrder,
+  onSessionOrderChange,
 }: {
   mode: SidebarGroupingPref;
   onChange: (mode: SidebarGroupingPref) => void;
+  sessionOrder: ProjectSessionOrderPref;
+  onSessionOrderChange: (order: ProjectSessionOrderPref) => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -234,7 +237,7 @@ function OrganizeByControl({
         </Tooltip>
       }
     >
-      <div className={CLASS.organizePanel}>
+      <div className={CLASS.optionsPanel}>
         <RadioGroup
           label="Organize by"
           value={mode}
@@ -243,6 +246,51 @@ function OrganizeByControl({
             { value: "host-project", label: "Host, then project" },
             { value: "project-host", label: "Project, then host" },
           ]}
+        />
+        <RadioGroup
+          label="Session order"
+          value={sessionOrder}
+          onChange={(value) => onSessionOrderChange(value as ProjectSessionOrderPref)}
+          options={SESSION_ORDER_OPTIONS}
+        />
+      </div>
+    </Popover>
+  );
+}
+
+// The Live section's session-order control: same quiet heading-action shape,
+// ordering the sessions inside each attention band by creation time or recent
+// activity.
+function LiveSortControl({
+  order,
+  onChange,
+}: {
+  order: ProjectSessionOrderPref;
+  onChange: (order: ProjectSessionOrderPref) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover
+      open={open}
+      onClose={() => setOpen(false)}
+      trigger={
+        <Tooltip label="Sort Live sessions">
+          <IconButton
+            label="Sort Live sessions"
+            icon={<TuneIcon />}
+            variant="quiet"
+            size="sm"
+            onClick={() => setOpen((current) => !current)}
+          />
+        </Tooltip>
+      }
+    >
+      <div className={CLASS.optionsPanel}>
+        <RadioGroup
+          label="Live session order"
+          value={order}
+          onChange={(value) => onChange(value as ProjectSessionOrderPref)}
+          options={SESSION_ORDER_OPTIONS}
         />
       </div>
     </Popover>
@@ -298,7 +346,9 @@ function OverflowNavigationRailRow({
 }: Omit<NavigationRailRowProps, "projectRetryCallback"> & {
   node: OverflowRailNode;
 }) {
-  const pagesArchive = node.pages.some((page) => page.tier === "archived" || page.catalog === "archived_projects");
+  const pagesArchive =
+    node.inArchive || node.pages.some((page) => page.tier === "archived" || page.catalog === "archived_projects");
+  const autoLoadsArchivePages = pagesArchive && node.archiveFoldsCollapsed !== true;
   const pageKey = pagesArchive ? JSON.stringify(node.pages) : "";
   const activateRef = useRef(info.activate);
   activateRef.current = info.activate;
@@ -306,7 +356,7 @@ function OverflowNavigationRailRow({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: pageKey re-arms observation after a loaded page advances the descriptor so a row still in view loads the next page while one pushed off-screen waits for scroll
   useEffect(() => {
-    if (!pagesArchive || typeof IntersectionObserver !== "function") return;
+    if (!autoLoadsArchivePages || typeof IntersectionObserver !== "function") return;
     const target = element.current;
     if (target === null) return;
     let active = true;
@@ -329,9 +379,9 @@ function OverflowNavigationRailRow({
       active = false;
       observer.disconnect();
     };
-  }, [pagesArchive, pageKey]);
+  }, [autoLoadsArchivePages, pageKey]);
 
-  if (!pagesArchive) return <RailRow node={node} info={info} actions={actions} />;
+  if (!autoLoadsArchivePages) return <RailRow node={node} info={info} actions={actions} />;
   return (
     <span ref={element} className={CLASS.archiveOverflowObserver}>
       <RailRow node={node} info={info} actions={actions} />
@@ -386,8 +436,7 @@ function withCatalogOverflow(
 
 /** The Projects tier under the organize-by setting: ONE decision pairs the
  * section's title with its node shape, so they cannot drift apart (the same
- * one-decision doctrine as projectPlacement in useRailReveal). Test runs stay flat -
- * that tier is a catalog, not the work surface the setting addresses. */
+ * one-decision doctrine as projectPlacement in useRailReveal). */
 function projectsTierFor(
   mode: RailGroupingMode,
   projects: readonly RailProject[],
@@ -422,9 +471,19 @@ function RailTree(props: Omit<TreeProps<RailNode>, "releaseModifierKeys">) {
   return <Tree {...props} appearance={flat ? "flat" : undefined} releaseModifierKeys={!isMobile} />;
 }
 
-function RailSection({ title, nodes, open, onToggleOpen, ...rest }: RailSectionProps) {
-  if (nodes.length === 0) return null;
-  return <RailSectionShell label={title} eyebrow nodes={nodes} open={open} onToggleOpen={onToggleOpen} {...rest} />;
+function RailSection({ title, nodes, open, onToggleOpen, action, ...rest }: RailSectionProps) {
+  if (nodes.length === 0 && action === undefined) return null;
+  return (
+    <RailSectionShell
+      label={title}
+      eyebrow
+      nodes={nodes}
+      open={open}
+      onToggleOpen={onToggleOpen}
+      action={action}
+      {...rest}
+    />
+  );
 }
 interface PinnedRailSectionProps extends Omit<RailSectionProps, "title" | "nodes"> {
   section: RailPinSection;
@@ -555,8 +614,12 @@ function NavigationRail({
   // read). A hub with no configured hosts keeps today's rail exactly.
   const grouping = usePrefsStore((state) => state.sidebarGrouping);
   const setGrouping = usePrefsStore((state) => state.setSidebarGrouping);
+  const setProjectSessionOrder = usePrefsStore((state) => state.setProjectSessionOrder);
+  const liveSessionOrder = usePrefsStore((state) => state.liveSessionOrder);
+  const setLiveSessionOrder = usePrefsStore((state) => state.setLiveSessionOrder);
   const { order: projectSessionOrder, wireSortKey: projectWireOrder } = useProjectSessionOrder();
   const displaySources = useNavigationStore(selectDisplaySources);
+  const archiveDay = useRailArchiveDay();
   const hostGrouping = displaySources.some((source) => source.id !== LOCAL_HOST);
   const groupingMode: RailGroupingMode = hostGrouping ? grouping : "flat";
   const toasts = useToasts();
@@ -637,7 +700,8 @@ function NavigationRail({
     for (const project of allRailProjects(resources)) {
       if (!project.loaded || !project.catalog) continue;
       const total = project.archived_total ?? 0;
-      const key = archivedListKey(project.catalog, project.key);
+      const { projectKey } = projectAddress(project.key);
+      const key = archivedListKey(project.catalog, projectKey);
       const list = archivedLists[key];
       // A move seen while the list loads waits for the answer, which may carry
       // the old total.
@@ -645,9 +709,9 @@ function NavigationRail({
       const countMoved = archivedCountsSeen.current.get(key) !== total;
       archivedCountsSeen.current.set(key, total);
       if (!list) {
-        if (total > 0) void refreshArchivedList(project.catalog, project.key);
+        if (total > 0) void refreshArchivedList(project.catalog, projectKey);
       } else if (countMoved && (!list.loaded || list.total !== total)) {
-        void refreshArchivedList(project.catalog, project.key);
+        void refreshArchivedList(project.catalog, projectKey);
       }
     }
   }, [resources, archivedLists]);
@@ -659,8 +723,8 @@ function NavigationRail({
       sessionReadProgress.adoptEpoch([...resources.live, ...resources.needsYou]);
   }, [resources.live, resources.needsYou]);
   const currentLiveBands = useMemo(
-    () => railLiveBands(resources.live, resources.needsYou, seen.isSeen),
-    [resources.live, resources.needsYou, seen],
+    () => railLiveBands(resources.live, resources.needsYou, seen.isSeen, liveSessionOrder),
+    [resources.live, resources.needsYou, seen, liveSessionOrder],
   );
   // Every section reads unread through this one classifier, the same rule
   // Live's bands are stamped with, so a session bolds under a project or pin
@@ -699,7 +763,6 @@ function NavigationRail({
     return {
       ...resources,
       projects: holdProjectRows(shown.projects, resources.projects),
-      testRuns: holdProjectRows(shown.testRuns, resources.testRuns),
       archivedProjects: holdProjectRows(shown.archivedProjects, resources.archivedProjects),
     };
   }, [resources, dialogOpen]);
@@ -796,7 +859,7 @@ function NavigationRail({
   }
   async function loadOverflowPage(page: OverflowPage): Promise<void> {
     if (page.projectKey && page.tier === "archived" && page.catalog) {
-      await loadMoreArchivedList(page.catalog, page.projectKey);
+      await loadMoreArchivedList(page.catalog, projectAddress(page.projectKey).projectKey);
       return;
     }
     if (page.projectKey && page.tier) {
@@ -981,17 +1044,16 @@ function NavigationRail({
           // spelling to that same key (app_archive.go runs the id through
           // hubcore.NormalizeDecisionSessionID), so this is the reader's own
           // identity being sent, not a workaround for an inert key.
-          () => setArchived("session", archiveSessionIdentity(session), archiving),
+          () => setSessionArchived(session.ref, archiving, toasts.push, archiveSessionIdentity(session)),
           "Couldn't update archive state",
           archiving ? { kind: "hideSession", ref: session.ref } : undefined,
           true,
-          () => void syncOutlineCacheArchived(session.ref, archiving),
         );
       },
       onDeleteSession: async (session) => {
         const optimistic: PendingOp = { kind: "hideSession", ref: session.ref };
         await runAction(
-          () => deleteSession(client, session.ref),
+          () => deleteSession(client, session.ref, { includeChildren: Boolean(session.deletes_children) }),
           `Couldn't delete "${session.title}"`,
           optimistic,
           true,
@@ -1017,9 +1079,15 @@ function NavigationRail({
             // favorite is what the settled set is derived from: it says whether
             // any owner held one, so a clear that missed an owner of a project
             // nobody had favorited cannot present the row as favorited.
-            const result = await setFavorite(client, "project", project.key, value, project.sources, {
-              favoritedBefore: project.favorite ?? false,
-            });
+            const result = await setFavorite(
+              client,
+              "project",
+              project.key,
+              value,
+              project.sources,
+              { favoritedBefore: project.favorite ?? false },
+              project.members,
+            );
             const notice = partialFanOutNotice(result.failedSources);
             if (notice) toasts.push("warning", `Favorite not updated everywhere: ${notice}`);
             return result;
@@ -1033,7 +1101,14 @@ function NavigationRail({
         const beforeRefs = selectProjectSessionRefs(project.key, navigationStore.getState());
         void runAction(
           async () => {
-            const result = await setArchived("project", project.key, value, project.working_dir, project.sources);
+            const result = await setArchived(
+              "project",
+              project.key,
+              value,
+              project.working_dir,
+              project.sources,
+              project.members,
+            );
             const notice = partialFanOutNotice(result.failedSources);
             if (notice) toasts.push("warning", `Archive state not updated everywhere: ${notice}`);
             return result;
@@ -1096,7 +1171,7 @@ function NavigationRail({
   }
 
   const pinSections = [...resources.pinSections].sort(comparePinSections);
-  const unarchived = [...heldResources.projects, ...heldResources.testRuns];
+  const unarchived = heldResources.projects;
   const archivedNodes: RailNode[] = [
     ...archivedProjectNodes(
       heldResources.archivedProjects,
@@ -1107,8 +1182,9 @@ function NavigationRail({
       ),
       isExpanded,
       displaySources,
+      archiveDay,
     ),
-    ...archivedSessionGroups(unarchived, isExpanded, displaySources),
+    ...archivedSessionGroups(unarchived, isExpanded, displaySources, archiveDay),
   ];
   if (resources.catalogOverflow?.archived_projects) {
     const ov = resources.catalogOverflow.archived_projects;
@@ -1117,12 +1193,19 @@ function NavigationRail({
     );
   }
   const projectsTier = projectsTierFor(groupingMode, heldResources.projects, displaySources, isExpanded, unreadOf);
-  const projectsSectionNodes = withCatalogOverflow(
+  let projectsSectionNodes = withCatalogOverflow(
     projectsTier.nodes,
     resources.catalogOverflow?.projects,
     "catalog:projects",
     "projects",
   );
+  // Older hubs sort both kinds by name. Either fold can need the next page.
+  const legacy = resources.catalogOverflow?.test_runs;
+  if (legacy) {
+    const more = catalogOverflowNode("catalog:test_runs", "test_runs", legacy.remaining, legacy.offset, legacy.limit);
+    projectsSectionNodes = [...projectsSectionNodes, ...more];
+    archivedNodes.push(...more.map((node) => ({ ...node, id: `archived:${node.id}`, inArchive: true })));
+  }
   // A host-grouping fold born mid-session opens itself: a project-first
   // host branch, or a host-first copy that just gained rows. Left closed,
   // the branch hides rows that were visible a render ago (the project's
@@ -1208,19 +1291,11 @@ function NavigationRail({
       })
     : pinSections.map((section) => ({ section, nodes: undefined as RailNode[] | undefined }));
   const visibleProjectsNodes = filterNodes(projectsSectionNodes);
-  const visibleTestRunNodes = filterNodes(
-    withCatalogOverflow(
-      projectNodes(heldResources.testRuns, isExpanded, displaySources, unreadOf),
-      resources.catalogOverflow?.test_runs,
-      "catalog:test_runs",
-      "test_runs",
-    ),
-  );
   const visibleArchivedNodes = filterNodes(archivedNodes);
   const hasFilteredMatches =
     !filtering ||
     visiblePinSections.length > 0 ||
-    [visibleLiveNodes, visibleProjectsNodes, visibleTestRunNodes, visibleArchivedNodes].some((list) => list.length > 0);
+    [visibleLiveNodes, visibleProjectsNodes, visibleArchivedNodes].some((list) => list.length > 0);
   const sectionOpen = (key: string, defaultOpen: boolean) =>
     filtering ? (filterExpanded.get(key) ?? true) : isExpanded(key, defaultOpen);
   const resourceLoading = [...resourcesState.values()].some((resource) => resource.loading);
@@ -1234,7 +1309,16 @@ function NavigationRail({
     (navigationMode === "error" ? "Navigation resources are unavailable" : null);
   // A row the bands are holding for its open dialog keeps the tree mounted
   // even when it was the last thing the sections supplied.
-  const displayed = nonEmpty(resources) || LIVE_BAND_ORDER.some((band) => liveBands[band].length > 0);
+  const displayed = nonEmpty(resources) || RAIL_BAND_ORDER.some((band) => liveBands[band].length > 0);
+  const organizeAction =
+    hostGrouping && !filtering ? (
+      <OrganizeByControl
+        mode={grouping}
+        onChange={setGrouping}
+        sessionOrder={projectSessionOrder}
+        onSessionOrderChange={setProjectSessionOrder}
+      />
+    ) : undefined;
   const headerAction = useRailHeaderAction();
   const parentOwnsScroll = scrollOwner === "parent";
   const showBrand = dismissNavigationChrome === null;
@@ -1311,130 +1395,130 @@ function NavigationRail({
         </div>
       )}
       {/* The rail's clock (railNow.tsx): rows derive their relative stamps from
-        it. It wraps the tree only - the header and the dialogs render no
-        clock-derived value - so clock-derived chrome added later has to move
-        inside this boundary to tick. */}
-      <RailTickProvider>
-        <div className={parentOwnsScroll ? `${CLASS.body} ${CLASS.parentScrollBody}` : CLASS.body} ref={bodyRef}>
-          {loading && !displayed && <Skeleton lines={6} />}
-          {!loading && !displayed && loadError && (
+        it, and archived date folds rebuild when the local day changes. */}
+      <div className={parentOwnsScroll ? `${CLASS.body} ${CLASS.parentScrollBody}` : CLASS.body} ref={bodyRef}>
+        {loading && !displayed && <Skeleton lines={6} />}
+        {!loading && !displayed && loadError && (
+          <EmptyState
+            title="Couldn't load sessions"
+            hint={loadError}
+            action={
+              <Button size="sm" onClick={() => void navigationStore.getState().loadManifest()}>
+                Retry
+              </Button>
+            }
+          />
+        )}
+        {!loading && !displayed && !loadError && manifest && (
+          <EmptyState title="No sessions yet" hint="Start one with the button below." />
+        )}
+        {!displayed && manifest && organizeAction !== undefined && (
+          <RailSection
+            title={projectsTier.title}
+            action={organizeAction}
+            nodes={[]}
+            open={sectionOpen(PROJECTS_SECTION_KEY, true)}
+            onToggleOpen={() => toggleSection(PROJECTS_SECTION_KEY, true)}
+            onToggle={handleToggle}
+            onActivate={handleActivate}
+            actions={rowActions}
+            isRowSelected={isRowSelected}
+            projectRetryCallback={projectRetryCallback}
+          />
+        )}
+        {displayed && !hasFilteredMatches && (
+          <div role="status">
             <EmptyState
-              title="Couldn't load sessions"
-              hint={loadError}
+              size="compact"
+              reason="empty"
+              title="No matching sessions"
+              hint="Try another title, status, or project."
               action={
-                <Button size="sm" onClick={() => void navigationStore.getState().loadManifest()}>
-                  Retry
+                <Button variant="link" size="sm" onClick={clearFilter}>
+                  Clear filter
                 </Button>
               }
             />
-          )}
-          {!loading && !displayed && !loadError && manifest && (
-            <EmptyState title="No sessions yet" hint="Start one with the button below." />
-          )}
-          {displayed && !hasFilteredMatches && (
-            <div role="status">
-              <EmptyState
-                size="compact"
-                reason="empty"
-                title="No matching sessions"
-                hint="Try another title, status, or project."
-                action={
-                  <Button variant="link" size="sm" onClick={clearFilter}>
-                    Clear filter
-                  </Button>
-                }
-              />
-            </div>
-          )}
-          {displayed && hasFilteredMatches && (
-            <>
-              <RailSection
-                title="Live"
-                nodes={visibleLiveNodes}
-                open={sectionOpen(LIVE_SECTION_KEY, true)}
-                onToggleOpen={() => toggleSection(LIVE_SECTION_KEY, true)}
+          </div>
+        )}
+        {displayed && hasFilteredMatches && (
+          <>
+            <RailSection
+              title="Live"
+              action={
+                filtering || visibleLiveNodes.length === 0 ? undefined : (
+                  <LiveSortControl order={liveSessionOrder} onChange={setLiveSessionOrder} />
+                )
+              }
+              nodes={visibleLiveNodes}
+              open={sectionOpen(LIVE_SECTION_KEY, true)}
+              onToggleOpen={() => toggleSection(LIVE_SECTION_KEY, true)}
+              onToggle={handleToggle}
+              onActivate={handleActivate}
+              actions={rowActions}
+              isRowSelected={isRowSelected}
+              projectRetryCallback={projectRetryCallback}
+            />
+            {visiblePinSections.map(({ section, nodes }) => (
+              <PinnedRailSection
+                key={section.id}
+                section={section}
+                nodes={nodes}
+                unreadOf={unreadOf}
+                open={sectionOpen(pinSectionDisclosureID(section.id), true)}
+                onToggleOpen={() => toggleSection(pinSectionDisclosureID(section.id), true)}
+                onRename={() => pinSectionDialogs.openRename(section)}
+                onDelete={() => void pinSectionDialogs.requestDelete(section)}
                 onToggle={handleToggle}
                 onActivate={handleActivate}
                 actions={rowActions}
                 isRowSelected={isRowSelected}
                 projectRetryCallback={projectRetryCallback}
               />
-              {visiblePinSections.map(({ section, nodes }) => (
-                <PinnedRailSection
-                  key={section.id}
-                  section={section}
-                  nodes={nodes}
-                  unreadOf={unreadOf}
-                  open={sectionOpen(pinSectionDisclosureID(section.id), true)}
-                  onToggleOpen={() => toggleSection(pinSectionDisclosureID(section.id), true)}
-                  onRename={() => pinSectionDialogs.openRename(section)}
-                  onDelete={() => void pinSectionDialogs.requestDelete(section)}
-                  onToggle={handleToggle}
-                  onActivate={handleActivate}
-                  actions={rowActions}
-                  isRowSelected={isRowSelected}
-                  projectRetryCallback={projectRetryCallback}
-                />
-              ))}
-              {hostGrouping && !filtering && (
-                <div className={CLASS.organizeRow}>
-                  <OrganizeByControl mode={grouping} onChange={setGrouping} />
-                </div>
-              )}
-              <RailSection
-                title={projectsTier.title}
-                nodes={visibleProjectsNodes}
-                open={sectionOpen(PROJECTS_SECTION_KEY, true)}
-                onToggleOpen={() => toggleSection(PROJECTS_SECTION_KEY, true)}
+            ))}
+            <RailSection
+              title={projectsTier.title}
+              action={organizeAction}
+              nodes={visibleProjectsNodes}
+              open={sectionOpen(PROJECTS_SECTION_KEY, true)}
+              onToggleOpen={() => toggleSection(PROJECTS_SECTION_KEY, true)}
+              onToggle={handleToggle}
+              onActivate={handleActivate}
+              actions={rowActions}
+              isRowSelected={isRowSelected}
+              projectRetryCallback={projectRetryCallback}
+            />
+            {visibleArchivedNodes.length > 0 && (
+              <RailSectionShell
+                label={`Archived sessions (${filtering ? countSessionNodes(visibleArchivedNodes) : archivedCount(resources.archivedProjects, unarchived)})`}
+                eyebrow
+                open={sectionOpen(ARCHIVED_SECTION_KEY, false)}
+                onToggleOpen={() => toggleSection(ARCHIVED_SECTION_KEY, false)}
+                nodes={visibleArchivedNodes}
                 onToggle={handleToggle}
                 onActivate={handleActivate}
                 actions={rowActions}
                 isRowSelected={isRowSelected}
                 projectRetryCallback={projectRetryCallback}
               />
-              <RailSection
-                title="Test runs"
-                nodes={visibleTestRunNodes}
-                open={sectionOpen(TEST_RUNS_SECTION_KEY, true)}
-                onToggleOpen={() => toggleSection(TEST_RUNS_SECTION_KEY, true)}
-                onToggle={handleToggle}
-                onActivate={handleActivate}
-                actions={rowActions}
-                isRowSelected={isRowSelected}
-                projectRetryCallback={projectRetryCallback}
-              />
-              {visibleArchivedNodes.length > 0 && (
-                <RailSectionShell
-                  label={`Archived sessions (${filtering ? countSessionNodes(visibleArchivedNodes) : archivedCount(resources.archivedProjects, unarchived)})`}
-                  eyebrow
-                  open={sectionOpen(ARCHIVED_SECTION_KEY, false)}
-                  onToggleOpen={() => toggleSection(ARCHIVED_SECTION_KEY, false)}
-                  nodes={visibleArchivedNodes}
-                  onToggle={handleToggle}
-                  onActivate={handleActivate}
-                  actions={rowActions}
-                  isRowSelected={isRowSelected}
-                  projectRetryCallback={projectRetryCallback}
-                />
-              )}
-            </>
-          )}
-          {/* The session list's floating New-session action. Last child of the
+            )}
+          </>
+        )}
+        {/* The session list's floating New-session action. Last child of the
             scroll body across desktop, tablet, and mobile so its sticky row
             pins to whichever box owns scrolling while rows scroll beneath it
             and clear it at maximum scroll. */}
-          {!hideCreateAction && (
-            <div className={CLASS.newSessionRow}>
-              <RailCreateButton
-                onCreate={() => {
-                  dismissNavigationChrome?.();
-                  navigate("/new");
-                }}
-              />
-            </div>
-          )}
-        </div>
-      </RailTickProvider>
+        {!hideCreateAction && (
+          <div className={CLASS.newSessionRow}>
+            <RailCreateButton
+              onCreate={() => {
+                dismissNavigationChrome?.();
+                navigate("/new");
+              }}
+            />
+          </div>
+        )}
+      </div>
       {pinSectionDialogs.dialogs}
       <ConfirmDialog
         open={deleteTarget !== null}
@@ -1456,7 +1540,9 @@ export function Rail(props: RailProps = {}) {
   const flat = (style === "auto" ? defaultSessionListStyle(layout) : style) === "flat";
   return (
     <RailFlatContext.Provider value={flat}>
-      <NavigationRail {...props} />
+      <RailTickProvider>
+        <NavigationRail {...props} />
+      </RailTickProvider>
     </RailFlatContext.Provider>
   );
 }

@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,10 +18,10 @@ import (
 	"primeradiant.com/evener/appwire"
 	authopenai "primeradiant.com/evener/auth/openai"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
-	"primeradiant.com/evener/cmd/evener-hub/internal/launchconfig"
 	"primeradiant.com/evener/cmdutil"
 	"primeradiant.com/evener/gittest"
 	"primeradiant.com/evener/internal/credentials"
+	"primeradiant.com/evener/internal/launchconfig"
 	"primeradiant.com/evener/llm/registry"
 	"primeradiant.com/evener/rendezvous"
 )
@@ -515,6 +516,9 @@ func TestWaitForRendezvous_TimesOut(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
+	if spawnRefusedBeforeCreation(err, "fixture") {
+		t.Fatalf("timed-out ACP wait classified as a refused start: %v", err)
+	}
 }
 
 // A caller that gave up is not the wait running out of time, and a caller
@@ -586,11 +590,12 @@ func TestSpawnDaemonReturnsWhenProcessExitsBeforeRendezvous(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "fake-evener")
-	script := `#!/bin/sh
+	script := fmt.Sprintf(`#!/bin/sh
 echo 'evener serve: session creation: plugin initialization: resolving plugin dir "/Users/jesse/git/superpowers/superpowers": lstat /Users: no such file or directory' >&2
-exit 42
-`
+exit %d
+`, cmdutil.ExitACPStartAuthRequired)
 	writeFakeEvener(t, bin, script)
+	started := time.Now()
 	_, err := spawnDaemonWithProviderConfig(context.Background(), bin, filepath.Join(dir, "run"), hubcore.SpawnRequest{
 		Resolved: launchconfig.Resolved{Effective: launchconfig.Layer{Model: "openai/gpt-5.2"}},
 	}, 60*time.Second, io.Discard, nil)
@@ -600,8 +605,46 @@ exit 42
 	if !errors.Is(err, errExitedBeforeRendezvous) {
 		t.Fatalf("error=%v", err)
 	}
+	// The worker already exited: nothing can answer a signal, so the launch
+	// failure must not sit through the teardown grace the timeout path pays.
+	if elapsed := time.Since(started); elapsed >= spawnStopGrace {
+		t.Fatalf("early-exiting daemon delayed %v past its own exit", elapsed)
+	}
+	if spawnRefusedBeforeCreation(err, "") {
+		t.Fatalf("native owner exit classified as a refused ACP start: %v", err)
+	}
 	if !strings.Contains(err.Error(), "plugin initialization: resolving plugin dir") {
 		t.Fatalf("spawn error did not include daemon stderr: %v", err)
+	}
+}
+
+// A harness that never started is a refused start, not an uncertain one: the
+// process could not have received session/new, so the person's draft must stay
+// retryable after the launcher's interpreter or binary is repaired. The auth
+// refusal keeps its own code, and a worker that exited for any other reason
+// before rendezvous stays uncertain.
+func TestSpawnClassifiesANeverStartedACPWorkerAsRefusedBeforeCreation(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{cmdutil.ExitACPStartAuthRequired, cmdutil.ExitACPStartFailed} {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "fake-evener")
+		script := fmt.Sprintf(`#!/bin/sh
+echo 'evener serve: start ACP profile "fixture": harness process did not start' >&2
+exit %d
+`, code)
+		writeFakeEvener(t, bin, script)
+		_, err := spawnDaemonWithProviderConfig(context.Background(), bin, filepath.Join(dir, "run"), hubcore.SpawnRequest{
+			Resolved: launchconfig.Resolved{Effective: launchconfig.Layer{Model: "openai/gpt-5.2"}},
+		}, 60*time.Second, io.Discard, nil)
+		if err == nil {
+			t.Fatal("expected spawn error")
+		}
+		if !errors.Is(err, errExitedBeforeRendezvous) {
+			t.Fatalf("error=%v", err)
+		}
+		if !spawnRefusedBeforeCreation(err, "fixture") {
+			t.Fatalf("exit %d not classified as a refused ACP start: %v", code, err)
+		}
 	}
 }
 
@@ -866,6 +909,8 @@ exit 2
 	cfg := DefaultConfig()
 	cfg.SpawnTimeout = 2 * time.Second
 	cfg.StateGlob = filepath.Join(stateHome, "evener", "projects", "*")
+	hubStateRoot := filepath.Join(dir, "hub-state")
+	cfg.HubStateRoot = hubStateRoot
 	spawner := HubSpawner{Cfg: cfg, EvenerBinary: bin, RunDir: runDir, HubToken: "generated-token"}
 
 	if _, err := spawner.Spawn(context.Background(), hubcore.SpawnRequest{
@@ -897,6 +942,9 @@ exit 2
 	}
 	if env["EVENER_STATE_DIR"] != stateDir {
 		t.Fatalf("child EVENER_STATE_DIR=%q, want %q", env["EVENER_STATE_DIR"], stateDir)
+	}
+	if env["EVENER_HUB_STATE_ROOT"] != hubStateRoot {
+		t.Fatalf("child EVENER_HUB_STATE_ROOT=%q, want %q", env["EVENER_HUB_STATE_ROOT"], hubStateRoot)
 	}
 }
 

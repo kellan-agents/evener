@@ -6,11 +6,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -49,11 +49,7 @@ func assertDirHolds(t *testing.T, dir string, files map[string]string) {
 			committed = append(committed, entry.Name())
 		}
 	}
-	var want []string
-	for name := range files {
-		want = append(want, name)
-	}
-	sort.Strings(want)
+	want := slices.Sorted(maps.Keys(files))
 	if !slices.Equal(committed, want) {
 		t.Fatalf("%s holds %v, want %v: run `make generate`", dir, committed, want)
 	}
@@ -101,80 +97,6 @@ func TestRunWritesEveryOutput(t *testing.T) {
 	assertDirHolds(t, filepath.Join(tests, "Generated"), out.testSources)
 	if _, err := os.Stat(filepath.Join(tests, "Fixtures", corpusFileName)); err != nil {
 		t.Fatalf("corpus not written: %v", err)
-	}
-}
-
-type embeddedBase struct {
-	Shared   string `json:"shared"`
-	Inner    string `json:"inner"`
-	Untagged string
-}
-
-type EmbeddedTagged struct {
-	Conflict string `json:"conflict"`
-}
-
-type EmbeddedUntagged struct {
-	Conflict string
-}
-
-type flattening struct {
-	embeddedBase
-	EmbeddedTagged
-	EmbeddedUntagged
-	Shared  string `json:"shared"`
-	Named   embeddedBase
-	Skipped string `json:"-"`
-	hidden  string
-}
-
-// The generator's field list is exactly the members encoding/json writes,
-// so it is checked against encoding/json itself: an outer field hides a
-// deeper one of the same name, a tagged field beats an untagged one at the
-// same depth, unexported embedded structs still contribute their exported
-// fields, and json:"-" and unexported fields are absent.
-func TestWireFieldsMatchEncodingJSON(t *testing.T) {
-	value := flattening{
-		embeddedBase:     embeddedBase{Shared: "deep", Inner: "inner", Untagged: "untagged"},
-		EmbeddedTagged:   EmbeddedTagged{Conflict: "tagged"},
-		EmbeddedUntagged: EmbeddedUntagged{Conflict: "untagged"},
-		Shared:           "outer",
-		Skipped:          "skipped",
-		hidden:           "hidden",
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(data, &members); err != nil {
-		t.Fatal(err)
-	}
-	var want []string
-	for name := range members {
-		want = append(want, name)
-	}
-	sort.Strings(want)
-
-	var got []string
-	for _, f := range wireFields(reflect.TypeFor[flattening]()) {
-		got = append(got, f.name)
-	}
-	sorted := slices.Clone(got)
-	sort.Strings(sorted)
-	if !slices.Equal(sorted, want) {
-		t.Fatalf("wireFields = %v, encoding/json writes %v", got, want)
-	}
-	if string(members["shared"]) != `"outer"` || string(members["conflict"]) != `"tagged"` {
-		t.Fatalf("encoding/json resolved conflicts differently than the test assumes: %s", data)
-	}
-	for _, f := range wireFields(reflect.TypeFor[flattening]()) {
-		if f.name == "shared" && len(f.index) != 1 {
-			t.Fatalf("shared resolved to the embedded field at index %v", f.index)
-		}
-		if f.name == "conflict" && f.field.Tag.Get("json") != "conflict" {
-			t.Fatal("conflict resolved to the untagged field")
-		}
 	}
 }
 
@@ -621,7 +543,7 @@ func TestErrorDataRootsCoverEveryErrorDataStruct(t *testing.T) {
 	for _, v := range errorDataRoots {
 		listed[reflect.TypeOf(v).Name()] = true
 	}
-	sort.Strings(found)
+	slices.Sort(found)
 	var missing []string
 	for _, name := range found {
 		if !listed[name] {

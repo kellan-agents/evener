@@ -1,15 +1,16 @@
+import AppWireTypes
 import Foundation
 import Observation
 
 public enum OverviewSection: String, CaseIterable, Hashable, Sendable {
-    case agents, jobs, watches, tasks, links, notes, about
+    case info, agents, jobs, watches, tasks, links, notes
 }
 
 /// A sheet the app presents over the Board or a conversation.
 public enum AppSheet: Hashable, Identifiable, Sendable {
     case newSession
     case sharedItems
-    case overview(ref: String, section: OverviewSection? = nil)
+    case overview(ref: String, section: OverviewSection? = nil, boardRow: NavigationSessionSummary? = nil)
     case settings
     /// Pairing with another hub.
     case addHub
@@ -56,15 +57,22 @@ public enum ConversationPush: Hashable, Sendable {
 /// Categories and the items they open share the inspector's navigation stack.
 public enum InspectorPage: Hashable, Sendable {
     case task(ref: String, id: Int)
-    case overview(ref: String, section: OverviewSection?)
+    /// `watchedJob` is the job a notification said the watch watches, for
+    /// when the hub no longer lists the watch.
+    case watch(ref: String, id: String, recorded: WatchToolResult? = nil, watchedJob: String? = nil)
+    case overview(ref: String, section: OverviewSection?, taskID: Int? = nil)
+    case sessionCommand(ref: String, command: SessionCommand)
     case conversation(ConversationPush)
 
     /// The resumed conversation has its own job IDs, transcript rows, and working files.
     fileprivate func followingResume(from source: String, to destination: String) -> Self? {
         switch self {
         case .task(let ref, _) where ref == source: nil
+        case .watch(let ref, _, _, _) where ref == source: nil
         case let .conversation(.session(ref)): .conversation(.session(ref: ref == source ? destination : ref))
-        case let .overview(ref, section): .overview(ref: ref == source ? destination : ref, section: section)
+        case let .overview(ref, section, taskID):
+            .overview(ref: ref == source ? destination : ref, section: section, taskID: ref == source ? nil : taskID)
+        case .sessionCommand(let ref, _) where ref == source: nil
         case let .conversation(.delegate(ref)): .conversation(.delegate(ref: ref == source ? destination : ref))
         case let .conversation(.jobLog(ref, _)) where ref == source: nil
         case let .conversation(.evidence(ref, _)) where ref == source: nil
@@ -85,6 +93,8 @@ public enum InspectorPage: Hashable, Sendable {
 @Observable
 public final class AppRouter {
     private var selection: String?
+    /// A Board approval summary asks the selected transcript to reveal its live request.
+    public private(set) var pendingApprovalReveal: String?
     public var inspectorPath: [InspectorPage] = [] {
         didSet { if inspectorPath != oldValue { unresolvedAgentID = nil } }
     }
@@ -140,6 +150,7 @@ public final class AppRouter {
         set {
             guard newValue != selection else { return }
             selection = newValue
+            pendingApprovalReveal = nil
             path = []
             if case .overview = sheet { sheet = nil }
             selectionChanged?(newValue)
@@ -148,11 +159,43 @@ public final class AppRouter {
 
     /// Opens a session's conversation.
     public func open(_ ref: String) {
+        pendingApprovalReveal = nil
         if ref == selection, case .overview = sheet {
             dismissSheet()
             path = []
         }
         selectedSession = ref
+    }
+
+    /// Opens `ref`'s conversation. When `ref` is the session already
+    /// selected beneath what is pushed inside it, that push pops instead,
+    /// so the selected conversation shows again — the triage control's way
+    /// back to the session a link led out of. Under the overview sheet the
+    /// pushed conversation lives in the inspector, and `open` already drops
+    /// the sheet for the session it has selected.
+    public func openOrPop(to ref: String) {
+        if ref == selectedSession, visibleConversation != ref {
+            if case .overview = sheet {
+                open(ref)
+                return
+            }
+            pendingApprovalReveal = nil
+            conversationStack = []
+            return
+        }
+        open(ref)
+    }
+
+    /// Opens the owning conversation at a pending approval, once its thread is read.
+    public func openApproval(_ ref: String) {
+        open(ref)
+        path = []
+        pendingApprovalReveal = ref
+    }
+
+    /// Consumes the Board's request when the selected transcript can handle it.
+    public func consumeApprovalReveal(for ref: String) {
+        if pendingApprovalReveal == ref { pendingApprovalReveal = nil }
     }
 
     func followResume(from source: String, to destination: String) {
@@ -169,8 +212,8 @@ public final class AppRouter {
                 if path[index + 1].conversationRef == nil { path.removeSubrange((index + 1)...) }
             }
         }
-        if case let .overview(ref, section) = activeSheet {
-            sheet = .overview(ref: ref == source ? destination : ref, section: section)
+        if case let .overview(ref, section, boardRow) = activeSheet {
+            sheet = .overview(ref: ref == source ? destination : ref, section: section, boardRow: boardRow)
             var pages: [InspectorPage] = []
             for page in inspectedPages {
                 guard let resumed = page.followingResume(from: source, to: destination) else { break }
@@ -185,8 +228,17 @@ public final class AppRouter {
         selectedSession = nil
     }
 
+    /// Closes the selected conversation when the deletion result names it,
+    /// by the selected ref or the local-qualified form of a daemon ID.
+    public func closeConversation(ifDeleted ids: [String]) {
+        guard let ref = selectedSession,
+              ids.contains(where: { $0 == ref || "local:\($0)" == ref })
+        else { return }
+        closeConversation()
+    }
+
     public func present(_ destination: AppSheet) {
-        if case let .overview(ref, section) = destination {
+        if case let .overview(ref, section, _) = destination {
             if case .overview = sheet {
                 inspectorPath.append(.overview(ref: ref, section: section))
                 return

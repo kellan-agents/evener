@@ -34,16 +34,26 @@ public actor DemoHub {
     private var driver: Task<Void, Never>?
     private var driverDeadline: Duration?
     private var driverToken = 0
+    /// Whether conversation reads wait for `answerHeldConversationRead()`.
+    private var holdsConversationReads: Bool
+    /// Conversation reads that arrived while held, oldest first.
+    private var heldReads: [(frame: DemoIncomingFrame, connection: Int)] = []
 
-    /// - Parameter speaking: the protocol the hub speaks, set against this
-    ///   app's own. A hub on another version refuses the handshake as a real
-    ///   one does (internal/appserver/server.go:382-390), which is how the
-    ///   app's "needs an update" states are reached without a second build.
+    /// - Parameters:
+    ///   - speaking: the protocol the hub speaks, set against this app's own.
+    ///     A hub on another version refuses the handshake as a real one does
+    ///     (internal/appserver/server.go:382-390), which is how the app's
+    ///     "needs an update" states are reached without a second build.
+    ///   - holdingConversationReads: conversation reads go unanswered, as on
+    ///     a slow hub, until `answerHeldConversationRead()` or
+    ///     `stopHoldingConversationReads()`.
     public init(
         scenario: DemoScenario = .standard,
         clock: any ConnectionClock = ContinuousConnectionClock(),
-        speaking: DemoProtocol = .same
+        speaking: DemoProtocol = .same,
+        holdingConversationReads: Bool = false
     ) {
+        holdsConversationReads = holdingConversationReads
         self.clock = clock
         let (seconds, attoseconds) = clock.now().components
         let elapsedMs = Int(seconds) * 1000 + Int(attoseconds / 1_000_000_000_000_000)
@@ -131,6 +141,41 @@ public actor DemoHub {
 
     private func receive(_ text: String, from id: Int) {
         guard let frame = try? JSONDecoder().decode(DemoIncomingFrame.self, from: Data(text.utf8)) else { return }
+        if holdsConversationReads, frame.method == WireMethod.evenerThreadHistoryRead.name
+            || frame.method == WireMethod.threadRead.name {
+            heldReads.append((frame, id))
+            return
+        }
+        answer(frame, from: id)
+    }
+
+    // MARK: Slow conversation reads
+
+    /// Holds every conversation read that arrives from now on unanswered.
+    public func holdConversationReads() {
+        holdsConversationReads = true
+    }
+
+    /// How many conversation reads wait for an answer.
+    public var heldConversationReads: Int { heldReads.count }
+
+    /// Answers the oldest held conversation read, as of now; false when none
+    /// waits. A read whose connection has closed is dropped unanswered.
+    @discardableResult
+    public func answerHeldConversationRead() -> Bool {
+        guard !heldReads.isEmpty else { return false }
+        let (frame, id) = heldReads.removeFirst()
+        if sockets[id] != nil { answer(frame, from: id) }
+        return true
+    }
+
+    /// Answers every held conversation read in order, and holds no more.
+    public func stopHoldingConversationReads() {
+        holdsConversationReads = false
+        while answerHeldConversationRead() {}
+    }
+
+    private func answer(_ frame: DemoIncomingFrame, from id: Int) {
         // Catch the world up to now first, so the answer reflects the clock.
         world.advance()
         flush()
@@ -180,6 +225,8 @@ public actor DemoHub {
 public enum DemoSessionAlias: String, Sendable, CaseIterable {
     /// Working toward a goal, with tasks, delegates, a job, a watch and notes.
     case working
+    /// Its turn ended while the two delegates it started still run.
+    case waiting
     /// Waiting on a question with three options.
     case question
     /// Waiting on approval of a write outside its project.
@@ -188,15 +235,25 @@ public enum DemoSessionAlias: String, Sendable, CaseIterable {
     case failed
     /// A long conversation that shows everything a transcript can hold.
     case long
+    /// A stopped top-level conversation in the project's recent history.
+    case ended
+    /// A reply with a mermaid flowchart that draws.
+    case diagram
+    /// A reply with a mermaid diagram that does not parse.
+    case brokenDiagram
 
     /// The project and title the session is created with, which make its id.
     var identity: (project: DemoProject, title: String) {
         switch self {
         case .working: (DemoProjects.harbor, "Add a retry budget to the webhook dispatcher")
+        case .waiting: (DemoProjects.tidewater, "Profile cold start on older phones")
         case .question: (DemoProjects.tidewater, "Add offline support for tide tables")
         case .approval: (DemoProjects.ledgerline, "Regenerate the billing API client")
         case .failed: (DemoProjects.orchard, "Move the scheduler onto the new job queue")
         case .long: (DemoProjects.harbor, "Fix dead-letter replays that drop signatures")
+        case .ended: (DemoProjects.harbor, "Write the receiver signing guide")
+        case .diagram: (DemoProjects.harbor, "Chart the webhook retry flow")
+        case .brokenDiagram: (DemoProjects.harbor, "Chart the signing handshake")
         }
     }
 }
@@ -243,4 +300,16 @@ public enum DemoScenario: Sendable, CaseIterable {
     /// The standard projects and history with nothing running and nothing
     /// waiting.
     case idle
+    /// Holds a working turn and has a conversation with simultaneous approvals.
+    case approvalTesting
+    /// A pending approval with a follow-up waiting behind the current turn.
+    case queuedApproval
+    /// An idle conversation with its delegates split across pages.
+    case pagedActivity
+    /// An ended parent with two ended children: a tree delete removes one
+    /// child and returns the other child and the parent as skipped.
+    case partialDelete
+    /// The idle demo plus one session whose transcript has the uneven rows a
+    /// real hub's has (`DemoHub.transcriptRowsRef`).
+    case transcriptRows
 }

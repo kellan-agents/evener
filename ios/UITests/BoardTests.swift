@@ -1,7 +1,6 @@
 import XCTest
 
-/// The Board, driven on the demo hub: answering where a card lies, and
-/// archiving a row.
+/// Board navigation and session actions on the demo hub.
 final class BoardTests: EvenerUITestCase {
     /// The Needs-you cards on screen; a card's identifier ends in its
     /// session's ref.
@@ -9,47 +8,40 @@ final class BoardTests: EvenerUITestCase {
         app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "board.card.local:"))
     }
 
-    func testAnOptionOnAQuestionCardAnswersIt() {
-        launch("-demo")
-        waitFor("board.section.needsYou")
-        waitFor(cards.firstMatch)
-        let before = cards.count
+    /// The Board offers notifications once, at the top of Needs you, while
+    /// iOS has not asked; the offer asks, and a dismissal is kept.
+    func testTheNotificationOfferAsksOnceAndCanBeDismissed() {
+        launch("-demo", "-notifications", "undetermined")
+        let offer = waitFor("board.notificationOffer")
+        let needsYou = waitFor("board.section.needsYou")
+        XCTAssertTrue(offer.frame.minY < first("board.card.local:", in: needsYou).frame.minY)
+        shot("board-notification-offer")
+        tap("board.notificationOffer.allow")
+        waitUntilGone(offer)
 
-        // A card's buttons come alive once its session's thread is read.
-        let option = waitFor("board.card.option")
-        wait(for: option, toBe: "isEnabled == true")
-        shot("board-deck")
-        // A tap only chooses; Send sends.
-        option.tap()
-        XCTAssertTrue(option.isSelected)
-        XCTAssertEqual(cards.count, before)
-        shot("board-deck-chosen")
-        tap("board.card.send")
+        launch("-demo", "-notifications", "undetermined")
+        tap("board.notificationOffer.dismiss")
+        waitUntilGone(element("board.notificationOffer"))
+        // Settings still offers to ask, once the person wants to.
+        tap("board.settings")
+        tap("settings.notifications")
+        waitFor("settings.notifications.allow")
+        tap("BackButton")
+        tap("sheet.settings.done")
+        XCTAssertFalse(element("board.notificationOffer").exists)
 
-        // The card leaves, and the ones behind it stay.
-        wait(for: cards, toBe: "count == \(before - 1)")
-        shot("board-deck-answered")
+        launch("-demo", "-notifications", "allowed")
+        waitFor(first("board.card.local:"))
+        XCTAssertFalse(element("board.notificationOffer").exists)
     }
 
-    func testDraggingAcrossAQuestionCardsOptionsChoosesAndSendsNothing() {
-        launch("-demo")
-        let card = waitFor(card(holding: "board.card.option"))
-        let identifier = card.identifier
-        let options = card.descendants(matching: .any).matching(identifier: "board.card.option")
-        wait(for: options.firstMatch, toBe: "isEnabled == true")
-        for index in 0..<2 {
-            let option = options.element(boundBy: index)
-            func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
-                option.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
-            }
-            // Leftward, short and down: a rightward swipe is the system's.
-            point(0.85, 0.5).press(forDuration: 0.05, thenDragTo: point(0.15, 0.5))
-            point(0.5, 0.2).press(forDuration: 0.05, thenDragTo: point(0.5, 0.8))
-        }
-        shot("board-card-dragged")
-        XCTAssertTrue(element(identifier).exists, "a drag answered the card")
-        XCTAssertFalse(options.element(boundBy: 0).isSelected, "a drag chose an option")
-        XCTAssertFalse(options.element(boundBy: 1).isSelected, "a drag chose an option")
+    func testQuestionCardOpensItsConversation() {
+        launch("-demo", "busy")
+        let card = waitFor(card(holding: "board.card.questionSummary"))
+        XCTAssertFalse(card.links.firstMatch.exists)
+        XCTAssertFalse(card.descendants(matching: .any).matching(identifier: "board.card.option").firstMatch.exists)
+        waitFor(card.buttons.firstMatch).tap()
+        waitFor("dock.question.option.0")
     }
 
     func testARowsMenuArchivesIt() {
@@ -71,91 +63,125 @@ final class BoardTests: EvenerUITestCase {
         let row = waitFor(first("board.row.", in: waitFor("board.section.recent")))
         let identifier = row.identifier
         row.press(forDuration: 1.2)
-        tap("board.rowAction.manage")
-        tap("session.settings.model")
+        tap("board.rowAction.info")
+        tap("overview.info.model")
         waitFor("session.model.option")
         tap("BackButton")
-        let field = element("manage.name")
-        field.scrollIntoView(in: app)
-        field.tap()
+        tap("overview.info.name")
         let suffix = String(UUID().uuidString.prefix(6))
-        field.typeText(suffix)
-        tap("manage.rename")
+        type(suffix, into: "overview.info.name.editor")
+        tap("overview.info.name.done")
+        waitFor(element("overview.info.name", holding: suffix))
+        tap("sheet.overview.done")
         waitFor(element(identifier, holding: suffix))
+        XCTAssertFalse(element("transcript").exists)
     }
 
-    func testPreviewReadsTaskProgressAndNotesWithoutEnteringTheConversation() {
+    func testBoardRowOpensItsConversationDirectly() {
         launch("-demo", "idle")
-        let row = element("board.row.local:c269559a2e7c03c7d327c7")
-        row.scrollIntoView(in: app)
-        row.press(forDuration: 1.2)
-        tap("board.rowAction.preview")
-        waitFor("board.preview.tasks")
-        waitFor("board.preview.note.human")
-        waitFor("board.preview.note.agent")
-        XCTAssertFalse(element("dock.field").exists)
+        let row = waitFor(first("board.row.", in: waitFor("board.section.recent")))
+        row.tap()
+        waitFor("dock.field")
     }
 
-    func testForkingFromBoardSessionSettingsOpensTheChild() {
+    /// The app saves every Recent session while the Board is up, so one never
+    /// opened shows its conversation without the loading state.
+    func testANeverOpenedSessionPaintsAtOnce() {
+        launch("-demo", "idle")
+        let recent = waitFor("board.section.recent")
+        let rows = recent.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "board.row."))
+        waitUntil("several recent sessions are listed") { rows.count >= 2 }
+        rows.element(boundBy: rows.count - 1).tap()
+        XCTAssertTrue(first("transcript.row.").waitForExistence(timeout: 1), "the saved conversation painted")
+        XCTAssertFalse(element("transcript.loading").exists)
+        XCTAssertFalse(element("transcript.uncached").exists)
+    }
+
+    func testCreatingAndRemovingAPinKeepsSessionInfoOpen() {
         launch("-demo", "idle")
         let row = waitFor(first("board.row.", in: waitFor("board.section.recent")))
         row.press(forDuration: 1.2)
-        tap("board.rowAction.manage")
-        tap("session.settings.aside")
+        tap("board.rowAction.info")
+        XCTAssertFalse(element("overview.info.section.editor").exists)
+        tap("overview.info.pin")
+        tap("overview.info.pin.new")
+        let name = "Review " + String(UUID().uuidString.prefix(6))
+        // Return clears the keyboard that covers the submit button on the Duo cover.
+        type(name + "\n", into: "overview.info.section.editor")
+        tap("overview.info.section.submit")
+        waitFor(element("overview.info.pin", holding: name))
+        tap("overview.info.pin")
+        tap("overview.info.pin.unpin")
+        waitUntilGone(element("overview.info.pin", holding: name))
+        waitFor("sheet.overview.done")
+    }
+
+    func testForkingFromBoardSessionInfoOpensTheChild() {
+        launch("-demo", "idle")
+        let row = waitFor(first("board.row.", in: waitFor("board.section.recent")))
+        row.press(forDuration: 1.2)
+        tap("board.rowAction.info")
+        let actions = element("overview.info.actions")
+        actions.scrollIntoView(in: app)
+        waitFor(actions).tap()
+        tap("overview.info.action.aside")
         tap("session.aside.confirm")
         tap("conversation.overview")
-        tap("overview.directory.about")
-        let child = element("overview.about.sessionID", holding: "sess-fork-")
+        tap("conversation.overview.details")
+        tap("overview.directory.info")
+        let technical = element("overview.info.technical")
+        technical.scrollIntoView(in: app)
+        waitFor(technical).tap()
+        let child = element("overview.info.sessionID", holding: "sess-fork-")
         child.scrollIntoView(in: app)
         waitFor(child)
     }
 
-    func testAQuestionDocumentOpensFromTheBoardAndBackReturnsToTheQuestion() {
-        launch("-demo", "busy")
-        let question = waitFor(card(holding: "board.card.option"))
-        waitFor(question.links.firstMatch).tap()
-        waitFor("file.contents")
-        waitFor("file.save")
-        waitFor(app.buttons["BackButton"].firstMatch).tap()
-        waitFor("dock.question.option.0")
-        XCTAssertFalse(element("dock.question.send").isEnabled)
-    }
 
-    func testASessionsTwoQuestionsAreAnsweredOnItsCard() {
-        launch("-demo", "busy")
+    func testApprovalCardOpensTheSessionWithItsDecisionStillPending() {
+        // The person must be able to scroll the decision out of sight, so the
+        // conversation has to be taller than the screen while its approval
+        // card still fits on it. At the largest standard text size the
+        // demo's approval conversation is both.
+        launch("-demo", "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.extraExtraExtraLarge.rawValue)
         waitFor("board.section.needsYou")
-        let card = waitFor(card(holding: "board.card.option"))
-        let identifier = card.identifier
-        let option = card.descendants(matching: .any).matching(identifier: "board.card.option").firstMatch
-        wait(for: option, toBe: "isEnabled == true")
-        shot("board-two-questions-first")
+        let card = card(holding: "board.card.approvalSummary")
+        card.scrollIntoView(in: app)
+        waitFor(card)
+        let summary = card.descendants(matching: .any).matching(identifier: "board.card.approvalSummary").firstMatch
+        let sessionID = String(card.identifier.split(separator: ":").last ?? "")
+        XCTAssertFalse(sessionID.isEmpty)
+        summary.scrollIntoView(in: app)
+        XCTAssertFalse(element("board.card.allow").exists)
+        XCTAssertFalse(element("board.card.deny").exists)
+        shot("board-approval")
+        summary.tap()
+        let allow = element("transcript.approval.allow")
+        let jump = element("transcript.jumpToApproval")
+        waitUntil("the approval decision is in view") { allow.isHittable && !jump.exists }
+        shot("board-approval-opened")
+        waitFor("transcript").swipeDown()
+        waitUntil("the decision has scrolled out of reach") { !allow.isHittable && jump.isHittable }
 
-        // The first question takes one answer; the card moves on to the
-        // second, whose options switch on and off and are sent together.
-        option.tap()
-        let send = waitFor(element(identifier).descendants(matching: .any).matching(identifier: "board.card.send").firstMatch)
-        XCTAssertFalse(send.isEnabled, "Send answers is live before any option is on")
-        let options = element(identifier).descendants(matching: .any).matching(identifier: "board.card.option")
-        options.element(boundBy: 0).tap()
-        options.element(boundBy: 1).tap()
-        wait(for: send, toBe: "isEnabled == true")
-        shot("board-two-questions-second")
-        send.tap()
-
-        waitUntilGone(element(identifier))
-        shot("board-two-questions-answered")
-    }
-
-    func testAllowOnAnApprovalCardResolvesIt() {
-        launch("-demo")
-        let card = waitFor(card(holding: "board.card.allow"))
-        let identifier = card.identifier
-        let allow = card.descendants(matching: .any).matching(identifier: "board.card.allow").firstMatch
-        allow.scrollIntoView(in: app)
-        wait(for: allow, toBe: "isEnabled == true")
-        allow.tap()
-        waitUntilGone(element(identifier))
-        shot("board-approval-allowed")
+        pressShortcut("k", modifiers: .command)
+        waitFor("palette.query").typeText("board")
+        tap("palette.board")
+        waitFor("board.title")
+        summary.scrollIntoView(in: app)
+        waitFor(summary)
+        summary.tap()
+        waitUntil("the pending decision is immediately reachable") {
+            allow.isHittable && !jump.exists
+        }
+        tap("conversation.overview")
+        tap("conversation.overview.details")
+        tap("overview.directory.info")
+        let technical = element("overview.info.technical")
+        technical.scrollIntoView(in: app)
+        waitFor(technical).tap()
+        let session = element("overview.info.sessionID", holding: sessionID)
+        session.scrollIntoView(in: app)
+        waitFor(session)
     }
 
     func testRetryOnAFailedCardResolvesIt() {
@@ -176,15 +202,6 @@ final class BoardTests: EvenerUITestCase {
         card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
         waitFor("transcript")
         shot("board-card-opened")
-    }
-
-    func testSomethingElseOpensTheConversation() {
-        launch("-demo")
-        let card = waitFor(card(holding: "board.card.somethingElse"))
-        let somethingElse = card.descendants(matching: .any).matching(identifier: "board.card.somethingElse").firstMatch
-        somethingElse.scrollIntoView(in: app)
-        somethingElse.tap()
-        waitFor("transcript")
     }
 
     func testMarkAsReadClearsARowsUnreadReply() {
@@ -227,13 +244,55 @@ final class BoardTests: EvenerUITestCase {
     }
 
     func testAProjectOpensToItsSessions() {
-        launch("-demo", "idle")
-        let project = first("board.project.")
-        for _ in 0..<12 where !project.isHittable { app.swipeUp() }
-        waitFor(project).tap()
-        // Sessions read on demand land under the project.
-        waitFor(first("board.row.", in: element("board.section.projects")))
+        openDemoProjects()
+        waitFor(first("board.project.")).tap()
+        _ = firstProjectSession()
         shot("board-project-open")
+    }
+
+    /// A project can open at the bottom edge before its lazy rows are onscreen.
+    private func firstProjectSession() -> XCUIElement {
+        let row = first("board.row.", in: waitFor("board.section.projects"))
+        row.scrollIntoView(in: app)
+        waitFor(row)
+        wait(for: row, toBe: "isHittable == true")
+        return row
+    }
+
+    func testProjectLaunchOpensNewSessionWithItsProject() {
+        launch("-demo", "idle")
+        let launch = element("board.projectLaunch.proj-7f3a91c2e0")
+        launch.scrollIntoView(in: app)
+        waitFor(launch).tap()
+        waitFor("newSession.project")
+        shot("board-project-launch")
+    }
+
+    func testArchivedProjectSessionsUnfoldInlineAndOpenTheTranscript() {
+        launch("-demo", "idle")
+        let project = element("board.project.proj-7f3a91c2e0")
+        project.scrollIntoView(in: app)
+        waitFor(project).tap()
+        let row = firstProjectSession()
+        let ref = String(row.identifier.dropFirst("board.row.".count))
+        row.press(forDuration: 1.2)
+        tap("board.rowAction.archive")
+        let fold = element("board.project.archive")
+        fold.scrollIntoView(in: app)
+        waitFor(fold).tap()
+        let archived = element("board.archive.row.\(ref)")
+        archived.scrollIntoView(in: app)
+        waitFor(archived)
+        let bucket = element("board.archive.bucket")
+        XCTAssertTrue(bucket.exists)
+        bucket.tap()
+        waitUntilGone(archived)
+        bucket.tap()
+        waitFor(archived)
+        XCTAssertTrue(fold.exists)
+        shot("board-archive-inline")
+        archived.tap()
+        waitFor("transcript")
     }
 
     func testWorkingShortcutOpensASessionBeyondTheDeck() {
@@ -244,6 +303,19 @@ final class BoardTests: EvenerUITestCase {
         tap("board.jump.working")
         let working = waitFor("board.section.working")
         let row = waitFor(first("board.row.", in: working))
+        wait(for: row, toBe: "isHittable == true")
+        row.tap()
+        waitFor("transcript")
+    }
+
+    func testWaitingShortcutOpensAWakableSession() {
+        launch("-demo")
+        waitFor("board.section.needsYou")
+        let menu = element("board.jump.menu")
+        if menu.isHittable { menu.tap() }
+        tap("board.jump.waiting")
+        let waiting = waitFor("board.section.waiting")
+        let row = waitFor(first("board.row.", in: waiting))
         wait(for: row, toBe: "isHittable == true")
         row.tap()
         waitFor("transcript")
@@ -274,17 +346,34 @@ final class BoardTests: EvenerUITestCase {
         waitFor(first("board.search.row.", in: element("board.search.results")))
     }
 
-    func testProjectSearchAfterBrowsingArchivedProjects() {
+    private func openDemoProjects() {
         launch("-demo", "idle")
-        let options = element("board.projects.options")
-        for _ in 0..<12 where !options.isHittable { app.swipeUp() }
-        waitFor(options).tap()
-        // UIKit exposes the single-host picker as a collection of three
-        // buttons in catalog order. Its menu rows have no app identifiers.
+        waitFor("board.title")
+        let jumps = element("board.jump.menu")
+        if jumps.isHittable { jumps.tap() }
+        tap("board.jump.projects")
+        waitUntilStill(waitFor("board.projects.options"), "the project section has stopped moving")
+    }
+
+    func testProjectSearchAfterBrowsingArchivedProjects() {
+        openDemoProjects()
+        tap("board.projects.options")
+        // UIKit exposes the menu as one collection whose first two cells
+        // are the catalog picker's rows, in catalog order, ahead of the
+        // session-order picker's. Menu picker rows carry no app identifiers.
         let menu = waitFor(app.collectionViews.firstMatch)
-        XCTAssertEqual(menu.cells.count, 3)
-        menu.cells.element(boundBy: 2).buttons.firstMatch.tap()
+        shot("board-project-menu")
+        XCTAssertEqual(menu.cells.buttons.count, 4, "one host has two catalogs and two session orders")
+        let catalog = (0..<2).map { menu.cells.element(boundBy: $0).buttons.firstMatch }
+        XCTAssertEqual(catalog.map(\.isSelected), [true, false],
+                       "the menu's first two rows are not the catalog picker's, with Projects chosen")
+        catalog[1].tap()
         waitFor("board.projects.empty")
+        rotate(to: .landscapeLeft)
+        let empty = element("board.projects.empty")
+        if !empty.exists || !empty.isHittable { app.scrollViews["board"].swipeUp() }
+        wait(for: empty, toBe: "isHittable == true")
+        shot("board-archived-turned")
 
         let field = openSearch()
         field.typeText("/Users/demo/src/harbor")

@@ -63,7 +63,13 @@ type Config struct {
 	PastIndexRebuild   time.Duration `toml:"past_index_rebuild_interval"`
 	SpawnTimeout       time.Duration `toml:"spawn_timeout"`
 	PastResultsPerPage int           `toml:"past_results_per_page"`
-	Hosts              []HostConfig  `toml:"hosts"`
+	// NavigationCacheBytes bounds the navigation delta history: the newest
+	// past representations the hub keeps so a client holding an older base
+	// receives a delta instead of a full snapshot. Default
+	// defaultNavigationCacheBytes (64 MiB); a value at or below zero is
+	// floored back to it at load.
+	NavigationCacheBytes int64        `toml:"navigation_cache_bytes"`
+	Hosts                []HostConfig `toml:"hosts"`
 	// Roots are the hub's own machine's project roots (hub.toml's top-level
 	// `roots`), the same shape a [[hosts]] entry's roots take. They describe
 	// the machine the hub itself runs on and are reported in ServerInfo, so a
@@ -106,10 +112,10 @@ type Config struct {
 	// never resurrected. Interrupted turns return through the ordinary resume
 	// path, and what happens to one follows how the daemon died: a turn still
 	// running when a hard kill took the daemon is reclaimed by the replacement
-	// daemon and continues on its own, while the turn a SIGTERM interrupted —
-	// the supervised restart itself — settles as cleanly interrupted and waits
-	// for the next message, because a graceful shutdown finalizes the turn
-	// rather than leaving it in flight. Opt-in and default false: an unattended resume can repeat a
+	// daemon and continues on its own, while a turn interrupted by the serving
+	// daemon's supervisor SIGTERM is likewise preserved for the replacement
+	// daemon to reclaim and continue; an explicit Stop still settles the turn as
+	// cleanly interrupted. Opt-in and default false: an unattended resume can repeat a
 	// side-effectful tool call whose external effect already happened
 	// (docs/automation.md, "Handle completion, cancellation and retries"), so
 	// each hub chooses that trade for itself. The live-set is recorded only
@@ -167,6 +173,9 @@ const (
 	// DefaultHostTombstoneRetention is the tombstone retention period spec 08
 	// §15 names: seven days.
 	DefaultHostTombstoneRetention = 7 * 24 * time.Hour
+	// defaultNavigationCacheBytes is the default byte budget for the
+	// navigation delta history (hub.toml navigation_cache_bytes).
+	defaultNavigationCacheBytes int64 = 64 << 20
 )
 
 // removedKnobs are the keys that were once tunable. The host_* retention and
@@ -214,6 +223,7 @@ func DefaultConfig() Config {
 		PastIndexRebuild:          60 * time.Second,
 		SpawnTimeout:              30 * time.Second,
 		PastResultsPerPage:        50,
+		NavigationCacheBytes:      defaultNavigationCacheBytes,
 		PluginAutoUpgrade:         true,
 		PluginAutoUpgradeInterval: 12 * time.Hour,
 		DaemonIdleTimeout:         time.Hour,
@@ -256,6 +266,16 @@ func DefaultPastIndexDBPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(root, "index.db"), nil
+}
+
+// sessionSearchDBPath returns the rebuildable session-search mirror for the
+// durable past index. The suffix keeps one mirror per configured durable
+// filename without reserving a directory that a durable file could occupy,
+// and it cannot collide with message-search search.db under hub_state_root.
+// The durable file keeps archive, favorites, pins, seen markers and peer
+// identity; only the FTS mirror is derived.
+func sessionSearchDBPath(pastIndexDB string) string {
+	return pastIndexDB + ".session-search.db"
 }
 
 // LoadConfig reads path. A missing file returns DefaultConfig() and a nil
@@ -486,6 +506,9 @@ func applyConfigDefaults(cfg *Config) {
 	}
 	if cfg.PastResultsPerPage == 0 {
 		cfg.PastResultsPerPage = 50
+	}
+	if cfg.NavigationCacheBytes <= 0 {
+		cfg.NavigationCacheBytes = defaultNavigationCacheBytes
 	}
 	if cfg.HostProbeTimeout <= 0 {
 		cfg.HostProbeTimeout = DefaultHostProbeTimeout

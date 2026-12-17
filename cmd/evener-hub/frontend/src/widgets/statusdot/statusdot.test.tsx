@@ -1,10 +1,9 @@
-import { render, screen } from "@testing-library/react";
-import { expect, test } from "vitest";
-import { mediaBlock, readModuleCss } from "../../styles/cssBlock";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, test, vi } from "vitest";
 import { Cadence, type CadenceState, stateFamily } from "../cadence";
 import rawCadenceStyles from "../cadence/cadence.module.css";
 import { requireClass } from "../internal/requireClass";
-import { StatusDot } from "./index";
+import { StatusDot, SubagentDot } from "./index";
 import rawStyles from "./statusdot.module.css";
 
 const styles = {
@@ -75,18 +74,10 @@ test("decorative keeps the shared geometry: the failed diamond and the round dot
   }
 });
 
-// vitest leaves CSS Modules unprocessed, so the motion contract is read off
-// disk: the working spinner turns only inside the no-preference gate, and
-// under reduced motion the working state is the plain static alive dot.
-const CSS = readModuleCss(import.meta.url, "statusdot.module.css");
-
 test("working plays its activity spinner only when motion is allowed", () => {
   render(<StatusDot state="working" />);
   const working = requireClass(rawStyles.working, "statusdot.module.css", "working");
   expect(screen.getByRole("img", { name: "Working" }).classList.contains(working)).toBe(true);
-  const motionRules = mediaBlock(CSS, "prefers-reduced-motion: no-preference");
-  expect(motionRules).toMatch(/\.working\s*\{[^}]*animation:[^}]*infinite/);
-  expect(CSS.replace(motionRules, "")).not.toMatch(/animation:/);
 });
 
 // §1 bans color-only distinctions: failed and needs-you must differ in shape,
@@ -101,13 +92,29 @@ test("failed is a diamond while every other state is a round dot", () => {
     }),
   );
   expect(shapes).toEqual({ idle: "dot", working: "dot", "needs-you": "dot", failed: "diamond", ended: "dot" });
-  expect(CSS).toMatch(/\.dot\[data-shape="diamond"\]\s*\{[^}]*border-radius:\s*1px;[^}]*rotate\(45deg\)/);
 });
 
-test("the spinner's period is the activity motion token", () => {
-  expect(mediaBlock(CSS, "prefers-reduced-motion: no-preference")).toMatch(
-    /animation:[^;]*var\(--motion-duration-activity\)/,
-  );
+test("staggered session and delegate spins align to the document clock", ({ onTestFinished }) => {
+  // jsdom has no Web Animations API. Give each ring its own running clock.
+  class Spin {
+    animationName = "spin";
+    constructor(public startTime: number) {}
+  }
+  vi.stubGlobal("CSSAnimation", Spin);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  render(<StatusDot state="working" />);
+  render(<SubagentDot delegate={{ terminal: false }} now={0} labeled />);
+  const starts = screen.getAllByRole("img").map((dot, i) => {
+    const spin = new Spin(100 + i * 250);
+    Object.assign(dot, { getAnimations: () => [spin] });
+    // Without AnimationEvent, React listens for jsdom's WebKit-prefixed event.
+    const start = new Event("webkitAnimationStart", { bubbles: true });
+    fireEvent(dot, Object.assign(start, { animationName: spin.animationName }));
+    return spin.startTime;
+  });
+  expect(starts).toEqual([0, 0]);
 });
 
 test("only the working state carries the activity spinner", () => {

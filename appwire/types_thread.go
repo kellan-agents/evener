@@ -68,6 +68,8 @@ const (
 )
 
 type EvenerThread struct {
+	// Harness identifies a foreign runtime on the owning Source. Native threads omit it.
+	Harness                string                       `json:"harness,omitempty"`
 	ConversationProvenance *ConversationProvenanceState `json:"conversationProvenance,omitempty"`
 	PendingAsk             *PendingAskState             `json:"pendingAsk,omitempty"`
 	LatestExecutionTurnID  string                       `json:"latestExecutionTurnId,omitempty"`
@@ -99,7 +101,11 @@ type EvenerThread struct {
 	Profile   string `json:"profile,omitempty"`
 	// TurnCount is the daemon's total completed model-response count. It stays
 	// independent of Turns so a bounded metadata read never loads the transcript.
-	TurnCount           int                `json:"turnCount,omitempty"`
+	TurnCount int `json:"turnCount,omitempty"`
+	// AcceptedInputTurns counts accepted user inputs, including one whose turn
+	// has not produced a model response. Together with TurnCount it distinguishes
+	// a used session from one that has never run.
+	AcceptedInputTurns  int                `json:"acceptedInputTurns,omitempty"`
 	ActiveTurnID        string             `json:"activeTurnId,omitempty"`
 	QuietForMS          *int64             `json:"quietForMs,omitempty"`
 	ProbeState          ThreadProbeState   `json:"probeState,omitempty"`
@@ -259,7 +265,8 @@ type EvenerThread struct {
 	// surfaces the card(s). It is a HUMAN-CLIENT field only — it is never part of the
 	// model's transcript or any model-visible projection. Absent on old daemons
 	// and source-backed threads that omit the field.
-	PendingEscalations []SandboxEscalationRequested `json:"pendingEscalations,omitempty"`
+	PendingEscalations    []SandboxEscalationRequested `json:"pendingEscalations,omitempty"`
+	PendingACPPermissions []ACPPermission              `json:"pendingAcpPermissions,omitempty"`
 	// ReasoningEffort, ReasoningEffortLevels, and SupportsReasoning are the
 	// live reasoning-effort settings for the session's current profile, so a
 	// cold-attached client can render both settings and populate pickers
@@ -595,6 +602,8 @@ type SandboxEscalationRequested struct {
 	Command       string `json:"command,omitempty"`
 	OutputSoFar   string `json:"outputSoFar,omitempty"`
 	PartiallyRan  bool   `json:"partiallyRan,omitempty"`
+	OuterCallID   string `json:"outerCallId,omitempty"`
+	InnerCallID   string `json:"innerCallId,omitempty"`
 }
 
 // SandboxEscalationResolved is the payload of a evener/sandbox/escalation/resolved

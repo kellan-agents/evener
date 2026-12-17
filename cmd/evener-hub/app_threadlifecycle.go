@@ -6,21 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"primeradiant.com/evener/agent"
+	agentsandbox "primeradiant.com/evener/agent/sandbox"
 	"primeradiant.com/evener/appwire"
 	"primeradiant.com/evener/cmd/evener-hub/internal/appsource"
 	"primeradiant.com/evener/cmd/evener-hub/internal/fspaths"
 	"primeradiant.com/evener/cmd/evener-hub/internal/hubcore"
-	"primeradiant.com/evener/cmd/evener-hub/internal/launchconfig"
 	"primeradiant.com/evener/cmdutil"
 	"primeradiant.com/evener/execsupport/componentlog"
 	"primeradiant.com/evener/identifier"
 	"primeradiant.com/evener/internal/appserver"
 	"primeradiant.com/evener/internal/daemonprocess"
+	"primeradiant.com/evener/internal/launchconfig"
 	"primeradiant.com/evener/internal/plugins"
 	"primeradiant.com/evener/internal/transcriptindex"
 	"primeradiant.com/evener/llm"
@@ -39,7 +42,7 @@ var (
 	hubResolveLaunch   = launchconfig.Resolve
 	hubParseModelRef   = cmdutil.ParseModelRef
 	hubRosterRefresh   = func(ctx context.Context, r *hubcore.Roster) error { return r.RefreshAndWait(ctx) }
-	hubRosterList      = func(r *hubcore.Roster) []hubcore.LiveEntry { return r.List() }
+	hubRosterList      = func(r *hubcore.Roster) []hubcore.LiveEntry { return r.Listing() }
 	// rosterOwnershipSnapshot reads ownership error, unconfirmed claims, live
 	// entries and the per-PID projection from ONE roster publication. A caller
 	// deciding whether a daemon owns a thread — "did the roster establish
@@ -97,6 +100,8 @@ func hubThreadStart(ctx context.Context, cfg hubcore.WebConfig, sources *appsour
 
 func spawnRequestForPlan(cfg hubcore.WebConfig, params appwire.ThreadStartParams, plan localSpawnPlan) hubcore.SpawnRequest {
 	return hubcore.SpawnRequest{
+		ACPHarness:    plan.acpHarness,
+		ConfigOptions: plan.configOptions,
 		Project:       plan.resolved.Project,
 		Resolved:      plan.resolved,
 		WorkingDir:    plan.workingDir,
@@ -211,7 +216,7 @@ func localThreadStart(ctx context.Context, cfg hubcore.WebConfig, sources *appso
 		if id == "" {
 			return appwire.ThreadStartResponse{}, appwire.HubLaunchError(err.Error())
 		}
-		if _, pre := errors.AsType[preExecSpawnError](err); pre {
+		if spawnRefusedBeforeCreation(err, plan.acpHarness) {
 			_ = cfg.CreationStore.RollbackSpawning(id)
 			return appwire.ThreadStartResponse{}, causedWireError{wire: appwire.HubLaunchError(err.Error()).NotAccepted(id), cause: err}
 		}
@@ -542,36 +547,12 @@ func routeThreadStart(ctx context.Context, sources *appsource.Registry, params a
 			return nil, appwire.ThreadStartParams{}, appwire.InvalidParams(err.Error())
 		}
 	}
-	sourceID := strings.TrimSpace(params.Source)
-	// Forward the normalized routing value, not the verbatim field the lookup
-	// trimmed: a source must not observe surrounding whitespace the hub already
-	// stripped to resolve it. A harness-routed start leaves Source empty, as the
-	// caller sent it, because the harness is the routing field in that case.
+	sourceID := launchSourceID(params)
 	forward := params
 	forward.Source = sourceID
-	if sourceID == "" {
-		sourceID = launchSourceID(params)
-	}
-	// The harness is the caller's backend selection, not a host selector: a
-	// harness value naming a registered non-local source is refused rather than
-	// resolved (or forwarded to a source that would resolve it against its own
-	// registry). The launchSourceID fallback above is retained for every other
-	// harness value (component 06, §"Write contract (session targeting)").
-	if err := refuseHarnessNamingHost(sources, params.Harness); err != nil {
+	if err := checkHarnessInput(params); err != nil {
 		return nil, appwire.ThreadStartParams{}, err
 	}
-	// A harness naming a registered host is refused above for every start, file
-	// or not, so this check speaks only for harness values that name no source:
-	// they are harnesses this hub does not run, and it runs no other backend
-	// that consumes attachments.
-	if err := refuseNonEvenerHarnessFileInput(params); err != nil {
-		return nil, appwire.ThreadStartParams{}, err
-	}
-	// A request that arrived over a peer hub's attach bridge resolves only to
-	// this hub's local state (design §2 "Topology"; component 05, §"The
-	// receiving hub must reject a non-local resolution for a remote-originated
-	// thread/start"), so a preserved harness naming one of this hub's own
-	// configured hosts cannot fan the spawn out to that host.
 	if err := guardRemoteSpawnSource(ctx, sourceID); err != nil {
 		return nil, appwire.ThreadStartParams{}, err
 	}
@@ -588,26 +569,17 @@ func routeThreadStart(ctx context.Context, sources *appsource.Registry, params a
 	return nil, appwire.ThreadStartParams{}, nil
 }
 
-// refuseNonEvenerHarnessFileInput fails a file-bearing start whose harness names
-// no source: the hub consumes attachments only through its own backend, and a
-// harness the hub cannot resolve never reaches one. A harness naming a
-// registered host is refused earlier by the routing rule; a host that does accept
-// files is selected with source, which carries the file through to it.
-// It runs before any spawn or forward, so a rejected start never creates a
-// session for a selection it cannot honour.
-func refuseNonEvenerHarnessFileInput(params appwire.ThreadStartParams) error {
-	if !containsFileInputItem(params.Input) {
-		return nil
-	}
-	if harness := strings.TrimSpace(params.Harness); harness != "" && harnessSourceID(harness) != "local" {
-		return appwire.InvalidParams("file input is unsupported on harness " + harness)
+func checkHarnessInput(params appwire.ThreadStartParams) error {
+	if foreignHarness(params.Harness) {
+		for _, item := range params.Input {
+			if item.Type != "text" {
+				return appwire.InvalidParams("ACP harnesses accept only text input")
+			}
+		}
 	}
 	return nil
 }
 
-// fileInputSupportSource is a source that can prove, without dialing, whether
-// its currently attached peer negotiated file input. A source that cannot
-// answer is treated as unsupported: file input fails closed.
 type fileInputSupportSource interface {
 	FileInputSupportedIfAttached() bool
 }
@@ -620,9 +592,122 @@ func sourceFileInputSupported(source appsource.Source) bool {
 // localSpawnPlan is what a local thread/start spawns with, once every check
 // before the spawn has passed.
 type localSpawnPlan struct {
-	workingDir string
-	resolved   launchconfig.Resolved
-	modelRef   cmdutil.ModelRef
+	acpHarness    string
+	workingDir    string
+	resolved      launchconfig.Resolved
+	modelRef      cmdutil.ModelRef
+	configOptions []appwire.HarnessConfigOptionChoice
+}
+
+// admitACPLaunch reads launch layers only to detect isolation the owner cannot
+// enforce. A checkout cannot change the profile, its process env, or its state root.
+func admitACPLaunch(cfg hubcore.WebConfig, workingDir string) (identifier.Project, error) {
+	return launchconfig.AdmitACPLaunch(hubLaunchConfigRoot(cfg), workingDir)
+}
+
+// validateHarnessConfigOptions normalizes the client's chosen config option
+// values. The harness ignores choices it does not recognize; the hub only
+// rejects structurally empty entries that could never name a value.
+func validateHarnessConfigOptions(choices []appwire.HarnessConfigOptionChoice) ([]appwire.HarnessConfigOptionChoice, error) {
+	if len(choices) == 0 {
+		return nil, nil
+	}
+	out := make([]appwire.HarnessConfigOptionChoice, 0, len(choices))
+	for _, choice := range choices {
+		if strings.TrimSpace(choice.ConfigID) == "" || strings.TrimSpace(choice.Value) == "" {
+			return nil, appwire.InvalidParams("config options need an option id and a value")
+		}
+		out = append(out, appwire.HarnessConfigOptionChoice{ConfigID: strings.TrimSpace(choice.ConfigID), Value: strings.TrimSpace(choice.Value)})
+	}
+	return out, nil
+}
+
+// enforceHostSandboxFloor refuses a native thread/start whose per-launch
+// sandbox is weaker than the host's global launch layer. thread/start carries
+// no caller identity, so the global layer is the only host-wide floor a
+// sandboxed session cannot waive with launchOverrides.
+func enforceHostSandboxFloor(resolved launchconfig.Resolved) error {
+	hostName := strings.TrimSpace(resolved.Layers[launchconfig.LayerGlobal].Sandbox)
+	launchRaw := resolved.Layers[launchconfig.LayerLaunch].Sandbox
+	if launchRaw == "" || launchconfig.SandboxIsOff(hostName) {
+		return nil
+	}
+	launchName := strings.TrimSpace(launchRaw)
+	host, hostOK := parseHostSandboxFloorMode(hostName)
+	if !hostOK {
+		// The host's own launch-config diagnostic reports a bad global mode.
+		return nil
+	}
+	launch, err := agentsandbox.ParseMode(launchName)
+	if err != nil {
+		return appwire.InvalidParams("launchOverrides.sandbox is not a known sandbox mode")
+	}
+	if launch.AtLeastAsConfining(host) {
+		return nil
+	}
+	return appwire.InvalidParams("launchOverrides.sandbox may not weaken the host sandbox")
+}
+
+// parseHostSandboxFloorMode parses the host operand. The boolean is false
+// for a mode the floor cannot compare; host misconfiguration has its own
+// launch-config diagnostic, so the caller deliberately skips the floor.
+func parseHostSandboxFloorMode(name string) (agentsandbox.Mode, bool) {
+	mode, err := agentsandbox.ParseMode(name)
+	if err != nil {
+		return agentsandbox.ModeOff, false
+	}
+	return mode, true
+}
+
+// hubModelInstanceDisabled reports only a known hub-off provider. Invalid or
+// unqualified refs remain for the launch config's existing validation paths;
+// a full model id the primary instance serves stays on that instance even when
+// its prefix names a hub-off provider.
+func hubModelInstanceDisabled(cfg hubcore.WebConfig, primaryInstance, raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || cfg.Registry == nil {
+		return false
+	}
+	reg := cfg.Registry.Get()
+	if reg == nil {
+		return false
+	}
+	if primaryInstance != "" && reg.ServesModel(primaryInstance, raw) {
+		return false
+	}
+	ref, err := hubParseModelRef(raw)
+	if err != nil || ref.Provider == "" {
+		return false
+	}
+	disabled, ok := reg.InstanceDisabled(ref.Provider)
+	return ok && disabled
+}
+
+// hubQualifyFastCheapModel keeps an inherited fast-cheap ref on the primary
+// instance when its disabled provider prefix is bypassed by a full model ID
+// the primary serves. Genuine cross-instance refs keep their provider; disabled
+// refs the primary does not serve are cleared.
+func hubQualifyFastCheapModel(cfg hubcore.WebConfig, primaryInstance, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || cfg.Registry == nil {
+		return raw
+	}
+	reg := cfg.Registry.Get()
+	if reg == nil {
+		return raw
+	}
+	ref, err := hubParseModelRef(raw)
+	if err != nil || ref.Provider == "" {
+		return raw
+	}
+	disabled, ok := reg.InstanceDisabled(ref.Provider)
+	if !ok || !disabled {
+		return raw
+	}
+	if primaryInstance != "" && reg.ServesModel(primaryInstance, raw) {
+		return primaryInstance + "/" + raw
+	}
+	return ""
 }
 
 // prepareLocalSpawn runs every check a local thread/start makes before it
@@ -630,7 +715,7 @@ type localSpawnPlan struct {
 // a caller still waiting. Everything it refuses, it refuses before any session
 // exists.
 func prepareLocalSpawn(ctx context.Context, cfg hubcore.WebConfig, params appwire.ThreadStartParams) (localSpawnPlan, error) {
-	if err := refuseNonEvenerHarnessFileInput(params); err != nil {
+	if err := checkHarnessInput(params); err != nil {
 		return localSpawnPlan{}, err
 	}
 	if cfg.Spawner == nil {
@@ -644,10 +729,34 @@ func prepareLocalSpawn(ctx context.Context, cfg hubcore.WebConfig, params appwir
 		}
 		workingDir = resolved
 	}
+	if id := strings.TrimSpace(params.Harness); foreignHarness(id) {
+		if params.Model != "" || params.ModelProvider != "" || params.Profile != "" || params.ReasoningEffort != "" || params.NonInteractive != nil || params.Manager || (params.LaunchOverrides != nil && !reflect.ValueOf(*params.LaunchOverrides).IsZero()) {
+			return localSpawnPlan{}, appwire.InvalidParams("ACP harnesses do not accept native launch options")
+		}
+		configOptions, err := validateHarnessConfigOptions(params.ConfigOptions)
+		if err != nil {
+			return localSpawnPlan{}, err
+		}
+		if _, err := lookupACPProfile(id); err != nil {
+			return localSpawnPlan{}, appwire.Unavailable(err.Error())
+		}
+		project, err := admitACPLaunch(cfg, workingDir)
+		if err != nil {
+			return localSpawnPlan{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return localSpawnPlan{}, launchRefusal(err)
+		}
+		return localSpawnPlan{acpHarness: id, workingDir: workingDir, resolved: launchconfig.Resolved{Project: project}, configOptions: configOptions}, nil
+	}
+	if len(params.ConfigOptions) > 0 {
+		return localSpawnPlan{}, appwire.InvalidParams("config options belong to an ACP harness launch")
+	}
 	var overrides launchconfig.Layer
 	if params.LaunchOverrides != nil {
 		overrides = launchconfig.FromWire(*params.LaunchOverrides)
 	}
+	explicitModel := strings.TrimSpace(overrides.Model) != "" || strings.TrimSpace(params.Model) != ""
 	// Legacy scalar fields win over launchOverrides (per spec §5.4).
 	if params.Model != "" {
 		model := params.Model
@@ -678,6 +787,9 @@ func prepareLocalSpawn(ctx context.Context, cfg hubcore.WebConfig, params appwir
 	if resolveErr != nil {
 		return localSpawnPlan{}, resolveErr
 	}
+	if err := enforceHostSandboxFloor(spawnResolved); err != nil {
+		return localSpawnPlan{}, err
+	}
 	// The env floor (EVENER_MODEL etc.) applies to the spawn decision too,
 	// matching the agent's own flag > env fallback: a session started now
 	// would run with the env model, so the required-model gate must accept
@@ -694,6 +806,30 @@ func prepareLocalSpawn(ctx context.Context, cfg hubcore.WebConfig, params appwir
 	modelRef, err := hubParseModelRef(resolvedModel)
 	if err != nil {
 		return localSpawnPlan{}, appwire.InvalidParams(err.Error())
+	}
+	// With no explicit draft model, an ambient default from launch config or
+	// the environment must not opt into a hub-off instance. Explicit choices
+	// remain valid, and saved-session resume does not pass through this path.
+	if !explicitModel && cfg.Registry != nil {
+		if disabled, ok := cfg.Registry.Get().InstanceDisabled(modelRef.Provider); ok && disabled {
+			return localSpawnPlan{}, appwire.InvalidParams("the ambient default instance is disabled; choose a model explicitly")
+		}
+	}
+	// Inherited secondary models follow the same availability boundary. Explicit
+	// per-launch secondary choices are intentional opt-ins and stay untouched.
+	if cfg.Registry != nil {
+		if overrides.FastCheapModel == "" {
+			spawnResolved.Effective.FastCheapModel = hubQualifyFastCheapModel(cfg, modelRef.Provider, spawnResolved.Effective.FastCheapModel)
+		}
+		if overrides.ModelFallbacks == nil && spawnResolved.Effective.ModelFallbacks != nil {
+			filtered := make([]string, 0, len(*spawnResolved.Effective.ModelFallbacks))
+			for _, fallback := range *spawnResolved.Effective.ModelFallbacks {
+				if !hubModelInstanceDisabled(cfg, modelRef.Provider, fallback) {
+					filtered = append(filtered, fallback)
+				}
+			}
+			spawnResolved.Effective.ModelFallbacks = &filtered
+		}
 	}
 	modelErr := validateEvenerLaunchModel(ctx, cfg, modelRef, workingDir)
 	if err := modelErr; err != nil {
@@ -746,38 +882,11 @@ func localSpawnInstanceID(entry rendezvous.Entry, thread appwire.Thread) string 
 	return ""
 }
 
-func launchSourceID(params appwire.ThreadStartParams) string {
-	return harnessSourceID(params.Harness)
-}
+func launchSourceID(params appwire.ThreadStartParams) string { return strings.TrimSpace(params.Source) }
 
-// harnessSourceID resolves a legacy harness value to the source ID it names:
-// "evener" is the hub's own backend and resolves to local, any other non-empty
-// value is read as a source ID, and an empty harness names no source.
-func harnessSourceID(harness string) string {
-	harness = strings.TrimSpace(harness)
-	if harness == "" {
-		return ""
-	}
-	if harness == "evener" {
-		return "local"
-	}
-	return harness
-}
-
-// refuseHarnessNamingHost refuses a harness value that names a registered
-// non-local source: the harness fallback would otherwise resolve it as a source
-// ID and silently retarget the spawn — or forward it to a source that
-// re-resolves it against its own registry. Only the host-naming case is refused
-// (component 06, §"Write contract (session targeting)").
-func refuseHarnessNamingHost(sources *appsource.Registry, harness string) error {
-	sourceID := harnessSourceID(harness)
-	if sourceID == "" || sourceID == "local" {
-		return nil
-	}
-	if _, ok := sources.Source(sourceID); ok {
-		return appwire.InvalidParams(fmt.Sprintf("harness %q names a registered host source; use source to select a host", sourceID))
-	}
-	return nil
+func foreignHarness(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && id != "evener" && id != "local"
 }
 
 // errResumeOwnerExitUnconfirmed refuses a recovery resume while the previous
@@ -802,12 +911,20 @@ func modelPickNeedsStartError(modelOverride string, sessionID string) error {
 	return appwire.Conflict("session " + localAppRef(sessionID) + " is already running; pick the model on the live session")
 }
 
+type resumeReason uint8
+
+const (
+	automaticResume resumeReason = iota
+	explicitResume
+	resumeBeforeSend
+)
+
 func hubThreadResume(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.Registry, params appwire.ThreadResumeParams) (appwire.ThreadResumeResponse, error) {
-	return resumeThread(ctx, cfg, sources, params, false, "")
+	return resumeThread(ctx, cfg, sources, params, explicitResume, "")
 }
 
 func hubThreadAutoResume(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.Registry, params appwire.ThreadResumeParams) (appwire.ThreadResumeResponse, error) {
-	return resumeThread(ctx, cfg, sources, params, true, "")
+	return resumeThread(ctx, cfg, sources, params, automaticResume, "")
 }
 
 // hubThreadAutoResumeWithModel is the cold model/set fold's entry: the
@@ -815,10 +932,11 @@ func hubThreadAutoResume(ctx context.Context, cfg hubcore.WebConfig, sources *ap
 // pick stays hub-internal — recovery auto-resume and every other programmatic
 // resume carry no model.
 func hubThreadAutoResumeWithModel(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.Registry, params appwire.ThreadResumeParams, modelOverride string) (appwire.ThreadResumeResponse, error) {
-	return resumeThread(ctx, cfg, sources, params, true, modelOverride)
+	return resumeThread(ctx, cfg, sources, params, automaticResume, modelOverride)
 }
 
-func resumeThread(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.Registry, params appwire.ThreadResumeParams, automatic bool, modelOverride string) (response appwire.ThreadResumeResponse, resumeErr error) {
+func resumeThread(ctx context.Context, cfg hubcore.WebConfig, sources *appsource.Registry, params appwire.ThreadResumeParams, reason resumeReason, modelOverride string) (response appwire.ThreadResumeResponse, resumeErr error) {
+	automatic := reason == automaticResume
 	callerCtx := ctx
 	var cleanupErr error
 	var activeResume *hubcore.ActiveResume
@@ -833,6 +951,9 @@ func resumeThread(ctx context.Context, cfg hubcore.WebConfig, sources *appsource
 			source, err := sourceForThread(sources, params.Ref, "")
 			if err != nil {
 				return appwire.ThreadResumeResponse{}, err
+			}
+			if automatic {
+				params.Automatic = true
 			}
 			return source.ResumeThread(ctx, params)
 		}
@@ -937,7 +1058,7 @@ func resumeThread(ctx context.Context, cfg hubcore.WebConfig, sources *appsource
 
 	lockedParams := params
 	lockedParams.Session = sessionID
-	launch := resumeLaunch{caller: callerCtx, active: activeResume, completionOwned: !automatic, aliases: ownershipAliases}
+	launch := resumeLaunch{caller: callerCtx, active: activeResume, reason: reason, aliases: ownershipAliases}
 	launched, launchErr := resumeThreadLockedLaunch(ctx, cfg, sources, lockedParams, &launch, modelOverride)
 	cleanupErr = launch.cleanupErr
 	return launched, launchErr
@@ -963,9 +1084,9 @@ func resumeThreadLocked(ctx context.Context, cfg hubcore.WebConfig, sources *app
 // run only after every defer has released ownership and the single child waiter
 // has confirmed cleanup.
 type resumeLaunch struct {
-	active          *hubcore.ActiveResume
-	completionOwned bool
-	cleanupErr      error
+	active     *hubcore.ActiveResume
+	reason     resumeReason
+	cleanupErr error
 	// caller is the request context exactly as it arrived, before registration
 	// replaced ctx with the launch's own cancellable context. A child may be
 	// kept alive only when THIS context ended: Force Stop cancels the launch
@@ -1003,6 +1124,17 @@ func resumeThreadLockedLaunch(ctx context.Context, cfg hubcore.WebConfig, source
 	}
 	if err := deletionFenceErrorForGroup(cfg, group); err != nil {
 		return appwire.ThreadResumeResponse{}, err
+	}
+	resumeReq, archiveErr := savedACPResume(ctx, cfg, sessionID)
+	// A mutation must not join an explicit restore or resend its input after
+	// a lost acknowledgement. Only thread/resume may replace an ACP owner.
+	if launch.reason != explicitResume {
+		if archiveErr != nil {
+			return appwire.ThreadResumeResponse{}, archiveResumeRefusal(archiveErr, appwire.Unavailable)
+		}
+		if resumeReq.ACPHarness != "" {
+			return appwire.ThreadResumeResponse{}, appwire.Unavailable("ACP owner disconnected; resume the thread explicitly")
+		}
 	}
 	// Join a launch already restoring this session before discovery or any
 	// fence consults the roster: its child is alive, so a second spawn would
@@ -1057,9 +1189,11 @@ func resumeThreadLockedLaunch(ctx context.Context, cfg hubcore.WebConfig, source
 	if cfg.Spawner == nil {
 		return appwire.ThreadResumeResponse{}, wireRefusal(appwire.Unavailable, errSpawnerNotConfigured)
 	}
-	resumeReq, err := resumeRequestForConfig(cfg, sessionID)
-	if err != nil {
-		return appwire.ThreadResumeResponse{}, appwire.HubLaunchError(err.Error())
+	if resumeReq.ACPHarness == "" && archiveErr == nil {
+		resumeReq, err = resumeRequestForConfig(cfg, sessionID)
+		if err != nil {
+			return appwire.ThreadResumeResponse{}, appwire.HubLaunchError(err.Error())
+		}
 	}
 	if modelOverride != "" {
 		// The fold is the pick: the launch names the chosen model, so the
@@ -1170,7 +1304,15 @@ func resumeThreadLockedLaunch(ctx context.Context, cfg hubcore.WebConfig, source
 			}
 		}
 	}
-	resumeReq.CompletionOwned = launch.completionOwned
+	if archiveErr != nil {
+		return appwire.ThreadResumeResponse{}, archiveResumeRefusal(archiveErr, appwire.HubLaunchError)
+	}
+	if resumeReq.ACPHarness != "" {
+		if _, err := admitACPLaunch(cfg, resumeReq.WorkingDir); err != nil {
+			return appwire.ThreadResumeResponse{}, err
+		}
+	}
+	resumeReq.CompletionOwned = launch.reason != automaticResume
 	resumeReq.ActiveResume = launch.active
 	resumeReq.Caller = launch.caller
 	var entry rendezvous.Entry
@@ -1594,9 +1736,10 @@ func resumeRequestForConfig(cfg hubcore.WebConfig, id string) (hubcore.ResumeReq
 			// Task 18's resume re-entry (not this `--dir`) takes it back
 			// into the worktree, honoring the lock/validation rules there
 			// (native worktree tools spec §7 "Hub consumers").
-			req.WorkingDir = hubcore.EffectiveWorkingDir(pe.Meta)
+			row := pe.Row()
+			req.WorkingDir = hubcore.EffectiveWorkingDir(row.Meta())
 			req.StateDir = pe.StateDir
-			provider := strings.TrimSpace(pe.Meta.ProfileID)
+			provider := strings.TrimSpace(row.ProfileID)
 			if provider == "" {
 				return hubcore.ResumeRequest{}, fmt.Errorf("session %s has no provider profile: cannot resume", id)
 			}
@@ -1605,10 +1748,10 @@ func resumeRequestForConfig(cfg hubcore.WebConfig, id string) (hubcore.ResumeReq
 				return hubcore.ResumeRequest{}, fmt.Errorf("resolve resume project: %w", projectErr)
 			}
 			req.Project = project
-			if pe.Meta.Model != "" {
+			if row.Model != "" {
 				req.Provider = provider
 				req.Resolved = launchconfig.Resolved{Effective: launchconfig.Layer{
-					Model: provider + "/" + pe.Meta.Model,
+					Model: provider + "/" + row.Model,
 				}}
 			}
 			// The resumed daemon still honors the api_log launch option
@@ -1835,6 +1978,9 @@ func (f forkRequest) verifyLocked(ctx context.Context, locked forkLocked) (hubco
 	if !ok {
 		return hubcore.PastEntry{}, appwire.Unavailable("local thread ownership is not available")
 	}
+	if err := refuseACPArchiveMutation(entry); err != nil {
+		return hubcore.PastEntry{}, err
+	}
 	// Both identities are fenced: the transcript about to be branched, and the
 	// one the capability projection answered for, so the RPC stays at least as
 	// strict as the action it advertised. A live delegate is not a recovery
@@ -1855,7 +2001,7 @@ func forkStateDir(cfg hubcore.WebConfig, entry hubcore.PastEntry) (string, error
 	if stateDir == "" {
 		return "", appwire.Unavailable("state dir not resolvable for parent thread")
 	}
-	return stateDir, nil
+	return filepath.Abs(stateDir)
 }
 
 // forkThreadResponse is the response naming the new child thread.
@@ -1878,8 +2024,9 @@ func (f forkRequest) buildForkResponse(childID, originalInput string) appwire.Th
 	profile := f.modelOverride.Provider
 	if (model == "" || profile == "") && f.cfg.Past != nil {
 		if pe, ok := f.cfg.Past.Find(childID); ok {
-			model = cmp.Or(model, pe.Meta.Model)
-			profile = cmp.Or(profile, pe.Meta.ProfileID)
+			row := pe.Row()
+			model = cmp.Or(model, row.Model)
+			profile = cmp.Or(profile, row.ProfileID)
 		}
 	}
 	resp.Thread.ModelProvider = model

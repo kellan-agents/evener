@@ -21,10 +21,12 @@ import {
   errorText,
   groupSearchResults,
   isHubLaunchError,
+  resolveEffectiveConfig,
   sessionPluginNames,
 } from "@evener/appwire-client";
 import { keyID } from "@evener/appwire-client/state/navigation";
 import { type KeyboardEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { isIMECompositionKeydown } from "../../keybindings/dispatcher";
 import { requestComposerFocus } from "../../panes/session/composer/composerFocus";
 import { requestQuoteInsert } from "../../panes/session/composer/quoteInsert";
@@ -59,6 +61,7 @@ import {
   useToasts,
 } from "../../widgets";
 import { requireClass } from "../../widgets/internal/requireClass";
+import { mermaidRenderVersion, subscribeMermaidRender } from "../../widgets/mermaid/renderState";
 import { useClient } from "../clientContext";
 import { useNeedsYou } from "../NeedsYouProvider";
 import type { NeedsYouChoice, NeedsYouController, NeedsYouSnapshot } from "../needsYouActions";
@@ -85,7 +88,7 @@ import {
 } from "./commands";
 import { useHelpRows } from "./helpRows";
 import { computeMode } from "./mode";
-import { buildPaletteContext, focusedModel, type PaletteContext } from "./paletteContext";
+import { buildPaletteContext, focusedModel, type PaletteContext, sessionHasComposer } from "./paletteContext";
 import { closePalette, paletteStore, usePaletteStore } from "./paletteController";
 import { rememberCommand } from "./recentCommands";
 import { fetchSearch, findInSessionMatches, type HighlightPart, highlightParts, type InSessionMatch } from "./search";
@@ -151,7 +154,7 @@ type PaletteItem =
   // resolves to (sessionScopedHandoffMatch) - see activateHandoff's own doc
   // comment. hasFocusedSession decides both the row's own copy and whether
   // it's actionable (Row's own `unavailable` calc, below).
-  | { kind: "handoff"; query: string; hasFocusedSession: boolean };
+  | { kind: "handoff"; query: string; hasFocusedSession: boolean; composerAvailable: boolean };
 
 // One render entry: a section header or a navigable row carrying its flat
 // index (which matches its position in the parallel `items` list, so
@@ -502,6 +505,17 @@ function PaletteBody({
     sessionHistory?.model,
     ctx.sessionRef === null ? undefined : activeHydrator,
   );
+  const displayViewport = useStore(transcriptDisplayStore, (state) => state.viewport);
+  const displayLocal = useStore(transcriptDisplayStore, (state) => state.local[displayViewport]);
+  const displayHub = useStore(transcriptDisplayStore, (state) => state.hub[displayViewport]);
+  const displayConfig = useMemo(
+    () => resolveEffectiveConfig({ local: displayLocal, hub: displayHub, layout: displayViewport }),
+    [displayHub, displayLocal, displayViewport],
+  );
+  // A diagram renders asynchronously: its source can become visible mid-query,
+  // so the In session derivations re-run at the same render version Find reads.
+  const [mermaidVersion, setMermaidVersion] = useState(0);
+  useEffect(() => subscribeMermaidRender(() => setMermaidVersion(mermaidRenderVersion())), []);
   const olderPageKey = sessionHistory?.olderPageKey;
   const hasOlder = Boolean(sessionHistory?.hasOlder);
   const olderLoading = Boolean(sessionHistory?.loadingOlder);
@@ -657,12 +671,13 @@ function PaletteBody({
   // deps change - never on a bare activeIndex change, so arrow-key navigation
   // doesn't reset the selection (see the reset effect below).
   const trimmedQuery = query.trim();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mermaidVersion invalidates the body's imperative render-state read
   const inSessionMatches = useMemo(() => {
     if (mode !== "search" || !trimmedQuery || !activeThread) return EMPTY_IN_SESSION;
     // activeThread already carries the session's resident bodies, so this
     // offers the same words Find can land on without a second hydration pass.
-    return findInSessionMatches(activeThread, trimmedQuery, transcriptDisplayStore.getState().effective());
-  }, [mode, trimmedQuery, activeThread]);
+    return findInSessionMatches(activeThread, trimmedQuery, displayConfig);
+  }, [mode, trimmedQuery, activeThread, displayConfig, mermaidVersion]);
   const inSessionItemIds = useMemo<ReadonlySet<string>>(
     () => (inSessionMatches.length > 0 ? new Set(inSessionMatches.map((match) => match.itemId)) : EMPTY_FINDABLE_IDS),
     [inSessionMatches],
@@ -690,17 +705,28 @@ function PaletteBody({
   // seekingOlder has not found an older preview match yet, so clipped
   // job-notification raw disclosures stay reachable even when a newer reply
   // already matches.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mermaidVersion invalidates the body's imperative render-state read
   const findableOnlyIds = useMemo(() => {
     if (mode !== "search" || !trimmedQuery || !activeThread) return EMPTY_FINDABLE_IDS;
     if (inSessionMatches.length > 0 && !(seekingOlder && olderPreviewMatchId === null)) return EMPTY_FINDABLE_IDS;
-    const ids = findableItemIds(activeThread, transcriptDisplayStore.getState().effective(), trimmedQuery);
+    const ids = findableItemIds(activeThread, displayConfig, trimmedQuery);
     if (inSessionItemIds.size === 0 || ids.size === 0) return ids;
     const rawOnly = new Set<string>();
     for (const id of ids) {
       if (!inSessionItemIds.has(id)) rawOnly.add(id);
     }
     return rawOnly;
-  }, [mode, trimmedQuery, activeThread, inSessionMatches.length, inSessionItemIds, seekingOlder, olderPreviewMatchId]);
+  }, [
+    mode,
+    trimmedQuery,
+    activeThread,
+    displayConfig,
+    mermaidVersion,
+    inSessionMatches.length,
+    inSessionItemIds,
+    seekingOlder,
+    olderPreviewMatchId,
+  ]);
   const olderRawMatchId = useMemo(() => {
     if (!seekingOlder || !activeThread || olderPreviewMatchId !== null) return null;
     return findMatchBeforeBoundary(activeThread, findableOnlyIds, olderSearch, olderPageKey);
@@ -929,6 +955,10 @@ function PaletteBody({
   function activateHandoff() {
     if (!ctx.sessionRef) {
       setError("Focus a session first to run a session command.");
+      return;
+    }
+    if (!sessionHasComposer(ctx.sessionRef)) {
+      setError("This session is managed by another agent.");
       return;
     }
     const text = /\s$/.test(query) ? query : `${query} `;
@@ -1481,7 +1511,12 @@ function buildView(args: {
     // Commands, or the needs-you list above) is undisturbed.
     if (sessionScopedHandoffMatch(query, catalogCommands)) {
       entries.push({ type: "header", section: "handoff", label: "Continue in the composer" });
-      push({ kind: "handoff", query, hasFocusedSession: ctx.sessionRef !== null });
+      push({
+        kind: "handoff",
+        query,
+        hasFocusedSession: ctx.sessionRef !== null,
+        composerAvailable: sessionHasComposer(ctx.sessionRef),
+      });
     }
     pushCommands(commands, true);
     return { entries, items };
@@ -1617,7 +1652,7 @@ function Row({
   // activateResult, instead of swallowing the keystroke.
   const unavailable =
     (item.kind === "command" && item.command.unavailableReason !== undefined) ||
-    (item.kind === "handoff" && !item.hasFocusedSession) ||
+    (item.kind === "handoff" && (!item.hasFocusedSession || !item.composerAvailable)) ||
     (item.kind === "needsYou" && !item.choice.selectable) ||
     (item.kind === "searchOlder" && item.status === "unavailable");
   const nested = item.kind === "past" && item.row.nested;
@@ -1680,20 +1715,34 @@ function RowContent({ item, query }: { item: PaletteItem; query: string }) {
     );
   }
   if (item.kind === "handoff") {
-    return item.hasFocusedSession ? (
+    if (!item.hasFocusedSession) {
+      return (
+        <>
+          <span className={CLASS.glyph} aria-hidden="true">
+            /
+          </span>
+          <span className={CLASS.title}>Focus a session to run this command</span>
+          <span className={CLASS.hint}>{item.query}</span>
+        </>
+      );
+    }
+    if (!item.composerAvailable) {
+      return (
+        <>
+          <span className={CLASS.glyph} aria-hidden="true">
+            /
+          </span>
+          <span className={CLASS.title}>This session is managed by another agent</span>
+          <span className={CLASS.hint}>{item.query}</span>
+        </>
+      );
+    }
+    return (
       <>
         <span className={CLASS.glyph} aria-hidden="true">
           /
         </span>
         <span className={CLASS.title}>Continue in the composer</span>
-        <span className={CLASS.hint}>{item.query}</span>
-      </>
-    ) : (
-      <>
-        <span className={CLASS.glyph} aria-hidden="true">
-          /
-        </span>
-        <span className={CLASS.title}>Focus a session to run this command</span>
         <span className={CLASS.hint}>{item.query}</span>
       </>
     );

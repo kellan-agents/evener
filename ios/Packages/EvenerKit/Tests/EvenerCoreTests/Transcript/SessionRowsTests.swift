@@ -42,7 +42,7 @@ private func timedTurn(_ id: String, _ start: Date? = nil, _ end: Date? = nil) -
 /// pipeline.
 private func session(
     _ items: [ItemModel], turns: [TurnModel] = [timedTurn("turn_1")], status: String = "completed",
-    olderToLoad: Bool = false, openAsks: Set<PendingAskCall> = []
+    olderToLoad: Bool = false, openAsks: Set<PendingAskCall> = [], verbosity: TranscriptVerbosity = .tools
 ) -> [TranscriptRow] {
     var grouped: [TurnModel] = []
     for item in items {
@@ -53,7 +53,8 @@ private func session(
         }
     }
     let rows = TranscriptRows.timeline(turns: grouped, openAskCalls: openAsks)
-    return TranscriptRows.session(rows, turns: turns, olderToLoad: olderToLoad, calendar: utc)
+    return TranscriptRows.session(
+        rows, turns: turns, olderToLoad: olderToLoad, calendar: utc, verbosity: verbosity)
 }
 
 private func shape(_ rows: [TranscriptRow]) -> [String] {
@@ -140,12 +141,6 @@ private func shape(_ rows: [TranscriptRow]) -> [String] {
         #expect(rows.last?.key == "step:call_b")
     }
 
-    @Test func theLiveRunIsTheActiveTurnsLastRun() {
-        let rows = session([tool("a", "read_file", turnId: "t1"), tool("b", "grep", turnId: "t2")], turns: [])
-        #expect(TranscriptRows.liveRunID(rows, activeTurnId: "t2") == "run:b")
-        #expect(TranscriptRows.liveRunID(rows, activeTurnId: nil) == nil)
-        #expect(TranscriptRows.liveRunID(rows, activeTurnId: "t3") == nil)
-    }
 }
 
 @Suite struct SessionTimeMarkerTests {
@@ -168,9 +163,39 @@ private func shape(_ rows: [TranscriptRow]) -> [String] {
         #expect(date == at(12, 0))
     }
 
-    @Test func aMarkedTurnBoundarySplitsARun() {
-        let rows = session([tool("a", "read_file", turnId: "turn_2"), tool("b", "grep", turnId: "turn_3")], turns: turns)
+    @Test func aGapBetweenActionOnlyTurnsLeavesOutTheClockButKeepsTheRunBoundary() {
+        let rows = session(
+            [tool("a", "read_file", turnId: "turn_2"), tool("b", "grep", turnId: "turn_3")], turns: turns,
+            verbosity: .chat)
+        #expect(shape(rows) == ["time:turn_2", "run:a", "run:b"])
+    }
+
+    @Test func aGapBetweenActionOnlyTurnsKeepsItsClockWithoutActionGroups() {
+        let rows = session(
+            [tool("a", "read_file", turnId: "turn_2"), tool("b", "grep", turnId: "turn_3")], turns: turns)
         #expect(shape(rows) == ["time:turn_2", "run:a", "time:turn_3", "run:b"])
+    }
+
+    @Test func aFailedCallAtTheEndOfARunStaysInTheActionStretch() {
+        let rows = session(
+            [
+                tool("a", "read_file", turnId: "turn_2"),
+                tool("b", "shell", turnId: "turn_2", status: "failed"),
+                tool("c", "grep", turnId: "turn_3"),
+            ], turns: turns, verbosity: .chat)
+        #expect(shape(rows) == ["time:turn_2", "run:a,b", "run:c"])
+    }
+
+    @Test(arguments: [(at(23, 59), 1), (at(0, 5, day: 27), 20)])
+    func aNewDayBetweenActionOnlyTurnsKeepsItsClock(previousEnd: Date, minute: Int) {
+        let turns = [
+            timedTurn("turn_1", at(23, 58), previousEnd),
+            timedTurn("turn_2", at(0, minute, day: 27), at(0, minute + 1, day: 27)),
+        ]
+        let rows = session(
+            [tool("a", "read_file", turnId: "turn_1"), tool("b", "grep", turnId: "turn_2")],
+            turns: turns, verbosity: .chat)
+        #expect(shape(rows) == ["time:turn_1", "run:a", "time:turn_2", "run:b"])
     }
 
     @Test func theFirstLoadedTurnIsUnmarkedWhileOlderHistoryWaits() {
@@ -197,85 +222,32 @@ private func shape(_ rows: [TranscriptRow]) -> [String] {
     }
 }
 
-@Suite struct RunSummaryTests {
-    private func summary(_ items: [ItemModel]) -> RunSummary? {
-        guard case .run(let run) = session(items).first?.content else { return nil }
-        return run.summary
-    }
+@Suite struct RecordedTimeTests {
+    @Test func aRowsTimeIsItsItemsStartElseItsEnd() throws {
+        let start = Date(timeIntervalSince1970: 10)
+        let end = Date(timeIntervalSince1970: 20)
+        let rows = session(
+            [
+                makeItem("sent", "userMessage", text: "hi") { $0.completedAt = end },
+                makeItem("replied", "agentMessage", text: "ok") { $0.startedAt = start },
+                tool("called", "read_file") {
+                    $0.startedAt = start
+                    $0.completedAt = end
+                },
+                user("undated"),
+            ],
+            turns: [timedTurn("turn_1")])
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
 
-    @Test func countsStepsByFamilyInFirstAppearanceOrderWithFailures() {
-        let result = summary([
-            tool("a", "read_file"), tool("b", "read_file"), tool("c", "shell", status: "failed") {
-                $0.argumentsJSON = #"{"command":"go test ./agent/..."}"#
-            }, tool("d", "edit_file"),
-        ])
-        #expect(result?.steps == 4)
-        #expect(result?.failed == 1)
-        #expect(result?.parts.map(\.family) == [.read, .shell, .edit])
-        #expect(result?.parts.map(\.count) == [2, 1, 1])
-        #expect(result?.parts.map(\.failed) == [0, 1, 0])
-        #expect(result?.parts[1].name == "go test")
-    }
-
-    @Test func namesAProgramOnlyWhenEveryCommandNamesTheSameOne() {
-        func shell(_ id: String, _ command: String) -> ItemModel {
-            tool(id, "shell") { $0.argumentsJSON = "{\"command\":\"\(command)\"}" }
+        #expect(byID["sent"]?.timestamp == end)
+        #expect(byID["replied"]?.timestamp == start)
+        guard case .run(let run) = byID["run:called"]?.content else {
+            Issue.record("the call did not fold into a run")
+            return
         }
-        #expect(summary([shell("a", "ls -la"), shell("b", "ls")])?.parts.first?.name == "ls")
-        #expect(summary([shell("a", "ls"), shell("b", "make test")])?.parts.first?.name == nil)
-        #expect(summary([shell("a", "ls"), tool("b", "shell")])?.parts.first?.name == nil)
-        #expect(programOf("go test ./agent/...") == "go test")
-        #expect(programOf("ls -la") == "ls")
-        #expect(programOf("  ") == nil)
-    }
-
-    @Test func saysHowLongOnlyWhenEveryStepIsTimed() {
-        let timed = summary([
-            tool("a", "read_file") {
-                $0.startedAt = at(12, 0)
-                $0.completedAt = at(12, 1)
-            },
-            tool("b", "grep") {
-                $0.startedAt = at(12, 2)
-                $0.completedAt = at(12, 8)
-            },
-        ])
-        #expect(timed?.duration == TimeInterval(480))
-        let partial = summary([
-            tool("a", "read_file") {
-                $0.startedAt = at(12, 0)
-                $0.completedAt = at(12, 1)
-            },
-            tool("b", "grep"),
-        ])
-        #expect(partial?.duration == nil)
-    }
-
-    @Test func plainToolsMcpServersTasksMemoryAndQuestionsCountTheirOwnWay() {
-        let result = summary([
-            tool("m1", "github__create_issue"), tool("m2", "github__list_issues"), tool("x", "reindex_workspace"),
-            tool("t", "task_list") { $0.argumentsJSON = #"{"add":[{"description":"x"}]}"# },
-            tool("w", "memory_write"), tool("r", "memory_read"),
-        ])
-        let parts = result?.parts ?? []
-        #expect(parts.map(\.family) == [.mcp, .tool, .tasks, .memory])
-        #expect(parts[0].name == "github")
-        #expect(parts[0].count == 2)
-        #expect(parts[1].toolName == "reindex_workspace")
-        #expect(parts[2].changedTasks)
-        #expect(parts[3].count == 2)
-        #expect(parts[3].memoryChanges == 1)
-    }
-
-    @Test func aPartNamesOnlyARealTool() {
-        let result = summary([
-            makeItem("n", "commandExecution", turnId: "turn_1"),
-            makeItem("i", "commandExecution", turnId: "turn_1") { $0.description = "Reindex the workspace" },
-            makeItem("u", "futureItem", turnId: "turn_1"),
-        ])
-        let parts = result?.parts ?? []
-        #expect(parts.count == 3)
-        #expect(parts.allSatisfy { $0.family == .tool && $0.toolName == nil })
+        #expect(run.steps.first?.timestamp == start)
+        let undated = try #require(byID["undated"])
+        #expect(undated.timestamp == nil)
     }
 }
 

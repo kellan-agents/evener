@@ -2,7 +2,9 @@
 
 import type { EvenerWatchInfo, Source } from "@evener/appwire-client";
 import { describe, expect, test } from "vitest";
+import { countSessionNodes, createRailFilterContext, filterRailNodes } from "./railFilter";
 import type {
+  ArchiveDateRailNode,
   HostRailNode,
   ProjectRailNode,
   RailNode,
@@ -13,9 +15,11 @@ import type {
 } from "./railNodes";
 import {
   activeWatchCount,
+  archiveDateFoldId,
   archivedCount,
   archivedProjectNodes,
   archivedSessionGroups,
+  cachedBandNode,
   displayState,
   effectiveSessionState,
   hostProjectNodes,
@@ -156,6 +160,24 @@ test("sessionNodes marks its rows as cross-project tier roots; projects do not",
   expect(nested).not.toBe(live);
 });
 
+test("a Waiting band node carries its band and keeps identity until its rows or fold change", () => {
+  const rows = sessionNodes([
+    session({ row_id: "navigation:local:watch", ref: "local:watch", state: "idle", wake_pending: true }),
+  ]);
+  const waiting = cachedBandNode("liveband:waiting", "waiting", true, rows);
+  expect(waiting).toMatchObject({ id: "liveband:waiting", kind: "band", band: "waiting", expanded: true });
+  expect(waiting.children).toBe(rows);
+  // The cache keys on the id: a rebuild that carries the same row nodes in a
+  // fresh array still reuses the band node, so the memoized rows re-render
+  // nothing.
+  expect(cachedBandNode("liveband:waiting", "waiting", true, [...rows])).toBe(waiting);
+  // A fold or new rows earn a fresh node; each band's id holds its own slot.
+  expect(cachedBandNode("liveband:waiting", "waiting", false, rows)).not.toBe(waiting);
+  const grown = [...rows, ...sessionNodes([session({ row_id: "navigation:local:agents", ref: "local:agents" })])];
+  expect(cachedBandNode("liveband:waiting", "waiting", true, grown)).not.toBe(waiting);
+  expect(cachedBandNode("liveband:idle", "idle", true, rows).band).toBe("idle");
+});
+
 describe("resource projection semantics", () => {
   test("preserves authoritative global/pin order and pin disclosure identity", () => {
     const section: RailPinSection = {
@@ -226,7 +248,13 @@ describe("resource projection semantics", () => {
       "frontend (repoA)",
       "frontend (repoB)",
     ]);
-    expect(archivedSessionGroups([a], closed, NO_SOURCES)[0]?.children[0]).toMatchObject({
+    const groupFold = archivedSessionGroups([a], closed, NO_SOURCES)[0]?.children[0];
+    expect(groupFold).toMatchObject({
+      id: archiveDateFoldId("archivedgroup:a", "unknown"),
+      kind: "archive-date",
+      bucket: "unknown",
+    });
+    expect(groupFold?.kind === "archive-date" ? groupFold.children[0] : undefined).toMatchObject({
       id: projectRowId("a", "old-a"),
     });
   });
@@ -244,11 +272,15 @@ describe("resource projection semantics", () => {
       sessions: [session({ ref: "old", row_id: "navigation:old" })],
       more_archived: 2,
     });
-    expect(
-      archivedProjectNodes([stub], new Map([["archived", hydrated]]), closed, NO_SOURCES)[0]?.children.map(
-        (row) => row.id,
-      ),
-    ).toEqual([projectRowId("archived", "old"), "projectnode:archived:overflow"]);
+    const hydratedChildren = archivedProjectNodes([stub], new Map([["archived", hydrated]]), closed, NO_SOURCES)[0]
+      ?.children;
+    expect(hydratedChildren?.map((row) => row.id)).toEqual([
+      archiveDateFoldId("projectnode:archived", "unknown"),
+      "projectnode:archived:overflow",
+    ]);
+    expect(hydratedChildren?.[0]?.kind === "archive-date" ? hydratedChildren[0].children[0]?.id : undefined).toBe(
+      projectRowId("archived", "old"),
+    );
     expect(archivedCount([stub], [])).toBe(3);
     expect(archivedCount([hydrated], [])).toBe(3);
   });
@@ -308,7 +340,11 @@ describe("resource projection semantics", () => {
       NO_SOURCES,
     );
     expect(archivedAfter[0]).not.toBe(archivedBefore[0]);
-    expect(archivedAfter[0]?.children[0]).toMatchObject({ session: { title: "After" } });
+    const changedFold = archivedAfter[0]?.children[0];
+    expect(changedFold).toMatchObject({ kind: "archive-date" });
+    expect(changedFold?.kind === "archive-date" ? changedFold.children[0] : undefined).toMatchObject({
+      session: { title: "After" },
+    });
     expect(archivedAfter[1]).toBe(archivedBefore[1]);
     expect(archivedAfter[1]?.children).toBe(archivedBefore[1]?.children);
   });
@@ -522,9 +558,13 @@ describe("host grouping (organize by)", () => {
 
   test("revealExpansionIds routes an archived-tier row to the archived group fold", () => {
     const archived = project({ key: "old", sessions: [on("local", "achild", { tier: "archived" })] });
-    expect(revealExpansionIds([archived], noLiveFold, "local:achild", "host-project")).toEqual(["archivedgroup:old"]);
+    expect(revealExpansionIds([archived], noLiveFold, "local:achild", "host-project")).toEqual([
+      "archivedgroup:old",
+      archiveDateFoldId("archivedgroup:old", "unknown"),
+    ]);
     expect(revealExpansionIds([archived], noLiveFold, "local:achild", "flat", { rowsUnderProjectNode: true })).toEqual([
       "projectnode:old",
+      archiveDateFoldId("projectnode:old", "unknown"),
     ]);
   });
 
@@ -667,8 +707,14 @@ describe("host grouping (organize by)", () => {
       sources: ["devbox"],
       sessions: [on("devbox", "a1", { tier: "archived" })],
     });
-    expect(revealExpansionIds([evener], noLiveFold, "devbox:a1", "flat")).toEqual(["archivedgroup:evener"]);
-    expect(revealExpansionIds([evener], noLiveFold, "devbox:a1", "host-project")).toEqual(["archivedgroup:evener"]);
+    expect(revealExpansionIds([evener], noLiveFold, "devbox:a1", "flat")).toEqual([
+      "archivedgroup:evener",
+      archiveDateFoldId("archivedgroup:evener", "unknown"),
+    ]);
+    expect(revealExpansionIds([evener], noLiveFold, "devbox:a1", "host-project")).toEqual([
+      "archivedgroup:evener",
+      archiveDateFoldId("archivedgroup:evener", "unknown"),
+    ]);
   });
 
   test("a whole-archived project's rows reveal under its own node, not the archived group", () => {
@@ -677,6 +723,7 @@ describe("host grouping (organize by)", () => {
     const old = project({ key: "old", sessions: [on("devbox", "a1", { tier: "archived" })] });
     expect(revealExpansionIds([old], noLiveFold, "devbox:a1", "flat", { rowsUnderProjectNode: true })).toEqual([
       "projectnode:old",
+      archiveDateFoldId("projectnode:old", "unknown"),
     ]);
   });
 
@@ -762,6 +809,298 @@ describe("host grouping (organize by)", () => {
   });
 });
 
+describe("archived date folds", () => {
+  // Wednesday, 16 December 2026 (local time).
+  const NOW = new Date(2026, 11, 16, 12, 0, 0, 0).getTime();
+  const SUNDAY_FIRST = 0;
+  const localTime = (year: number, monthIndex: number, day: number, hour = 12): string =>
+    new Date(year, monthIndex, day, hour, 0, 0, 0).toISOString();
+  const dateFolds = (node: RailNode | undefined): ArchiveDateRailNode[] =>
+    node?.kind === "project"
+      ? node.children.filter((child): child is ArchiveDateRailNode => child.kind === "archive-date")
+      : [];
+
+  test("active archived groups emit non-empty buckets in fixed order with overflow as a sibling", () => {
+    const rows = [
+      session({ ref: "local:older", row_id: "navigation:older", tier: "archived", updated_at: localTime(2026, 9, 1) }),
+      session({
+        ref: "local:today",
+        row_id: "navigation:today",
+        tier: "archived",
+        updated_at: localTime(2026, 11, 16, 9),
+      }),
+      session({ ref: "local:unknown", row_id: "navigation:unknown", tier: "archived" }),
+      session({
+        ref: "local:yesterday",
+        row_id: "navigation:yesterday",
+        tier: "archived",
+        updated_at: localTime(2026, 11, 15, 9),
+      }),
+      session({
+        ref: "local:thisWeek",
+        row_id: "navigation:thisWeek",
+        tier: "archived",
+        updated_at: localTime(2026, 11, 13, 9),
+      }),
+      session({
+        ref: "local:thisMonth",
+        row_id: "navigation:thisMonth",
+        tier: "archived",
+        updated_at: localTime(2026, 11, 12, 9),
+      }),
+      session({
+        ref: "local:lastMonth",
+        row_id: "navigation:lastMonth",
+        tier: "archived",
+        updated_at: localTime(2026, 10, 1, 9),
+      }),
+    ];
+    const node = archivedSessionGroups(
+      [project({ key: "p1", sessions: rows, more_archived: 3 })],
+      overrideLookup(new Map()),
+      NO_SOURCES,
+      NOW,
+      SUNDAY_FIRST,
+    )[0];
+    const folds = dateFolds(node);
+    expect(folds.map((fold) => fold.bucket)).toEqual([
+      "today",
+      "yesterday",
+      "thisWeek",
+      "thisMonth",
+      "lastMonth",
+      "older",
+      "unknown",
+    ]);
+    expect(folds.map((fold) => fold.id)).toEqual([
+      archiveDateFoldId("archivedgroup:p1", "today"),
+      archiveDateFoldId("archivedgroup:p1", "yesterday"),
+      archiveDateFoldId("archivedgroup:p1", "thisWeek"),
+      archiveDateFoldId("archivedgroup:p1", "thisMonth"),
+      archiveDateFoldId("archivedgroup:p1", "lastMonth"),
+      archiveDateFoldId("archivedgroup:p1", "older"),
+      archiveDateFoldId("archivedgroup:p1", "unknown"),
+    ]);
+    expect(folds.every((fold) => fold.expanded)).toBe(true);
+    expect(folds.every((fold) => fold.children.every((child) => child.kind === "session"))).toBe(true);
+    expect(folds[0]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:today")]);
+    expect(folds[1]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:yesterday")]);
+    expect(folds[2]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:thisWeek")]);
+    expect(folds[3]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:thisMonth")]);
+    expect(folds[4]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:lastMonth")]);
+    expect(folds[5]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:older")]);
+    expect(folds[6]?.children.map((child) => child.id)).toEqual([projectRowId("p1", "local:unknown")]);
+
+    const sibling = node?.children.at(-1);
+    expect(sibling).toMatchObject({ id: "archivedgroup:p1:overflow", kind: "overflow", count: 3 });
+    const foldIds = folds.map((fold) => fold.id);
+    const collapsed = archivedSessionGroups(
+      [project({ key: "p1", sessions: rows, more_archived: 3 })],
+      overrideLookup(new Map(foldIds.map((id) => [id, false]))),
+      NO_SOURCES,
+      NOW,
+      SUNDAY_FIRST,
+    )[0];
+    expect(collapsed?.children.at(-1)).toMatchObject({
+      id: "archivedgroup:p1:overflow",
+      kind: "overflow",
+      archiveFoldsCollapsed: true,
+    });
+    const oneOpen = archivedSessionGroups(
+      [project({ key: "p1", sessions: rows, more_archived: 3 })],
+      overrideLookup(new Map(foldIds.map((id, index) => [id, index === 0]))),
+      NO_SOURCES,
+      NOW,
+      SUNDAY_FIRST,
+    )[0];
+    expect(oneOpen?.children.at(-1)).not.toHaveProperty("archiveFoldsCollapsed");
+    expect(node?.children.map((child) => child.kind)).toEqual([
+      "archive-date",
+      "archive-date",
+      "archive-date",
+      "archive-date",
+      "archive-date",
+      "archive-date",
+      "archive-date",
+      "overflow",
+    ]);
+    expect(folds.flatMap((fold) => fold.children.map((child) => child.id))).not.toContain("archivedgroup:p1:overflow");
+    expect(countSessionNodes(node ? [node] : [])).toBe(rows.length);
+  });
+
+  test("an explicit collapse override closes one bucket without affecting its siblings", () => {
+    const p = project({
+      key: "p",
+      sessions: [
+        session({
+          ref: "local:today",
+          row_id: "navigation:today",
+          tier: "archived",
+          updated_at: localTime(2026, 11, 16),
+        }),
+        session({
+          ref: "local:yesterday",
+          row_id: "navigation:yesterday",
+          tier: "archived",
+          updated_at: localTime(2026, 11, 15),
+        }),
+      ],
+    });
+    const collapsed = archiveDateFoldId("archivedgroup:p", "today");
+    const folds = dateFolds(
+      archivedSessionGroups([p], overrideLookup(new Map([[collapsed, false]])), NO_SOURCES, NOW, SUNDAY_FIRST)[0],
+    );
+    expect(folds.map((fold) => [fold.bucket, fold.expanded])).toEqual([
+      ["today", false],
+      ["yesterday", true],
+    ]);
+  });
+
+  test("anchors buckets on updated_at and falls back to created_at", () => {
+    const p = project({
+      key: "p",
+      sessions: [
+        session({
+          ref: "local:updated",
+          row_id: "navigation:updated",
+          tier: "archived",
+          updated_at: localTime(2026, 11, 16),
+          created_at: localTime(2026, 9, 1),
+        }),
+        session({
+          ref: "local:created",
+          row_id: "navigation:created",
+          tier: "archived",
+          created_at: localTime(2026, 11, 15),
+        }),
+      ],
+    });
+    const folds = dateFolds(archivedSessionGroups([p], closed, NO_SOURCES, NOW, SUNDAY_FIRST)[0]);
+    expect(folds.map((fold) => fold.bucket)).toEqual(["today", "yesterday"]);
+    expect(folds[0]?.children[0]?.id).toBe(projectRowId("p", "local:updated"));
+    expect(folds[1]?.children[0]?.id).toBe(projectRowId("p", "local:created"));
+  });
+
+  test("hydrated archived projects fold detail sessions by bucket and keep forks under their rows", () => {
+    const fork = session({
+      ref: "local:fork",
+      row_id: "navigation:fork",
+      tier: "archived",
+      kind: "fork",
+    });
+    const detailSession = session({
+      ref: "local:arch",
+      row_id: "navigation:arch",
+      tier: "archived",
+      updated_at: localTime(2026, 11, 15),
+      children: [fork],
+    });
+    const stub = project({ key: "old", name: "Old", is_archived: true, session_count: 1 });
+    const detail = project({ ...stub, sessions: [detailSession], more_archived: 2 });
+    const node = archivedProjectNodes([stub], new Map([["old", detail]]), closed, NO_SOURCES, NOW, SUNDAY_FIRST)[0];
+    const folds = dateFolds(node);
+    expect(folds.map((fold) => fold.id)).toEqual([archiveDateFoldId("projectnode:old", "yesterday")]);
+    expect(folds.map((fold) => fold.bucket)).toEqual(["yesterday"]);
+    const row = folds[0]?.children[0];
+    expect(row).toMatchObject({ kind: "session", id: projectRowId("old", "local:arch") });
+    expect(row?.kind === "session" ? row.children : []).toMatchObject([
+      { kind: "session", id: projectRowId("old", "local:fork") },
+    ]);
+    expect(node?.children.at(-1)).toMatchObject({ id: "projectnode:old:overflow", kind: "overflow", count: 2 });
+    expect(node?.children.map((child) => child.kind)).toEqual(["archive-date", "overflow"]);
+    // The nested fork original is also a session row and counts with its tree.
+    expect(countSessionNodes(node ? [node] : [])).toBe(2);
+  });
+
+  test("revealExpansionIds opens the date fold for active-group and whole-archived rows, including forks", () => {
+    const fork = session({
+      ref: "local:fork",
+      row_id: "navigation:fork",
+      tier: "archived",
+      kind: "fork",
+    });
+    const carrier = session({
+      ref: "local:carrier",
+      row_id: "navigation:carrier",
+      tier: "archived",
+      updated_at: localTime(2026, 11, 16),
+      children: [fork],
+    });
+    const active = project({ key: "p", sessions: [carrier] });
+    expect(
+      revealExpansionIds([active], noLiveFold, "local:carrier", "flat", { now: NOW, weekStartsOn: SUNDAY_FIRST }),
+    ).toEqual(["archivedgroup:p", archiveDateFoldId("archivedgroup:p", "today")]);
+    expect(
+      revealExpansionIds([active], noLiveFold, "local:fork", "flat", { now: NOW, weekStartsOn: SUNDAY_FIRST }),
+    ).toEqual(["archivedgroup:p", archiveDateFoldId("archivedgroup:p", "today"), projectRowId("p", "local:carrier")]);
+
+    const whole = project({
+      key: "old",
+      sessions: [
+        session({
+          ref: "local:away",
+          row_id: "navigation:away",
+          tier: "archived",
+          updated_at: localTime(2026, 11, 15),
+        }),
+      ],
+    });
+    expect(
+      revealExpansionIds([whole], noLiveFold, "local:away", "flat", {
+        rowsUnderProjectNode: true,
+        now: NOW,
+        weekStartsOn: SUNDAY_FIRST,
+      }),
+    ).toEqual(["projectnode:old", archiveDateFoldId("projectnode:old", "yesterday")]);
+
+    const wholeWithFork = project({ key: "old", sessions: [carrier] });
+    expect(
+      revealExpansionIds([wholeWithFork], noLiveFold, "local:fork", "flat", {
+        rowsUnderProjectNode: true,
+        now: NOW,
+        weekStartsOn: SUNDAY_FIRST,
+      }),
+    ).toEqual(["projectnode:old", archiveDateFoldId("projectnode:old", "today"), projectRowId("old", "local:carrier")]);
+  });
+
+  test("filtering recurses through date folds and archived counts include grouped sessions", () => {
+    const p = project({
+      key: "p",
+      name: "Proj",
+      sessions: [
+        session({
+          ref: "local:today",
+          row_id: "navigation:today",
+          tier: "archived",
+          title: "Recent archived task",
+          updated_at: localTime(2026, 11, 16),
+        }),
+        session({
+          ref: "local:older",
+          row_id: "navigation:older",
+          tier: "archived",
+          title: "Ancient archived task",
+          updated_at: localTime(2026, 9, 1),
+        }),
+      ],
+    });
+    const nodes = archivedSessionGroups([p], closed, NO_SOURCES, NOW, SUNDAY_FIRST);
+    const filtered = filterRailNodes(nodes, createRailFilterContext("ancient", NO_SOURCES, new Map(), NOW)!);
+    expect(filtered).toHaveLength(1);
+    const folds = dateFolds(filtered[0]);
+    expect(folds.map((fold) => fold.bucket)).toEqual(["older"]);
+    expect(folds[0]?.expanded).toBe(true);
+    expect(folds[0]?.children.map((child) => child.id)).toEqual([projectRowId("p", "local:older")]);
+    expect(countSessionNodes(nodes)).toBe(2);
+    expect(countSessionNodes(filtered)).toBe(1);
+
+    // A project-name match exposes every bucket the project owns.
+    const byProject = filterRailNodes(nodes, createRailFilterContext("Proj", NO_SOURCES, new Map(), NOW)!);
+    expect(dateFolds(byProject[0]).map((fold) => fold.bucket)).toEqual(["today", "older"]);
+    expect(countSessionNodes(byProject)).toBe(2);
+  });
+});
+
 test("compact receiver counts include all watches without loading descendant detail", () => {
   const child = session({ ref: "child", watch_count: 40, armed_watch_count: 40 });
   const root = session({ ref: "parent", watch_count: 5, armed_watch_count: 2, children: [child] });
@@ -774,4 +1113,14 @@ test("compact receiver counts include all watches without loading descendant det
 test("effectiveSessionState keeps warning ahead of running work when awaiting_answer is set", () => {
   const s = session({ state: "warning", awaiting_answer: true, running_job_count: 1 });
   expect(effectiveSessionState(s)).toBe("warning");
+});
+
+// The row's own jobs and subagents no longer promote a rest to "active" here:
+// the wake facts the dot's call sites pass say waiting instead, so the rail
+// and the shared model keep one rule.
+test("effectiveSessionState leaves a rest a rest, jobs and subagents aside", () => {
+  expect(effectiveSessionState(session({ state: "idle", running_job_count: 2 }))).toBe("idle");
+  expect(effectiveSessionState(session({ state: "idle", subagents: { running: 1, failed: 0, done: 0 } }))).toBe("idle");
+  expect(effectiveSessionState(session({ state: "awaiting", running_job_count: 1 }))).toBe("awaiting");
+  expect(effectiveSessionState(session({ state: "active", running_job_count: 0 }))).toBe("active");
 });

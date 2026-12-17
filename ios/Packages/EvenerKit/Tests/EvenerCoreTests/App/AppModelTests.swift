@@ -56,7 +56,15 @@ struct AppModelTests {
         #expect(try await harness.credentials.hubs().contains(hub.hub))
         let key = MutationOutboxStore.key(for: hub.hub.id)
         let reopened = MutationOutboxStore(persistence: harness.persistence, key: key, now: Date.init)
-        #expect(reopened.outbox(record.clientMutationId) == record)
+        // Dispatch may already have marked the live record attempted; the
+        // submission itself must survive a reopen. Compare what the user sent,
+        // not whether the runtime has started an attempt.
+        let persisted = try #require(reopened.outbox(record.clientMutationId))
+        #expect(persisted.targetRef == record.targetRef)
+        #expect(persisted.createdAt == record.createdAt)
+        #expect(persisted.payload == record.payload)
+        #expect(persisted.attachments == record.attachments)
+        #expect(persisted.displayInput == record.displayInput)
 
         // One submission was acknowledged and a different one arrived while the dialog was open.
         try hub.mutations.store.settleReceipt(record.clientMutationId, projectionState: .pending)
@@ -246,7 +254,7 @@ struct AppModelTests {
 
     @Test func switchingBackKeepsOtherRecentConversationsOnThisHub() async throws {
         let (harness, hub) = try await AppHarness.exploring()
-        let refs = (hub.board.bands.working + hub.board.bands.idle).prefix(5).map(\.ref)
+        let refs = (hub.board.bands.working + hub.board.bands.waiting + hub.board.bands.idle).prefix(5).map(\.ref)
         try #require(refs.count == 5)
         for ref in refs { harness.app.router.open(ref) }
         harness.app.router.open(refs[2])
@@ -338,6 +346,7 @@ struct AppModelTests {
                     PendingInput(id: "not-recorded", text: "waiting", attachmentCount: 0, delivery: .sending),
                 ]
             },
+            hubReach: { .connected },
             persistence: InMemoryPersistence(), readingKey: "reading.test")
         transcript.project()
 
@@ -410,6 +419,13 @@ struct AppModelTests {
     @Test func theLastHolderLeavingClosesTheScope() async throws {
         let (_, hub) = try await AppHarness.exploring(.idle)
         let ref = try #require(hub.board.bands.idle.first?.ref)
+        // A refresh read holds a share of the session's store while it is out.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while await !hub.savedConversations().contains(where: { $0.ref == ref }) {
+            try #require(ContinuousClock.now < deadline, "the Board's refresh saves the session")
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try await settled("the refresh read let go") { hub.threads.store(for: ref) == nil }
 
         let first = hub.open(ref)
         let second = hub.open(ref)
@@ -522,74 +538,41 @@ struct AppModelTests {
 
     // MARK: The Needs-you deck
 
-    @Test func answeringACardClearsItAndAdvancesTheDeck() async throws {
-        let (_, hub) = try await AppHarness.exploring()
-        let before = hub.deck.cards.map(\.ref)
-        let card = try #require(hub.deck.cards.first { $0.row.state == .question })
-        // The card shows the question from the Board's row at once.
-        #expect(card.row.question?.options.isEmpty == false)
-        let following = try #require(before.drop { $0 != card.ref }.dropFirst().first)
-
-        try await settled("the card becomes answerable") { card.isAnswerable }
-        let question = try #require(card.question)
-        #expect(question.options.map(\.label) == card.row.question?.options)
-        // Choosing only chooses; Send sends.
-        card.choose(question.options[0])
-        #expect(card.answer?.resolution == .option(labels: [question.options[0].label]))
-        #expect(card.scope?.questions.questions.isEmpty == false)
-        #expect(card.sendAnswers() == .sent)
-
-        try await settled("the card leaves the deck") { !hub.deck.cards.contains { $0.ref == card.ref } }
-        // It left on the person's answer, before the Board heard of it.
-        #expect(hub.board.bands.needsYou.contains { $0.ref == card.ref })
-        #expect(hub.deck.cards.map(\.ref) == before.filter { $0 != card.ref })
-        #expect(hub.deck.next(after: card.ref)?.ref == before.first { $0 != card.ref })
-        #expect(hub.deck.cards.contains { $0.ref == following })
-        // The answer went through the session's own scope, to the hub.
-        let scope = hub.open(card.ref).scope
-        try await settled("the hub has the answer") { scope.thread.model?.askPending == false }
-        try await settled("the Board row leaves Needs you") {
-            !hub.board.bands.needsYou.contains { $0.ref == card.ref }
-        }
-    }
-
-    // A session that asked two questions shows them on its card one after
-    // another: choosing an answer to the first moves on to the second, whose
-    // options combine, and Send sends both.
-    @Test func aCardAnswersSeveralQuestionsOneAfterAnother() async throws {
-        let (_, hub) = try await AppHarness.exploring(.busy)
+    @Test func questionCardsOnlyLoadTheirQuestionsWhenOpened() async throws {
+        let (harness, hub) = try await AppHarness.exploring(.busy)
         let card = try #require(hub.deck.cards.first { ($0.row.question?.count ?? 0) > 1 })
+        #expect(card.scope == nil)
         hub.deck.prepare(card.ref)
-        try await settled("the card becomes answerable") { card.isAnswerable }
+        #expect(card.scope == nil)
 
-        let first = try #require(card.question)
-        #expect(!first.multiSelect)
-        // The second question has not been on show, so Send cannot answer it.
-        #expect(card.sendAnswers() == .notReady)
-        card.choose(first.options[0])
-        let second = try #require(card.question)
-        #expect(second.key != first.key)
-        #expect(second.multiSelect)
-        card.choose(second.options[0])
-        card.choose(second.options[1])
-        #expect(card.answer?.resolution == .option(labels: [second.options[0].label, second.options[1].label]))
-        #expect(card.sendAnswers() == .sent)
-
-        try await settled("the card leaves the deck") { !hub.deck.cards.contains { $0.ref == card.ref } }
+        harness.app.router.open(card.ref)
+        let scope = try #require(hub.conversation)
+        try await settled("questions loaded in the conversation") { scope.questions.questions.count > 1 }
+        let batch = try #require(scope.questions.batches.first)
+        for question in batch.questions {
+            let option = try #require(question.options.first)
+            scope.questions.setResolution(.option(labels: [option.label]), for: question.key)
+        }
+        #expect(scope.questions.send(batch.id) == .sent)
+        try await settled("the Board row leaves Needs you") { !hub.deck.cards.contains { $0.ref == card.ref } }
     }
 
-    @Test func resolvingAnApprovalFromItsCardClearsIt() async throws {
-        let (_, hub) = try await AppHarness.exploring()
+    @Test func approvalCardsLoadTheRequestWhenOpenedAndClearAfterADecision() async throws {
+        let (harness, hub) = try await AppHarness.exploring()
         let card = try #require(hub.deck.cards.first { $0.row.state == .approval })
         #expect(card.row.approval != nil)
+        #expect(card.scope == nil)
+        hub.deck.prepare(card.ref)
+        #expect(card.scope == nil)
 
-        try await settled("the card becomes answerable") { card.isAnswerable }
-        let approval = try #require(card.approval)
+        harness.app.router.open(card.ref)
+        let scope = try #require(hub.conversation)
+        try await settled("the approval loads in the conversation") { !scope.approvals.pending.isEmpty }
+        let approval = try #require(scope.approvals.pending.first)
         #expect(approval.tool == card.row.approval?.tool)
-        await card.resolve(approval, approve: true)
+        await scope.approvals.resolve(approval, approve: true)
 
         try await settled("the card leaves the deck") { !hub.deck.cards.contains { $0.ref == card.ref } }
-        let scope = hub.open(card.ref).scope
         try await settled("the hub has the decision") { scope.thread.model?.pendingEscalations.isEmpty == true }
         try await settled("the Board row leaves Needs you") {
             !hub.board.bands.needsYou.contains { $0.ref == card.ref }
@@ -597,26 +580,20 @@ struct AppModelTests {
     }
 
     @Test(arguments: [false, true])
-    func aBoardDecisionCannotActOnTheApprovalThatReplacedItsDisplayedRequest(_ approve: Bool) async throws {
+    func aConversationDecisionCannotActOnTheApprovalThatReplacedItsDisplayedRequest(_ approve: Bool) async throws {
         let first = SandboxEscalationRequested(threadId: Kit.threadId, ref: Kit.ref, escalationId: "first",
                                                tool: "read_file", deniedPath: "/outside/instructions.md")
         let second = SandboxEscalationRequested(threadId: Kit.threadId, ref: Kit.ref, escalationId: "second",
                                                 tool: "write_file", deniedPath: "/outside/settings.json")
-        let summary = NavFixture.session(Kit.ref, state: "approval") {
-            $0.approvalTool = first.tool
-            $0.approvalTarget = first.deniedPath
-        }
-        let card = NeedsYouCard(row: BoardRow(summary: summary, state: .approval, unseen: false, reason: nil, pulse: nil))
-        #expect(card.approval == nil)
-        #expect(!card.isAnswerable)
         let method = WireMethod.evenerSandboxEscalationResolve.name
         let wire = try BoardHarness(results: [method: "{}"])
         let storage = InMemoryPersistence()
         let hub = HubScope(hub: wire.session.hub, isDemo: false, session: wire.session, persistence: storage,
                            settings: AppSettings(persistence: storage), conversationCache: ConversationCache(persistence: storage))
         try await wire.connect()
-        card.prepare { hub.open($0) }
-        defer { card.release(); hub.shutDown() }
+        let handle = hub.open(Kit.ref)
+        let approvals = handle.scope.approvals
+        defer { handle.release(); hub.shutDown() }
         func answerRead(pending: [SandboxEscalationRequested]) async throws {
             let read = try #require(await wire.next(WireMethod.evenerThreadHistoryRead.name))
             let params = try read.params(as: ThreadReadParams.self)
@@ -625,43 +602,44 @@ struct AppModelTests {
             wire.reply(read, history)
         }
         try await answerRead(pending: [first])
-        try await settled("the card displays the first live request") { card.approval == first && card.isAnswerable }
-        let displayed = try #require(card.approval)
+        try await settled("the conversation displays the first live request") { approvals.pending == [first] }
+        let displayed = try #require(approvals.pending.first)
         wire.notify(.evenerSandboxEscalationRequested, second)
         wire.notify(.evenerSandboxEscalationResolved, SandboxEscalationResolved(threadId: Kit.threadId, ref: Kit.ref,
                                                                                  escalationId: displayed.escalationId))
-        try await settled("the live target changes before navigation refreshes") { card.approval == second }
-        #expect(card.row.approval?.target == displayed.deniedPath)
+        try await settled("the live request changes") { approvals.pending == [second] }
 
         func decisions() throws -> [SandboxEscalationResolveParams] {
             try (wire.socket?.sentFrames ?? []).compactMap(SentFrame.init).filter { $0.method == method }
                 .map { try $0.params(as: SandboxEscalationResolveParams.self) }
         }
-        var staleResult: Bool?
-        Task { staleResult = await card.resolve(displayed, approve: approve) }
-        try await settled("the stale tap is handled") { staleResult != nil || (try? decisions().isEmpty) == false }
+        var staleFinished = false
+        Task {
+            await approvals.resolve(displayed, approve: approve)
+            staleFinished = true
+        }
+        try await settled("the stale tap is handled") { staleFinished || (try? decisions().isEmpty) == false }
         try #require(try decisions().isEmpty)
-        #expect(staleResult == false)
-        let replacement = try #require(card.approval)
-        #expect(replacement.tool == second.tool && replacement.deniedPath == second.deniedPath)
-        let fresh = Task { await card.resolve(replacement, approve: approve) }
+        let replacement = try #require(approvals.pending.first)
+        let fresh = Task { await approvals.resolve(replacement, approve: approve) }
         _ = try #require(await wire.next(method))
         wire.notify(.evenerSandboxEscalationResolved, SandboxEscalationResolved(threadId: Kit.threadId, ref: Kit.ref,
                                                                                  escalationId: second.escalationId))
         try await answerRead(pending: [])
-        #expect(await fresh.value)
+        await fresh.value
+        #expect(approvals.pending.isEmpty)
         #expect(try decisions() == [SandboxEscalationResolveParams(ref: Kit.ref, escalationId: second.escalationId, approve: approve)])
     }
 
     @Test func aCardAndAConversationShareOneScope() async throws {
         let (harness, hub) = try await AppHarness.exploring()
-        let card = try #require(hub.deck.cards.first { $0.row.state == .question })
+        let card = try #require(hub.deck.cards.first { $0.row.state == .failed })
         try await settled("the card becomes answerable") { card.isAnswerable }
 
         harness.app.router.open(card.ref)
 
         let scope = try #require(hub.conversation)
-        #expect(scope.questions.questions.map(\.key) == card.question.map { [$0.key] })
+        #expect(scope === card.scope)
         #expect(scope.thread === hub.threads.store(for: card.ref))
     }
 
@@ -700,7 +678,7 @@ struct AppModelTests {
             let model = try #require(hub.conversation?.thread.model)
             harness.app.router.push(.document(try #require(WorkingFile(path: "README.md", model: model))))
         }
-        if situation == .muted { harness.app.settings.questionAlerts = false }
+        if situation == .muted { harness.app.settings.needsYouAlerts = false }
         if situation == .holdingDisabled { harness.app.settings.holdAlerts = false }
         let card = try #require(hub.deck.cards.first { $0.ref == ref })
         try await settled("the card becomes answerable") { card.isAnswerable }
@@ -720,9 +698,11 @@ struct AppModelTests {
             return
         case .resolved:
             #expect(harness.app.alert == nil && harness.app.alertsRaised == 0)
-            let approval = try #require(hub.deck.cards.first { $0.ref == ref })
-            try await settled("approval is actionable") { approval.isAnswerable }
-            await approval.resolve(try #require(approval.approval), approve: true)
+            let handle = hub.open(ref)
+            defer { handle.release() }
+            let approvals = handle.scope.approvals
+            try await settled("approval is actionable") { !approvals.pending.isEmpty }
+            await approvals.resolve(try #require(approvals.pending.first), approve: true)
             try await settled("the Board has withdrawn the answered approval") {
                 !hub.board.bands.needsYou.contains { $0.ref == ref && $0.state == .approval }
             }
@@ -1016,13 +996,18 @@ struct AppModelTests {
         #expect(settings.wantsAlert(for: .approval))
         #expect(settings.wantsAlert(for: .awaitingAnswer))
         settings.failureAlerts = true
-        settings.questionAlerts = false
+        settings.needsYouAlerts = false
         #expect(!settings.wantsAlert(for: .awaitingAnswer))
         #expect(settings.wantsAlert(for: .failed))
         #expect(!settings.wantsAlert(for: .question))
         #expect(!settings.wantsAlert(for: .approval))
-        #expect(settings.wantsAlert(for: .warning))
-        #expect(settings.wantsAlert(for: .restartNeeded))
+        #expect(!settings.wantsAlert(for: .warning))
+        #expect(!settings.wantsAlert(for: .restartNeeded))
+        #expect(!settings.wantsAlert(for: .idle))
+        #expect(!settings.wantsAlert(for: .waiting))
+        #expect(!settings.notifies(.needsYou) && settings.notifies(.failed))
+        settings.stopAlerts = true
+        #expect(settings.notifies(.stopped))
         #expect(!settings.wantsAlert(for: .idle))
     }
 
@@ -1031,7 +1016,8 @@ struct AppModelTests {
         let settings = harness.app.settings
         #expect(settings.openAtUnread)
         #expect(settings.alertHaptics)
-        #expect(settings.failureAlerts && settings.questionAlerts && settings.holdAlerts)
+        #expect(settings.failureAlerts && settings.needsYouAlerts && settings.holdAlerts)
+        #expect(!settings.stopAlerts && !settings.notificationOfferDismissed)
         #expect(settings.appearance == .system)
         #expect(settings.textSize == .system)
         #expect(settings.codeSize == .followText)
@@ -1040,7 +1026,9 @@ struct AppModelTests {
         settings.openAtUnread = false
         settings.alertHaptics = false
         settings.failureAlerts = false
-        settings.questionAlerts = false
+        settings.needsYouAlerts = false
+        settings.stopAlerts = true
+        settings.notificationOfferDismissed = true
         settings.holdAlerts = false
         settings.appearance = .dark
         settings.textSize = .larger
@@ -1050,7 +1038,8 @@ struct AppModelTests {
         let relaunched = AppSettings(persistence: harness.persistence)
         #expect(!relaunched.openAtUnread)
         #expect(!relaunched.alertHaptics)
-        #expect(!relaunched.failureAlerts && !relaunched.questionAlerts && !relaunched.holdAlerts)
+        #expect(!relaunched.failureAlerts && !relaunched.needsYouAlerts && !relaunched.holdAlerts)
+        #expect(relaunched.stopAlerts && relaunched.notificationOfferDismissed)
         #expect(relaunched.appearance == .dark)
         #expect(relaunched.textSize == .larger)
         #expect(relaunched.codeSize == .extraLarge)
@@ -1068,7 +1057,7 @@ struct AppModelTests {
         try harness.persistence.save(Saved(), forKey: "app.settings")
         let original = AppSettings(persistence: harness.persistence)
         #expect(!original.openAtUnread)
-        #expect(original.failureAlerts && original.questionAlerts && original.holdAlerts)
+        #expect(original.failureAlerts && original.needsYouAlerts && original.holdAlerts)
         #expect(original.spacing == .comfortable)
 
         try harness.persistence.save(Saved(appearance: "unknown", codeSize: "smaller"), forKey: "app.settings")
@@ -1086,6 +1075,21 @@ private final class Announced {
 
 @MainActor
 @Suite struct AppRouterTests {
+    @Test func closingADeletedSelectionMatchesTheSelectedRefOrALocalDaemonID() {
+        let router = AppRouter()
+        router.open("local:a")
+        router.closeConversation(ifDeleted: ["a"])
+        #expect(router.selectedSession == nil)
+
+        router.open("local:b")
+        router.closeConversation(ifDeleted: ["local:b"])
+        #expect(router.selectedSession == nil)
+
+        router.open("other:c")
+        router.closeConversation(ifDeleted: ["c", "local:c"])
+        #expect(router.selectedSession == "other:c")
+    }
+
     @Test func inspectingADelegateKeepsTheParentConversationMounted() {
         let router = AppRouter()
         router.open("root")
@@ -1178,6 +1182,45 @@ private final class Announced {
         router.open("local:b")
         #expect(router.path.count == 1)
         #expect(announced.selections == ["local:a", "local:b"])
+
+        router.openApproval("local:b")
+        #expect(router.path.isEmpty)
+        #expect(router.pendingApprovalReveal == "local:b")
+        router.consumeApprovalReveal(for: "local:a")
+        #expect(router.pendingApprovalReveal == "local:b")
+        router.consumeApprovalReveal(for: "local:b")
+        #expect(router.pendingApprovalReveal == nil)
+
+        router.openApproval("local:a")
+        #expect(router.selectedSession == "local:a")
+        #expect(router.pendingApprovalReveal == "local:a")
+        router.open("local:a")
+        #expect(router.pendingApprovalReveal == nil)
+
+        router.openApproval("local:b")
+        router.closeConversation()
+        #expect(router.pendingApprovalReveal == nil)
+    }
+
+    @Test func goingToTheSessionSelectedBeneathAPushedConversationPopsBackToIt() {
+        let router = AppRouter()
+        router.open("local:a")
+        router.push(.session(ref: "local:ended"))
+        // The link left its source selected beneath the pushed transcript.
+        #expect(router.selectedSession == "local:a")
+        #expect(router.visibleConversation == "local:ended")
+
+        // Going to the session already selected beneath pops back to it,
+        // where opening it leaves the pushed transcript on screen.
+        router.openOrPop(to: "local:a")
+        #expect(router.selectedSession == "local:a")
+        #expect(router.path.isEmpty)
+
+        // Any other session opens as `open` does, clearing what was pushed.
+        router.push(.session(ref: "local:ended"))
+        router.openOrPop(to: "local:b")
+        #expect(router.selectedSession == "local:b")
+        #expect(router.path.isEmpty)
     }
 
     @Test func aSheetIsPresentedOneAtATimeAndResetClearsEverything() {

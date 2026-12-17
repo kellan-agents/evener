@@ -4,13 +4,11 @@ import EvenerDesign
 import SwiftUI
 
 enum BoardManagementTarget: Identifiable {
-    case session(String, NavigationSessionSummary?)
     case project(NavigationProjectSummary)
     case pins(NavigationPinSectionDescriptor)
 
     var id: String {
         switch self {
-        case .session(let ref, _): "session/\(ref)"
         case .project(let project): "project/\(project.key)"
         case .pins(let section): "pins/\(section.id)"
         }
@@ -20,24 +18,18 @@ enum BoardManagementTarget: Identifiable {
 struct BoardManagementSheet: View {
     let hub: HubScope
     let target: BoardManagementTarget
-
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
-    @State private var location: NavigationSessionLocation?
     @State private var name = ""
-    @State private var newSection = ""
     @State private var busy = false
     @State private var error: String?
     @State private var confirmation: Confirmation?
 
     private enum Confirmation {
-        case shutdown, force, deleteSession, deleteProject, deleteSection, archiveProject
+        case deleteProject, deleteSection, archiveProject
 
         var title: LocalizedStringKey {
             switch self {
-            case .shutdown: "Shut down session"
-            case .force: "Force shut down session"
-            case .deleteSession: "Delete session permanently"
             case .deleteProject: "Delete project permanently"
             case .deleteSection: "Delete pin section"
             case .archiveProject: "Archive project"
@@ -46,9 +38,6 @@ struct BoardManagementSheet: View {
 
         var message: LocalizedStringKey {
             switch self {
-            case .shutdown: "The agent will stop. Its conversation stays on the hub."
-            case .force: "Ends the local session daemon even if it is unresponsive. In-progress work can be lost."
-            case .deleteSession: "The hub will remove the session and its stored conversation."
             case .deleteProject: "The hub will remove eligible session histories for this project. Your working directory stays on disk."
             case .deleteSection: "The sessions in this section will be unpinned."
             case .archiveProject: "This project and its sessions will move to Archived projects."
@@ -58,24 +47,16 @@ struct BoardManagementSheet: View {
 
     var body: some View {
         NavigationStack {
-            if case .session(let ref, _) = target {
-                SessionScopeReader(hub: hub, ref: ref) { scope in form(scope: scope) }
-            } else {
-                form(scope: nil)
-            }
+            form
         }
-        .task(id: target.id) { await loadLocation() }
+        .task(id: target.id) {
+            if case .pins(let section) = target { name = section.name }
+        }
     }
 
-    private func form(scope: SessionScope?) -> some View {
+    private var form: some View {
         PaperForm {
             switch target {
-            case .session(let ref, let fallback):
-                if let scope {
-                    SessionSettingsRows(scope: scope, close: { dismiss() })
-                }
-                if let row = location?.session ?? fallback { sessionActions(ref, row) }
-                else if error == nil { ProgressView() }
             case .project(let project): projectActions(project)
             case .pins(let section):
                 renameField(original: section.name) { try await hub.organization.renamePinSection(section.id, name: $0) }
@@ -102,23 +83,8 @@ struct BoardManagementSheet: View {
         } message: { Text($0.message) }
     }
 
-    private func loadLocation() async {
-        switch target {
-        case .session(let ref, let fallback):
-            name = fallback?.title ?? ""
-            do {
-                let fresh = try await hub.organization.location(ref)
-                if name == (fallback?.title ?? "") { name = fresh.session?.title ?? name }
-                location = fresh
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-        case .project: break
-        case .pins(let section): name = section.name
-        }
-    }
-
     private var title: Text {
         switch target {
-        case .session: Text("Session settings")
         case .project(let project): Text(verbatim: project.name)
         case .pins(let section): Text(verbatim: section.name)
         }
@@ -131,49 +97,6 @@ struct BoardManagementSheet: View {
             Button("Save name") { perform { try await change(next) } }
                 .disabled(next.isEmpty || next == original)
                 .accessibilityIdentifier("manage.rename")
-        }
-    }
-
-    @ViewBuilder private func sessionActions(_ ref: String, _ row: NavigationSessionSummary) -> some View {
-        if row.rename && !row.offline {
-            renameField(original: row.title) { try await hub.organization.rename(ref, name: $0) }
-        }
-        if row.kind == "session" {
-            Section("Pinned section") {
-                if !hub.board.pinSections.isEmpty {
-                    Menu {
-                        ForEach(hub.board.pinSections) { item in
-                            Button {
-                                perform { try await hub.organization.setPin(ref: ref, section: item.id) }
-                            } label: {
-                                if location?.pinSectionId == item.id { Label(item.descriptor.name, systemImage: "checkmark") }
-                                else { Text(verbatim: item.descriptor.name) }
-                            }
-                        }
-                    } label: {
-                        LabeledContent("Section") {
-                            if let current = hub.board.pinSections.first(where: { $0.id == location?.pinSectionId }) {
-                                Text(verbatim: current.descriptor.name)
-                            } else { Text("Choose") }
-                        }
-                    }
-                    if location?.pinSectionId.isEmpty == false {
-                        Button("Unpin session") { perform { try await hub.organization.unpin(ref) } }
-                    }
-                }
-                TextField("New section name", text: $newSection)
-                    .accessibilityIdentifier("manage.newSection")
-                Button("Pin to new section") {
-                    perform { try await hub.organization.setPin(ref: ref, newSection: newSection.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                }
-                .disabled(newSection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("manage.pin")
-            }
-        }
-        Section {
-            if row.live && !row.offline && row.state != "restartRequired" { confirmButton(.shutdown) }
-            if BoardOrganization.canForceShutdown(row) { confirmButton(.force) }
-            if BoardOrganization.canDelete(row) { confirmButton(.deleteSession) }
         }
     }
 
@@ -200,9 +123,6 @@ struct BoardManagementSheet: View {
 
     private func confirm(_ action: Confirmation) async throws {
         switch (target, action) {
-        case (.session(let ref, _), .shutdown): try await hub.shutdown(ref)
-        case (.session(let ref, _), .force): try await hub.forceShutdown(ref)
-        case (.session(let ref, _), .deleteSession): await removed(try await hub.organization.deleteSession(ref))
         case (.project(let project), .deleteProject):
             let result = try await hub.organization.deleteProject(project)
             await removed(result.deleted)
@@ -217,9 +137,7 @@ struct BoardManagementSheet: View {
 
     private func removed(_ ids: [String]) async {
         await hub.forgetDeletedSessions(ids)
-        if let ref = app.router.selectedSession, ids.contains(where: { $0 == ref || "local:\($0)" == ref }) {
-            app.router.closeConversation()
-        }
+        app.router.closeConversation(ifDeleted: ids)
     }
 
     private func perform(_ action: @escaping () async throws -> Void) {

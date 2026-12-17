@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 
 	"primeradiant.com/evener/agent"
@@ -16,6 +17,72 @@ func (s *Server) AppNotificationsAfter(cursor uint64, threadID string) []appserv
 
 func (s *Server) AppSubscriberCount(threadID string) int {
 	return s.appServer.SubscriberCount(s.appNotificationTarget(threadID))
+}
+
+// appResyncNotificationLocked builds the thread resync that asks open panes to
+// re-read a thread after a hub-owned change. Caller holds s.mu.
+func (s *Server) appResyncNotificationLocked(threadID, ref string, history *threadHistory) pendingAppNotification {
+	resync := appwire.ThreadResyncParams{
+		ThreadID:       threadID,
+		Ref:            ref,
+		BootGeneration: s.appBootGeneration,
+	}
+	if history != nil {
+		resync.Epoch = history.Epoch()
+	}
+	return pendingAppNotification{
+		threadID: threadID,
+		ref:      ref,
+		method:   appwire.NotifyEvenerThreadResync,
+		params:   resync,
+	}
+}
+
+// AppResumeSeed is the persisted state a resumed root seeds into the
+// materialized envelope before it serves. Tasks carries the task-list
+// aggregate; TaskStoreOwnerSessionID with the epoch and revision name the
+// shared TaskStore incarnation whose later updates the event stream accepts.
+type AppResumeSeed struct {
+	HumanNote               string
+	AgentNote               string
+	URLs                    []appwire.SessionURL
+	Tasks                   *appwire.TaskAggregate
+	TaskStoreOwnerSessionID string
+	TaskPublicationEpoch    uint64
+	TaskPublicationRevision uint64
+}
+
+// SeedAppResumeState publishes the persisted whiteboards and installs the task
+// carrier and its publication cursor. It runs after ReplaceAppIdentity and
+// before the root serves, so the first read carries the saved state and later
+// task updates pass the publication fence. A resume is not a new turn, so it
+// publishes no synthetic conversation start.
+func (s *Server) SeedAppResumeState(seed AppResumeSeed) {
+	s.RecordAppEvent(events.New(events.NotesUpdatedData{HumanNote: seed.HumanNote, AgentNote: seed.AgentNote}))
+	if len(seed.URLs) > 0 {
+		urls := make([]events.SessionURLData, 0, len(seed.URLs))
+		for _, entry := range seed.URLs {
+			urls = append(urls, events.SessionURLData{
+				ID:      entry.ID,
+				URL:     entry.URL,
+				Label:   entry.Label,
+				AddedBy: entry.AddedBy,
+				AddedAt: entry.AddedAt,
+			})
+		}
+		s.RecordAppEvent(events.New(events.UrlsUpdatedData{URLs: urls}))
+	}
+	if seed.Tasks == nil || seed.TaskStoreOwnerSessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.acceptTaskStartPublicationLocked(seed.TaskStoreOwnerSessionID, seed.TaskPublicationEpoch, seed.TaskPublicationRevision) {
+		return
+	}
+	s.appEnvelope.TaskStoreOwnerSessionID = seed.TaskStoreOwnerSessionID
+	s.appEnvelope.Tasks = appwire.CloneTaskAggregate(seed.Tasks)
+	s.appEnvelope.taskCarrierGeneration++
 }
 
 func (s *Server) appNotificationTarget(threadID string) string {
@@ -35,6 +102,13 @@ func (s *Server) appNotificationTarget(threadID string) string {
 var insideAppProjectionCommitHook func()
 
 func (s *Server) RecordAppEvent(event events.SessionEvent) {
+	if event.Kind == events.EventNotesUpdated && s.acceptsSessionEvent(event.SessionID) {
+		// Notes updates can commit a pending human-note steering mutation into
+		// the queue projection. Refresh that facet before the commit installs
+		// the new note fields so the cached thread does not keep reporting
+		// stale PendingMutations.
+		s.refreshFacets(facetQueue)
+	}
 	s.mu.RLock()
 	beforeCommit := s.beforeAppProjectionCommit
 	s.mu.RUnlock()
@@ -85,20 +159,9 @@ func (s *Server) RecordAppEvent(event events.SessionEvent) {
 		if changed, ok := event.Data.(events.EnvironmentChangedData); ok && event.Kind == events.EventEnvironmentChanged {
 			s.appEnvelope.WorkingDir = changed.WorkingDir
 			s.appEnvelope.cwdCarrierGeneration++
-			resync := appwire.ThreadResyncParams{
-				ThreadID:       threadID,
-				Ref:            ref,
-				BootGeneration: s.appBootGeneration,
-			}
-			if history != nil {
-				resync.Epoch = history.Epoch()
-			}
-			pending = append(pending, pendingAppNotification{
-				threadID: threadID,
-				ref:      ref,
-				method:   appwire.NotifyEvenerThreadResync,
-				params:   resync,
-			})
+		}
+		if event.Kind == events.EventEnvironmentChanged || event.Kind == events.EventToolInventoryChanged {
+			pending = append(pending, s.appResyncNotificationLocked(threadID, ref, history))
 		}
 		for _, item := range projected {
 			// The root's running execution is published by SetProcessingTurn
@@ -163,6 +226,8 @@ func (s *Server) RecordAppEvent(event events.SessionEvent) {
 				// notesCarrierGeneration, mirroring goalCarrierGeneration).
 				// It fences the note fields only: the URL list has its own
 				// generation, so this commit cannot drop a newer sampled list.
+				// The queue facet was refreshed before this commit so a pending
+				// human-note mutation is visible alongside the note fields.
 				s.appEnvelope.HumanNote = params.HumanNote
 				s.appEnvelope.AgentNote = params.AgentNote
 				s.appEnvelope.notesCarrierGeneration++
@@ -181,7 +246,11 @@ func (s *Server) RecordAppEvent(event events.SessionEvent) {
 				pending = append(pending, pendingAppNotification{threadID: threadID, ref: ref, method: item.Method, params: item.Params})
 			}
 		}
-		if s.failureCountMovedLocked() && !pendingRootStatus(pending, threadID) {
+		// Only a published, still-running execution can announce an answer.
+		// A queued event from the previous turn can arrive before its start.
+		answered := s.processing && s.appActiveTurnID != "" && s.appPendingStableTurnID == "" && !s.appTurnEndStated &&
+			((s.appActiveAskPending && s.appEnvelope.PendingQuestion == nil) || (s.appActiveAwaitingAnswer && !s.appEnvelope.AwaitingAnswer))
+		if (answered || s.failureCountMovedLocked()) && !pendingRootStatus(pending, threadID) {
 			pending = append(pending, pendingAppNotification{
 				threadID: threadID,
 				ref:      ref,
@@ -190,15 +259,23 @@ func (s *Server) RecordAppEvent(event events.SessionEvent) {
 			})
 		}
 		s.mu.Unlock()
-		// The overlay's changes commit with the projector's, in the same
-		// order the session emitted the event.
 		if history != nil {
-			for _, change := range history.overlayEvent(event) {
-				pending = append(pending, pendingAppNotification{threadID: threadID, ref: ref, method: change.Method, params: change.Params})
-			}
+			pending = s.appendOverlayNotifications(pending, history, event, threadID, ref)
 		}
 		return s.recordAppNotifications(threadID, pending)
 	})
+}
+
+func (s *Server) appendOverlayNotifications(pending []pendingAppNotification, history *threadHistory, event events.SessionEvent, threadID, ref string) []pendingAppNotification {
+	for _, change := range history.overlayEvent(event) {
+		if change.AfterHistory != 0 && history.deferRoundEnd(change.AfterHistory, func() {
+			s.commitHistoryNotification(threadID, history.historyPublication, change.Method, stampAppNotificationTarget(change.Params, threadID, ref))
+		}) {
+			continue
+		}
+		pending = append(pending, pendingAppNotification{threadID: threadID, ref: ref, method: change.Method, params: change.Params})
+	}
+	return pending
 }
 
 // appDeferredTerminalParamsValid reports whether one terminal notification
@@ -294,9 +371,11 @@ func (s *Server) stampActiveTurnOnStatusChange(method string, params any) any {
 	}
 	status.ActiveTurnID = ""
 	if status.Status.Type == appwire.ThreadStatusActive {
-		s.mu.RLock()
+		s.mu.Lock()
 		status.ActiveTurnID = s.appActiveTurnID
-		s.mu.RUnlock()
+		s.appActiveAskPending = *status.AskPending
+		s.appActiveAwaitingAnswer = *status.AwaitingAnswer
+		s.mu.Unlock()
 	}
 	return status
 }
@@ -481,6 +560,14 @@ func (s *Server) RecordDescendantAppEvent(ownerThreadID string, event events.Ses
 		start, _ := event.Data.(events.SessionStartData)
 		pending := make([]pendingAppNotification, 0, len(projected))
 		pending = append(pending, s.activityChangeNotificationLocked(event)...)
+		if data, ok := event.Data.(events.ToolInventoryData); ok && event.Kind == events.EventToolInventoryChanged {
+			diagnostics := appwire.EvenerDiagnostics{}
+			if projection.thread.Evener.Diagnostics != nil {
+				diagnostics = *projection.thread.Evener.Diagnostics
+			}
+			diagnostics.Tools = slices.Clone(data.Tools)
+			projection.thread.Evener.Diagnostics = &diagnostics
+		}
 		for _, item := range projected {
 			switch params := item.Params.(type) {
 			case appwire.ThreadStartedParams:
@@ -564,20 +651,9 @@ func (s *Server) RecordDescendantAppEvent(ownerThreadID string, event events.Ses
 		}
 		if changed, ok := event.Data.(events.EnvironmentChangedData); ok && event.Kind == events.EventEnvironmentChanged {
 			projection.thread.CWD = changed.WorkingDir
-			resync := appwire.ThreadResyncParams{
-				ThreadID:       threadID,
-				Ref:            ref,
-				BootGeneration: s.appBootGeneration,
-			}
-			if history != nil {
-				resync.Epoch = history.Epoch()
-			}
-			pending = append(pending, pendingAppNotification{
-				threadID: threadID,
-				ref:      ref,
-				method:   appwire.NotifyEvenerThreadResync,
-				params:   resync,
-			})
+		}
+		if event.Kind == events.EventEnvironmentChanged || event.Kind == events.EventToolInventoryChanged {
+			pending = append(pending, s.appResyncNotificationLocked(threadID, ref, history))
 		}
 		for i := range pending {
 			if pending[i].ref == "" {
@@ -586,9 +662,7 @@ func (s *Server) RecordDescendantAppEvent(ownerThreadID string, event events.Ses
 		}
 		s.mu.Unlock()
 		if history != nil {
-			for _, change := range history.overlayEvent(event) {
-				pending = append(pending, pendingAppNotification{threadID: threadID, ref: ref, method: change.Method, params: change.Params})
-			}
+			pending = s.appendOverlayNotifications(pending, history, event, threadID, ref)
 			// A delegate whose session closed releases its history: the
 			// projection goroutine and the overlay's notices go with its
 			// runtime. It is detached here and closed after the commit, which

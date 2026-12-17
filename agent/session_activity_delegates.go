@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"sort"
+	"slices"
 	"time"
 
 	"primeradiant.com/evener/agent/activitybound"
@@ -13,14 +13,11 @@ import (
 )
 
 func insertSessionActivityKey(keys []sessionActivityKey, key sessionActivityKey) []sessionActivityKey {
-	at := sort.Search(len(keys), func(i int) bool { return !keys[i].before(key) })
-	if at < len(keys) && keys[at] == key {
+	at, found := slices.BinarySearchFunc(keys, key, sessionActivityKey.compare)
+	if found {
 		return keys
 	}
-	keys = append(keys, sessionActivityKey{})
-	copy(keys[at+1:], keys[at:])
-	keys[at] = key
-	return keys
+	return slices.Insert(keys, at, key)
 }
 func deriveSessionActivityDelegateKeys(state delegatestore.State) []sessionActivityKey {
 	keys := make([]sessionActivityKey, 0, len(state))
@@ -29,7 +26,7 @@ func deriveSessionActivityDelegateKeys(state delegatestore.State) []sessionActiv
 			keys = append(keys, sessionActivityCreationKey(row.CreatedAt, id))
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].before(keys[j]) })
+	slices.SortFunc(keys, sessionActivityKey.compare)
 	return keys
 }
 
@@ -143,11 +140,11 @@ func (read *sessionActivityRead) captureDelegateCandidates(ctx context.Context, 
 		}
 		walk.Ready = true
 	}
-	owners := read.owners()
 	state := read.state()
 	start := len(keys) - 1
 	if token.After.ID != "" {
-		start = sort.Search(len(keys), func(i int) bool { return !keys[i].before(token.After) }) - 1
+		at, _ := slices.BinarySearchFunc(keys, token.After, sessionActivityKey.compare)
+		start = at - 1
 	}
 	candidates := make([]sessionActivityDelegateCandidate, 0, params.Limit)
 	matched := 0
@@ -162,7 +159,7 @@ func (read *sessionActivityRead) captureDelegateCandidates(ctx context.Context, 
 			continue
 		}
 		row := state[key.ID]
-		if row == nil || !owners[sessionActivityDelegateOwner(state, row)] ||
+		if !read.ownsDelegate(state, row) ||
 			(controller != nil && controller.activityAdmissions[key.ID] > walk.Admission) ||
 			(controller == nil && read.index.delegateOffsets[key.ID] > walk.Cutoffs[read.rootID]) {
 			candidates = append(candidates, sessionActivityDelegateCandidate{key: key})
@@ -218,6 +215,22 @@ func (read *sessionActivityRead) captureDelegateCandidates(ctx context.Context, 
 		}
 	}
 	return candidates, start < 0, nil
+}
+
+// Created parentage is immutable, so a page only needs the ancestry of the
+// candidates it visits, even when the session has a long settled history.
+func (read *sessionActivityRead) ownsDelegate(state delegatestore.State, row *delegatestore.Aggregate) bool {
+	for remaining := len(state); row != nil && remaining > 0; remaining-- {
+		owner, parent := sessionActivityDelegateParent(state, row)
+		if owner == read.context.SessionID {
+			return true
+		}
+		if read.scope != appwire.SessionActivityScopeSubtree {
+			return false
+		}
+		row = parent
+	}
+	return false
 }
 
 // The compact projection reads only already-owned fields, without cloning the

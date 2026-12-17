@@ -59,6 +59,9 @@ export type Evidence =
 	// did not consume, and the call's own arguments when a note body would
 	// otherwise show nothing.
 	| { kind: "json"; label: "Arguments" | "Result" | "Additional arguments"; text: string }
+	// A run_code cell's JavaScript source or its final output, under its own
+	// heading so the two never read as one body.
+	| { kind: "code"; title: string; text: string; lines: number }
 	| { kind: "error"; text: string; exitCode?: number };
 
 /** A task in a task_list step's checklist, with the note the call added. */
@@ -161,7 +164,13 @@ function outputEvidence(label: string, detail: EvidenceSource["detail"]): Eviden
 		}
 		case "skill": {
 			const loaded = skillContext(text);
-			return loaded ? [{ kind: "markdown", title: loaded.name, markdown: loaded.instructions }] : rawOutput(text);
+			if (!loaded) return rawOutput(text);
+			const evidence: Evidence[] = [];
+			if (loaded.instructions !== "" || !loaded.notice) {
+				evidence.push({ kind: "markdown", title: loaded.name, markdown: loaded.instructions });
+			}
+			if (loaded.notice) evidence.push({ kind: "note", text: loaded.notice });
+			return evidence;
 		}
 		case "tasks": {
 			// No list, or one with no tasks in it: what the tool printed says more
@@ -209,7 +218,9 @@ function outputEvidence(label: string, detail: EvidenceSource["detail"]): Eviden
 			// and why a wait was ignored, as the web's
 			// DelegateSendBody shows the exchange. A call with no message and no
 			// reply (a malformed one) shows its JSON, as any other tool's does.
-			const message = str(parseArgs(detail.arguments), "message");
+			// Older transcripts carry the message under `message`; display only.
+			const args = parseArgs(detail.arguments);
+			const message = str(args, "content") ?? str(args, "message");
 			const earlier = detail.sendEarlierReplies ?? [];
 			if (!message && detail.sendReply === undefined && earlier.length === 0) return jsonEvidence(detail, text);
 			const evidence: Evidence[] = [];
@@ -224,6 +235,28 @@ function outputEvidence(label: string, detail: EvidenceSource["detail"]): Eviden
 				evidence.push({ kind: "markdown", title: "Reply", markdown: detail.sendReply });
 			if (detail.sendWaitIgnored !== undefined)
 				evidence.push({ kind: "note", text: `Wait ignored: ${detail.sendWaitIgnored}` });
+			return evidence;
+		}
+		case "code": {
+			// The cell's source, what its nested work did in one line, and its
+			// final output. An item from before code-call evidence existed still
+			// shows its source and output.
+			const source = str(parseArgs(detail.arguments), "code");
+			const evidence: Evidence[] = [];
+			if (source)
+				evidence.push({
+					kind: "code",
+					title: "Source",
+					text: source,
+					lines: lineCount(source),
+				});
+			// The projection bounds arguments, so a big cell's JSON no longer
+			// parses. Show the retained prefix as raw arguments, as the generic
+			// tool body does, rather than dropping the source entirely.
+			else if (detail.arguments?.trim()) evidence.push(...jsonEvidence(detail, ""));
+			const counts = detail.words?.detail;
+			if (counts !== undefined) evidence.push({ kind: "note", text: counts });
+			if (text) evidence.push({ kind: "code", title: "Output", text, lines: lineCount(text) });
 			return evidence;
 		}
 		case "mcp":
@@ -299,8 +332,7 @@ function memoryEvidence(label: string, detail: ActivityDetail): Evidence[] {
 	switch (label) {
 		case "memory_write": {
 			const args = parseArgs(detail.arguments);
-			// Only the current argument shape renders; a fallback for the older
-			// `content` argument is a compatibility decision that needs Jesse's approval.
+			// Older transcripts carry the page under `body`; display only.
 			const page = memoryWritePage(args);
 			if (!page) return jsonEvidence(detail, text);
 			return [{ kind: "markdown", title: memoryFileTarget(args) ?? "Memory page", markdown: page }];

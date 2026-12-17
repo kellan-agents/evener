@@ -38,6 +38,8 @@ struct DemoTool {
     var exitCode: Int?
     /// Set when the call fails; the item then carries `error` and no output.
     var error: String?
+    /// The tool name a hub echoes as the call's target in its outline.
+    var summaryTarget: String?
     /// A sandbox denial the person must approve before the call runs.
     var escalation: DemoEscalation?
     /// The question an `ask_user` call posts.
@@ -109,8 +111,9 @@ struct DemoPlayback {
     var beats: [(delay: Duration, beat: DemoBeat)]
     var index = 0
     var nextDue: Duration
-    /// Waiting on the person to resolve an escalation.
-    var blocked = false
+    /// The approval raised by the playing tool, distinct from other pending requests.
+    var blockingApproval: (id: String, toolIndex: Int, denied: Bool)?
+    var blocked: Bool { blockingApproval != nil }
     var round: DemoLiveRound?
 
     init(_ script: DemoTurnScript, clientMutationId: String = "", startingAt start: Duration) {
@@ -183,5 +186,4 @@ struct DemoLiveRound {
     var proseKey: String?
     var toolKeys: [String] = []
     var toolOutput: [String] = []
-    var denied: Set<Int> = []
 }

@@ -20,8 +20,17 @@ import type {
 } from "@evener/appwire-client";
 import {
   copyItemTextPresence,
+  htmlDisplayID,
   itemIsIdentityOnly,
+  liveCodeCallRaw,
   markItemIdentityOnly,
+  memoryFileTarget,
+  parseArgs,
+  shellCommand,
+  skillDocPath,
+  skillName,
+  taskMutationSummary,
+  toolFamily,
   wireItemToModel,
 } from "@evener/appwire-client";
 import type { EntryWriteAdmission } from "./entryWriteAdmission";
@@ -48,6 +57,8 @@ const COMMAND_RAW_LIMIT = 2 << 10;
 const REASONING_INLINE_LIMIT = 512;
 const FIRST_LINE_LIMIT = 256;
 const THOUGHT_PREVIEW_LIMIT = 120;
+const SUMMARY_TARGET_LIMIT = 120;
+const TASK_SUMMARY_LIMIT = 160;
 // The classifier fields a stripped systemMessage raw must keep so clients can
 // still tell what kind of event it was.
 const ESSENTIAL_RAW_FIELDS = ["warning", "compaction", "pluginLoaded", "approvalDecision", "roundTimings"] as const;
@@ -79,6 +90,7 @@ interface PendingBodyRequest {
 interface ResidentBody {
   item: ItemModel;
   bytes: number;
+  layers?: WeakMap<ItemModel, ItemModel>;
 }
 
 export interface BodyHydratorOptions {
@@ -239,11 +251,11 @@ function outlineDelegate(output: string | undefined): ThreadItemOutlineMeta["del
 }
 
 /**
- * Applies the wire's outline-stripping thresholds to one full live item.
+ * Applies the wire's display thresholds or omits tool payloads for storage.
  * The result is a shallow copy; nested values are replaced rather than
  * mutated, so a caller can keep rendering the full item.
  */
-export function normalizeItemToOutline(item: ItemModel): ItemModel {
+export function normalizeItemToOutline(item: ItemModel, toolDetail: "inline" | "on-demand" = "inline"): ItemModel {
   // The clone must keep the omitted-text and identity-only markers: without
   // them a bodyless background item would read as an authoritative empty
   // settle and block the page that later brings its text. The markers are
@@ -299,6 +311,7 @@ export function normalizeItemToOutline(item: ItemModel): ItemModel {
       break;
     }
     case "commandExecution": {
+      const display = htmlDisplayID(item);
       const argsBytes = byteLength(item.argumentsJSON ?? "");
       const outputBytes = byteLength(item.output ?? "");
       const rawBytes = jsonByteLength(item.raw);
@@ -307,24 +320,58 @@ export function normalizeItemToOutline(item: ItemModel): ItemModel {
         const promoted = legacyExitCode(item.output);
         if (promoted !== undefined) outline.exitCode = promoted;
       }
+      // The task summary reads the request and the task rows; earn it in the
+      // pass that strips either input from a complete body, unless a slim row
+      // already earned one. A row already marked body-omitted is missing part
+      // of that body, so its remaining input cannot re-derive the summary.
+      const taskSummarySource =
+        item.toolName === "task_list" &&
+        item.bodyOmitted !== true &&
+        (argsBytes > (toolDetail === "on-demand" ? 0 : argsLimit) ||
+          rawBytes > (toolDetail === "on-demand" ? 0 : COMMAND_RAW_LIMIT)) &&
+        (meta.summaryDetail === undefined || (argsBytes > 0 && item.raw !== undefined));
+      if (taskSummarySource) {
+        meta.summaryDetail = truncateUTF8(taskMutationSummary(item, "statusless"), TASK_SUMMARY_LIMIT);
+        metaChanged = true;
+      }
       let stripped = false;
-      if (argsBytes > argsLimit) {
+      if (argsBytes > (toolDetail === "on-demand" ? 0 : argsLimit)) {
+        // A legacy outline's tool-name fallback is not the value the row names.
+        const targetMissing = !meta.summaryTarget;
+        const placeholderTarget = meta.summaryTarget === item.toolName;
+        if (targetMissing && toolFamily(item.toolName ?? "") === "shell") {
+          const line = shellCommand(parseArgs(item.argumentsJSON)).split("\n", 1)[0] ?? "";
+          meta.summaryTarget = truncateUTF8(line.trim(), SUMMARY_TARGET_LIMIT);
+          metaChanged = true;
+        } else if ((targetMissing || placeholderTarget) && item.toolName === "use_skill") {
+          const name = skillName(item);
+          const doc = skillDocPath(item);
+          if (name !== "") meta.summaryTarget = truncateUTF8(name, SUMMARY_TARGET_LIMIT);
+          if (doc !== "") meta.summaryDetail = truncateUTF8(doc, SUMMARY_TARGET_LIMIT);
+          if (name !== "" || doc !== "") metaChanged = true;
+        } else if ((targetMissing || placeholderTarget) && item.toolName === "memory_read") {
+          const target = memoryFileTarget(parseArgs(item.argumentsJSON));
+          if (target !== undefined) {
+            meta.summaryTarget = truncateUTF8(target, SUMMARY_TARGET_LIMIT);
+            metaChanged = true;
+          }
+        }
         outline.argumentsJSON = "";
         stripped = true;
       }
-      if (outputBytes > COMMAND_OUTPUT_LIMIT) {
+      if (outputBytes > (toolDetail === "on-demand" ? 0 : COMMAND_OUTPUT_LIMIT)) {
         outline.output = "";
         stripped = true;
       }
-      if (rawBytes > COMMAND_RAW_LIMIT) {
-        outline.raw = undefined;
+      if (rawBytes > (toolDetail === "on-demand" && !display ? 0 : COMMAND_RAW_LIMIT)) {
+        outline.raw = display ? { version: 1, display_id: display } : undefined;
         stripped = true;
       }
       // A pruned skeleton reaches this function with its body already gone;
       // re-normalizing it must not turn that absence into an authoritative
       // inline body.
       outline.bodyOmitted = stripped || item.bodyOmitted === true;
-      if (stripped) outline.bodyBytes = Math.max(argsBytes, outputBytes, rawBytes);
+      if (stripped) outline.bodyBytes = Math.max(item.bodyBytes ?? 0, argsBytes, outputBytes, rawBytes);
       outline.argumentsJSON = outline.argumentsJSON ?? "";
       // The hub owns outlineMeta. Only a live row that has not been through
       // the Go stripper needs the delegate fallback from its own output.
@@ -366,7 +413,8 @@ const SCAFFOLD_EVENT_KINDS = new Set([
 
 /** Layers a full body over its outline item without mutating either. The
  * outline's identity and position stay authoritative; a running tool overlay
- * keeps its live output, status, and images instead of the recorded snapshot. */
+ * keeps its live output, status, images, and a running code cell's live phase
+ * raw instead of the recorded snapshot. */
 export function layerBodyOverOutline(item: ItemModel, body: ItemModel): ItemModel {
   const layered: ItemModel = {
     ...body,
@@ -383,6 +431,8 @@ export function layerBodyOverOutline(item: ItemModel, body: ItemModel): ItemMode
   // fields instead of reverting them to the recorded snapshot.
   if (item.overlayKey !== undefined) {
     layered.overlayKey = item.overlayKey;
+    const liveRaw = liveCodeCallRaw({ toolName: item.toolName ?? body.toolName, raw: item.raw });
+    if (liveRaw !== undefined) layered.raw = liveRaw;
     if (item.output !== undefined) layered.output = item.output;
     if (item.status !== undefined) layered.status = item.status;
     if (item.outputImages !== undefined) layered.outputImages = item.outputImages;
@@ -392,27 +442,24 @@ export function layerBodyOverOutline(item: ItemModel, body: ItemModel): ItemMode
 
 /** Layers a resident body over an outline item without mutating either. */
 export function layerHydratedItem(item: ItemModel, hydrator: BodyHydrator | undefined): ItemModel {
-  const body = hydrator?.bodyFor(item);
-  if (body === undefined) return item;
-  return layerBodyOverOutline(item, body);
+  return hydrator?.layerItem(item) ?? item;
 }
 
 /** Layers resident bodies over a whole turn list, preserving untouched turns. */
 export function layerHydratedTurns(turns: readonly TurnModel[], hydrator: BodyHydrator | undefined): TurnModel[] {
-  if (hydrator === undefined) return turns as TurnModel[];
-  let changed = false;
-  const next = turns.map((turn) => {
-    let itemsChanged = false;
-    const items = turn.items.map((item) => {
-      const layered = layerHydratedItem(item, hydrator);
-      if (layered !== item) itemsChanged = true;
-      return layered;
-    });
-    if (!itemsChanged) return turn;
-    changed = true;
-    return { ...turn, items };
+  return hydrator?.layerTurns(turns) ?? (turns as TurnModel[]);
+}
+
+function layerRows<T>(rows: readonly T[], layer: (row: T) => T): T[] {
+  let next: T[] | undefined;
+  rows.forEach((row, index) => {
+    const layered = layer(row);
+    if (layered !== row) {
+      next ??= rows.slice();
+      next[index] = layered;
+    }
   });
-  return changed ? next : (turns as TurnModel[]);
+  return next ?? (rows as T[]);
 }
 
 /**
@@ -438,8 +485,16 @@ export class BodyHydrator {
   readonly #storageStallMs: number;
   readonly #now: () => number;
   readonly #bodies = new Map<string, ResidentBody>();
+  // Immutable turns and lists survive streaming deltas. An admission or
+  // eviction can change their contents even before a batch notifies readers.
+  #view?: {
+    lists: WeakMap<readonly TurnModel[], TurnModel[]>;
+    turns: WeakMap<TurnModel, TurnModel>;
+  };
+  readonly #bodyBytes = new WeakMap<ItemModel, number>();
   readonly #pending = new Map<string, PendingBodyRequest>();
   readonly #pins = new Map<BodyPinCategory, Set<string>>();
+  readonly #offered = new WeakSet<ItemModel>();
   readonly #listeners = new Set<() => void>();
   // While a Find typing landing owns the view, every automatic body read stays
   // local. Only an explicit step, gesture, or Find close releases them. See
@@ -489,15 +544,51 @@ export class BodyHydrator {
 
   /** A resident body for this item, or undefined when it must be fetched. */
   bodyFor(item: Pick<ItemModel, "transcriptKey" | "version">): ItemModel | undefined {
-    const transcriptKey = item.transcriptKey;
+    return this.#resident(item.transcriptKey, item.version, true)?.item;
+  }
+
+  #resident(transcriptKey: string | undefined, version: number | undefined, touch: boolean): ResidentBody | undefined {
     if (transcriptKey === undefined) return undefined;
     const resident = this.#bodies.get(transcriptKey);
-    if (resident === undefined) return undefined;
-    if ((resident.item.version ?? 0) < (item.version ?? 0)) return undefined;
-    // Map insertion order is the LRU order.
-    this.#bodies.delete(transcriptKey);
-    this.#bodies.set(transcriptKey, resident);
-    return resident.item;
+    if (resident === undefined || (resident.item.version ?? 0) < (version ?? 0)) return undefined;
+    if (touch) {
+      // Map insertion order is the LRU order.
+      this.#bodies.delete(transcriptKey);
+      this.#bodies.set(transcriptKey, resident);
+    }
+    return resident;
+  }
+
+  layerItem(item: ItemModel, touch = true): ItemModel {
+    const resident = this.#resident(item.transcriptKey, item.version, touch);
+    if (!resident) return item;
+    resident.layers ??= new WeakMap();
+    const layers = resident.layers;
+    const cached = layers.get(item);
+    if (cached) return cached;
+    const layered = layerBodyOverOutline(item, resident.item);
+    layers.set(item, layered);
+    // A mounted row can receive the already layered item from the transcript.
+    layers.set(layered, layered);
+    return layered;
+  }
+
+  layerTurns(turns: readonly TurnModel[]): TurnModel[] {
+    if (this.#bodies.size === 0) return turns as TurnModel[];
+    this.#view ??= { lists: new WeakMap(), turns: new WeakMap() };
+    const view = this.#view;
+    const cached = view.lists.get(turns);
+    if (cached) return cached;
+    const next = layerRows(turns, (turn) => {
+      const held = view.turns.get(turn);
+      if (held) return held;
+      const items = layerRows(turn.items, (item) => this.layerItem(item, false));
+      const layered = items === turn.items ? turn : { ...turn, items };
+      view.turns.set(turn, layered);
+      return layered;
+    });
+    view.lists.set(turns, next);
+    return next;
   }
 
   pin(category: BodyPinCategory, transcriptKey: string): void {
@@ -555,7 +646,9 @@ export class BodyHydrator {
         if ((request.version ?? 0) > (existing.version ?? 0)) existing.version = request.version;
         continue;
       }
-      if (this.#residentCovers(request.transcriptKey, request.version)) continue;
+      const resident = priority === "disclosure" ? this.bodyFor(request) : undefined;
+      if (resident !== undefined) this.offerToCache([resident]);
+      if (this.residentCovers(request.transcriptKey, request.version)) continue;
       this.#pending.set(key, {
         position: request.position,
         transcriptKey: request.transcriptKey,
@@ -626,7 +719,7 @@ export class BodyHydrator {
   /** Writes scanned bodies to the shared cache without adopting them, so a
    * caller does not build its own encoding, fence, and write-admission path. */
   offerToCache(items: readonly ItemModel[]): void {
-    this.#persist(items);
+    this.#persist(items.filter((item) => !this.#offered.has(item)));
   }
 
   /** Reclaims resident bodies not pinned by an active write or disclosure. */
@@ -638,7 +731,10 @@ export class BodyHydrator {
       this.#bodies.delete(key);
       changed = true;
     }
-    if (changed) this.#notify();
+    if (changed) {
+      this.#view = undefined;
+      this.#notify();
+    }
   }
 
   close(): void {
@@ -652,14 +748,14 @@ export class BodyHydrator {
     }
     this.#pending.clear();
     this.#bodies.clear();
+    this.#view = undefined;
     this.#bytes = 0;
     this.#listeners.clear();
   }
 
-  #residentCovers(transcriptKey: string | undefined, version: number | undefined): boolean {
-    if (transcriptKey === undefined) return false;
-    const resident = this.#bodies.get(transcriptKey);
-    return resident !== undefined && (resident.item.version ?? 0) >= (version ?? 0);
+  /** Checks coverage without counting an unchanged history row as a reader access. */
+  residentCovers(transcriptKey: string | undefined, version: number | undefined): boolean {
+    return this.#resident(transcriptKey, version, false) !== undefined;
   }
 
   #dropQueuedOverscan(): void {
@@ -720,6 +816,7 @@ export class BodyHydrator {
             if (cached === undefined) continue;
             if ((cached.item.version ?? 0) < (pending.version ?? 0)) continue;
             if (this.#admit(cached.item)) residentChanged.add(cached.item);
+            this.#offered.add(cached.item);
             resolved.add(positionKey(pending.position));
             this.#resolve(pending, cached.item);
           }
@@ -811,12 +908,17 @@ export class BodyHydrator {
     if (transcriptKey === undefined) return false;
     const existing = this.#bodies.get(transcriptKey);
     if (existing !== undefined && (existing.item.version ?? 0) > (item.version ?? 0)) return false;
-    const bytes = byteLength(JSON.stringify(item));
+    let bytes = this.#bodyBytes.get(item);
+    if (bytes === undefined) {
+      bytes = byteLength(JSON.stringify(item));
+      this.#bodyBytes.set(item, bytes);
+    }
     if (existing !== undefined) {
       this.#bytes -= existing.bytes;
       this.#bodies.delete(transcriptKey);
     }
     this.#bodies.set(transcriptKey, { item, bytes });
+    this.#view = undefined;
     this.#bytes += bytes;
     this.#enforceCaps();
     return true;
@@ -850,6 +952,7 @@ export class BodyHydrator {
     const persistable = items.filter((item) => item.transcriptKey !== undefined && item.ephemeralFlush !== true);
     if (persistable.length === 0) return;
     for (const item of persistable) {
+      this.#offered.add(item);
       if (item.transcriptKey !== undefined) this.pin("liveWrite", item.transcriptKey);
     }
     void this.#writeBodies(persistable);

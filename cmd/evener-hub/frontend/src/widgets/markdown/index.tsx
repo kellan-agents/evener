@@ -30,17 +30,43 @@ export interface MarkdownProps {
    * showing literal marker source. Settled renders must NOT pass this - a
    * genuinely unterminated final source stays honestly literal. */
   live?: boolean;
+  /** Render a single newline inside a paragraph as a line break. Off by
+   * default; user-authored message bubbles opt in while rendered markdown
+   * elsewhere keeps CommonMark/GFM rules. */
+  breaks?: boolean;
 }
 
 const CLASS = {
   root: requireClass(styles.root, "markdown.module.css", "root"),
   inlineCode: requireClass(styles.inlineCode, "markdown.module.css", "inlineCode"),
   bubble: requireClass(styles.markdownBubble, "markdown.module.css", "markdownBubble"),
-  bubbleCompact: requireClass(styles.markdownBubbleCompact, "markdown.module.css", "markdownBubbleCompact"),
   tableWrap: requireClass(styles.tableWrap, "markdown.module.css", "tableWrap"),
   tableReflow: requireClass(styles.tableReflow, "markdown.module.css", "tableReflow"),
   cellValue: requireClass(styles.cellValue, "markdown.module.css", "cellValue"),
+  streamHead: requireClass(styles.streamHead, "markdown.module.css", "streamHead"),
+  streamTail: requireClass(styles.streamTail, "markdown.module.css", "streamTail"),
 };
+
+// The windowed live path parses the settled head and the bounded tail
+// separately (splitLiveWindow, segments.ts). They render into sibling
+// containers so a delta that leaves the head unchanged leaves the head's
+// sanitized HTML string unchanged too: React skips the innerHTML assignment
+// and the browser keeps the head's existing DOM nodes instead of reparsing
+// the whole message. markdown.module.css restores the margins the wrappers
+// would otherwise reset through :first-child/:last-child.
+type WindowedHtml = { kind: "single"; html: string } | { kind: "split"; headHtml: string; tailHtml: string };
+
+// One container of the windowed live render. The memo on the sanitized html
+// string is load-bearing, not an optimization of the parse: React's prop diff
+// compares the dangerouslySetInnerHTML object, which is fresh every render, so
+// an inline element reassigns innerHTML (and the browser reparses the settled
+// head) even when the string is unchanged. A memoized child receives the
+// string itself and bails out when it is equal, leaving the head's DOM nodes
+// mounted.
+const WindowedPart = memo(function WindowedPart({ className, html }: { className: string; html: string }) {
+  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify, see Markdown
+  return <div className={className} dangerouslySetInnerHTML={{ __html: html }} />;
+});
 
 // Tables with at least this many columns reflow to list-style key-value records
 // inside narrow containers (<= 559px), where equal fixed columns would crush
@@ -286,7 +312,7 @@ const MarkdownSlice = memo(function MarkdownSlice({
  * source is treated as a truncated stream and its open constructs are
  * closed before parsing (see streaming.ts).
  */
-export function Markdown({ source, live = false, ref }: MarkdownProps) {
+export function Markdown({ source, live = false, breaks = false, ref }: MarkdownProps) {
   // Branch to the segmented path only when the source may carry a mermaid
   // fence; every other message takes the single-root path byte-identically.
   const segmented = messageMayContainMermaid(source);
@@ -305,16 +331,19 @@ export function Markdown({ source, live = false, ref }: MarkdownProps) {
   // Backs the head-side gate verdicts splitLiveWindow caches: keyed on the
   // head's own exact text, never stale, misses evaluate once.
   const headGateCacheRef = useRef<HeadGateVerdict | null>(null);
-  const html = useMemo(() => {
-    if (segmented) return "";
+  const rendered = useMemo<WindowedHtml>(() => {
+    if (segmented) return { kind: "single", html: "" };
     if (!live || source.length <= LIVE_WINDOWED_MIN_LENGTH) {
-      const rawHtml = md.parse(live ? closeOpenMarkdown(source) : source, { async: false });
-      return DOMPurify.sanitize(rawHtml, SANITIZE_CONFIG);
+      const rawHtml = md.parse(
+        live ? closeOpenMarkdown(source) : source,
+        live ? { async: false } : { async: false, breaks },
+      );
+      return { kind: "single", html: DOMPurify.sanitize(rawHtml, SANITIZE_CONFIG) };
     }
     const split = splitLiveWindow(source, headGateCacheRef);
     if (split === null) {
       const rawHtml = md.parse(closeOpenMarkdown(source), { async: false });
-      return DOMPurify.sanitize(rawHtml, SANITIZE_CONFIG);
+      return { kind: "single", html: DOMPurify.sanitize(rawHtml, SANITIZE_CONFIG) };
     }
     const cached = headCacheRef.current;
     const headHtml =
@@ -325,8 +354,8 @@ export function Markdown({ source, live = false, ref }: MarkdownProps) {
       headCacheRef.current = { headSource: split.head, headHtml };
     }
     const tailHtml = DOMPurify.sanitize(md.parse(split.closedTail, { async: false }), SANITIZE_CONFIG);
-    return headHtml + tailHtml;
-  }, [source, live, segmented]);
+    return { kind: "split", headHtml, tailHtml };
+  }, [source, live, segmented, breaks]);
 
   // Segmented path (a mermaid fence is present). Live mode caches the segmentation
   // of the frozen head (the source through the last CLOSED mermaid fence, keyed on
@@ -344,9 +373,9 @@ export function Markdown({ source, live = false, ref }: MarkdownProps) {
       segmented
         ? live
           ? splitLiveMarkdownSegments(source, liveSegmentCacheRef)
-          : splitMarkdownSegments(source, null)
+          : splitMarkdownSegments(source, null, breaks)
         : null,
-    [source, live, segmented],
+    [source, live, segmented, breaks],
   );
 
   // Reviewed: this is the narrow, legitimate case for dangerouslySetInnerHTML
@@ -360,8 +389,16 @@ export function Markdown({ source, live = false, ref }: MarkdownProps) {
   // exactly one entry, `file`, and refuses everything else it refused
   // before. See this file's own comments above for the rest.
   if (!segmented) {
+    if (rendered.kind === "split") {
+      return (
+        <div ref={ref} className={CLASS.root} data-stream-split="">
+          <WindowedPart className={CLASS.streamHead} html={rendered.headHtml} />
+          <WindowedPart className={CLASS.streamTail} html={rendered.tailHtml} />
+        </div>
+      );
+    }
     // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized via DOMPurify + escaped renderer overrides, see above
-    return <div ref={ref} className={CLASS.root} dangerouslySetInnerHTML={{ __html: html }} />;
+    return <div ref={ref} className={CLASS.root} dangerouslySetInnerHTML={{ __html: rendered.html }} />;
   }
 
   // Keys combine a sequence position with content-derived values, so a
@@ -386,20 +423,9 @@ export function Markdown({ source, live = false, ref }: MarkdownProps) {
   );
 }
 
-export function MarkdownBubble({
-  source,
-  density = "default",
-  dataTestId,
-}: {
-  source: string;
-  density?: "default" | "compact";
-  dataTestId?: string;
-}) {
+export function MarkdownBubble({ source, dataTestId }: { source: string; dataTestId?: string }) {
   return (
-    <div
-      className={`${CLASS.bubble}${density === "compact" ? ` ${CLASS.bubbleCompact}` : ""}`}
-      data-testid={dataTestId}
-    >
+    <div className={CLASS.bubble} data-testid={dataTestId}>
       <Markdown source={source} />
     </div>
   );

@@ -9,8 +9,8 @@ phone Board draws its
 and its `Quiet` and `May be stuck` lines from it. On a hub that tracks seen
 marks, the web reads it for an open, visible session pane whose row carries a
 `seen_through` mark, supplying the session's `lastMovedAt` to that mark. The
-web rail's title card also reads it while open on a working session, to word
-that row's status.
+web rail's title card reads it while open on a working session, and each
+working Live row reads its own entry to word its status second line.
 
 This is not [session activity](session-activity.md), the scoped
 `evener/thread/*` delegate, job and watch reads. It carries no resource rows
@@ -100,13 +100,19 @@ newest minute instead of ticking toward a false `stuck`. A method-not-found
 answer means the hub predates the read: polling stops for good and the existing
 fallback stays.
 
-On the web, the rail's title card reads one session's entry while the card is
-open. It asks with `refs: [ref]` immediately on open, then every ten seconds
-while the tab is visible; the timer pauses while the tab is hidden, and the
-next visible moment reads at once. A read older than two poll intervals is
-treated as no read, and the card withholds its read while the connection is not
-ready or after the row stops working, so a resumed card asks afresh. A
-method-not-found answer stops the poll for good. The working status names
+On the web, working Live rows and open title cards share a sample per ref.
+The visible rail asks on first demand and every ten seconds, grouping refs
+by source in batches of up to 500. It skips pending refs and never asks with
+an empty filter, which would read every session. A missing entry falls back
+to the row's own facts. A failed or hung read cannot keep a sample on screen
+past twenty seconds.
+
+The rail drops a sample when its last reader leaves. It stops sampling when
+hidden, disconnected or out of readers. This includes the mounted rail that
+slides offscreen to make room for Overview. Returning or reconnecting starts
+a fresh read. A method-not-found answer stops polling for that connection.
+Seen marks take their own sample after the pane becomes visible.
+The working status names
 running subagents first, then `Quiet` or `May be stuck`, then `latestIntent`,
 then the running job's own intent, then its command, then the state word. The
 [rail activity hook](../../cmd/evener-hub/frontend/src/shell/rail/railActivity.ts)
@@ -146,8 +152,8 @@ fallbacks belong to [session activity](session-activity.md).
   validation and the shared `Quiet` / `May be stuck` thresholds.
 - [Phone poll](../../mobile-native/src/board/activityPoll.ts) and
   [meter geometry](../../mobile-native/src/board/pulse.ts).
-- [Web rail card](../../cmd/evener-hub/frontend/src/shell/rail/railActivity.ts):
-  the open card's one-ref poll and working-status precedence.
+- [Web rail](../../cmd/evener-hub/frontend/src/shell/rail/railActivity.ts):
+  shared samples for working rows and cards, and working-status precedence.
 - [Native design](../../mobile-native/DESIGN.md#state-marks-and-the-pulse-meter):
   the Board's presentation.
 - [Web seen mark](../../cmd/evener-hub/frontend/src/panes/session/markSeen.ts).

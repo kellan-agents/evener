@@ -107,15 +107,16 @@ empty the Board says so in one quiet line.
 
 ### Conversation
 
-**Header.** Title, and under it one state line ("Working · 2 agents · 3m").
-Toolbar: Session details (ⓘ), Find, and a menu (rename, model and effort, fork, compact,
-archive, shut down). On Duo the system moves these into its
-vertical bar.
+**Header.** Scrolling toward earlier messages hides the session title and its
+metadata. A short scroll toward newer messages brings them back. The toolbar
+stays in reach: Session details, Find, and Session settings. On Duo the system
+moves these controls into its vertical bar.
 
 **Transcript.** Agent prose is set in New York (the system serif) at a
 reading size with generous leading, full width, no bubble. The person's
-messages are accent-filled bubbles at the leading edge of the reading column.
-Time markers, notes, notices, and tool and agent rows share that edge.
+delivered and pending messages are accent-filled or outlined bubbles at the
+trailing edge of the reading column. Time markers, notes, notices, and tool
+and agent rows keep the leading edge.
 
 - Thinking folds to "Thought · 12s".
 - A run of tool calls folds to one line per call: glyph, the agent's stated
@@ -123,7 +124,11 @@ Time markers, notes, notices, and tool and agent rows share that edge.
   its output, the file, the search results.
 - System notices are small captions. Warnings are amber chips.
 - A failed turn ends in a cap with Retry.
-- Delegate reports and job outcomes are cards.
+- What a delegate, a job or a watch delivered is a row at the same edge, with
+  no box: a title line (who reported and how it went) that opens the agent,
+  the log or the watch, and a line or two of what it said. A report with
+  concerns gets a few lines more. Any second destination is one button at
+  the end of the title line.
 
 There is no detail-level setting. Machinery is folded and opens in place.
 
@@ -135,12 +140,27 @@ shows a caret and nothing else animates.
 **Above the composer**, in this order when present: the liveness line at the
 live end, when the reader is outside Find and there is no pending decision
 ("Working · reading files", "Quiet for 40s", "Waiting on 2 agents"), queued
-messages (Edit, Remove, Steer now), the approval dock (Allow, Deny), and the
+messages (Edit, Remove, Steer now), and the
 question dock (one question at a time, options as buttons, multi-select where
 allowed, "Something else…" for free text, then Send answers).
 
-**Composer.** A glass capsule that grows with the text. Leading "+" menu:
-Photo Library, Camera, Files, Paste. Trailing action:
+**Sandbox approvals.** Show the current request inline at the live end of the
+transcript. Keep the full target, permission scope, Allow once and Deny
+together. Hide the composer while any approval is pending and keep its draft.
+The approval also takes the place of Stop and Needs you, so with no messages
+waiting the card ends the screen: stopping the turn is Deny, then Stop. While
+the hub is out of reach, or the hub reports the session's own host away,
+Deny cannot be sent, so Stop stays under the card.
+Reading with Find or in located history keeps Stop too, and so does a fold
+across the conversation: the dock owns the half below it, so Stop costs the
+transcript nothing there.
+
+**Composer.** A glass capsule that grows with the text. At rest the draft sits
+between Attach and the trailing action; when active, the draft takes the full
+capsule width and Attach, the context/model/effort indicators, and the trailing
+action share the bottom row. The "+" menu offers attachments and Paste;
+typing `/` or `@` in the draft opens command or file completions. The trailing
+action depends on the draft and session:
 
 - Idle: Send.
 - Working, empty draft: Stop, armed 500 ms after it appears.
@@ -149,9 +169,13 @@ Photo Library, Camera, Files, Paste. Trailing action:
 
 The draft, including attachments, is saved per session as the person types.
 
-**After resolving something**, a "Next: <session>" button appears when
-another session needs the person. It is the same triage loop as the Board,
-without going back.
+**Needs you** floats over the content on the waiting or refused pill's
+line above the composer: tapping goes to the next session that needs the
+person, holding lists every session that does, and it is absent when
+nothing does or while this conversation asks its own question or waits on
+its own approval. Beside a
+system vertical rail, as on the Duo cover and open poses, it lives in the
+rail. It is the same triage loop as the Board, without going back.
 
 ### Session details
 

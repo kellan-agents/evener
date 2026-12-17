@@ -15,6 +15,7 @@ extension DemoScenario {
             world.addRecentWork()
             world.addRetryBudgetSession(live: true)
             world.addStreamingExportsSession(live: true)
+            world.addColdStartProfiling()
             world.addCachePolicyQuestion()
             world.addBillingClientApproval()
             world.addSchedulerFailure()
@@ -23,12 +24,13 @@ extension DemoScenario {
             world.addRecentWork()
             world.addRetryBudgetSession(live: true)
             world.addStreamingExportsSession(live: true)
+            world.addColdStartProfiling()
             world.addRollupBackfillSession()
             world.addReferenceDocsSession()
             world.addCachePolicyQuestion()
             world.addRateLimitQuestion()
             world.addBillingClientApproval()
-            world.addToolInstallApproval()
+            world.addSnapshotFileApproval()
             world.addSchedulerFailure()
             world.addLinkCheckFailure()
             world.addSmokeTestRun()
@@ -37,6 +39,41 @@ extension DemoScenario {
             world.addRecentWork()
             world.addRetryBudgetSession(live: false)
             world.addStreamingExportsSession(live: false)
+        case .pagedActivity:
+            DemoScenario.idle.build(in: world)
+            world.delegatePageSize = 1
+        case .transcriptRows:
+            DemoScenario.idle.build(in: world)
+            world.addTranscriptRowsSession()
+        case .approvalTesting:
+            DemoScenario.standard.build(in: world)
+            let working = DemoSessionAlias.working.identity
+            world.sessions[DemoWorld.sessionID(title: working.title, in: working.project)]?.playback = nil
+
+            let approval = DemoSessionAlias.approval.identity
+            guard let session = world.sessions[DemoWorld.sessionID(title: approval.title, in: approval.project)] else {
+                return
+            }
+            let path = "/Users/demo/src/shared-schemas/billing/v2/tax.proto"
+            // Queue an independent request before the one that pauses the scripted turn.
+            session.escalations.insert(SandboxEscalationRequested(
+                threadId: session.id, ref: session.ref, escalationId: "esc_demo_tax_schema",
+                mode: "workspace-write", tool: "edit_file", kind: "file_tool",
+                deniedPath: path, requestedPath: path, command: ""), at: 0)
+        case .queuedApproval:
+            DemoScenario.approvalTesting.build(in: world)
+            let approval = DemoSessionAlias.approval.identity
+            guard let session = world.sessions[DemoWorld.sessionID(title: approval.title, in: approval.project)] else {
+                return
+            }
+            let text = "Update the billing client changelog."
+            session.queue.append(DemoQueueEntry(
+                id: "queue_\(session.nextQueueNumber)", clientMutationId: "demo-billing-changelog",
+                text: text, input: [InputItem(type: "text", text: text)]))
+            session.nextQueueNumber += 1
+            session.queueRevision += 1
+        case .partialDelete:
+            world.addPartialDeleteScenario()
         }
     }
 }
@@ -142,6 +179,35 @@ extension DemoWorld {
         projects = DemoProjects.all
     }
 
+    /// An ended parent with two ended children, one of whose transcript
+    /// cleanup fails, so a tree delete removes one child and keeps the other
+    /// child and the parent.
+    func addPartialDeleteScenario() {
+        addProjects()
+        let parent = addSession("Rework the webhook retry budget", in: DemoProjects.harbor, minutesAgo: 70,
+                                id: "partial-parent")
+        addHistory(parent, [exchange("The dispatcher retries the same delivery three times.",
+                                     [], answer: "I capped the budget at two retries; the third waits in the queue.")])
+        let ended = addDelegate(
+            to: parent, name: "retry-budget-audit", description: "Audit the retry budget",
+            task: "Read the dispatcher's retry budget and list what spends it.", running: false,
+            minutesAgo: 55, report: "Two retries spend the budget; the third is a queue wait.",
+            id: "partial-ended-child")
+        let cleanup = addDelegate(
+            to: parent, name: "backoff-load-test", description: "Measure backoff under load",
+            task: "Run the backoff load test and report the tail latency.", running: false,
+            minutesAgo: 45, report: "The receiver dropped the last batch; the retry stayed queued.",
+            id: "partial-cleanup-child")
+        ended.status = .ended
+        cleanup.status = .ended
+        parent.status = .ended
+        markSeen(ended)
+        markSeen(cleanup)
+        markSeen(parent)
+        deletesChildTranscripts = true
+        cleanupFailureChildID = cleanup.id
+    }
+
     func addSmokeTestRun() {
         projects.append(DemoProjects.smokeTest)
         let session = addSession("Verify the release build", in: DemoProjects.smokeTest, minutesAgo: 30)
@@ -152,8 +218,8 @@ extension DemoWorld {
 
     @discardableResult
     func addSession(_ title: String, in project: DemoProject, minutesAgo: Int, model: DemoModelChoice? = nil,
-                    parentID: String? = nil) -> DemoSession {
-        let id = Self.sessionID(title: title, in: project)
+                    parentID: String? = nil, id explicitID: String? = nil) -> DemoSession {
+        let id = explicitID ?? Self.sessionID(title: title, in: project)
         let session = DemoSession(id: id, title: title, project: project, model: model ?? Self.models[0],
                                   parentID: parentID, status: .idle, createdAt: nowMs - minutesAgo * 60_000)
         sessions[id] = session
@@ -200,9 +266,9 @@ extension DemoWorld {
     /// A delegate of `parent`, with the child session it runs in.
     @discardableResult
     func addDelegate(to parent: DemoSession, name: String, description: String, task: String, running: Bool,
-                     minutesAgo: Int, report: String) -> DemoSession {
+                     minutesAgo: Int, report: String, id sessionID: String? = nil) -> DemoSession {
         let child = addSession(description, in: project(parent.projectKey) ?? DemoProjects.harbor,
-                               minutesAgo: minutesAgo, model: Self.models[1], parentID: parent.id)
+                               minutesAgo: minutesAgo, model: Self.models[1], parentID: parent.id, id: sessionID)
         let id = "dlg_\(DemoIDs.hex(of: "delegate:\(parent.id):\(name)", count: 12))"
         let started = DemoTime.rfc3339(child.createdAt)
         // A stable delegate row (agent/session_activity_delegates.go:227-244):

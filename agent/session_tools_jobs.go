@@ -78,7 +78,7 @@ func registerJobToolsWith(reg *tool.Registry, register func(tool.RegisteredTool)
 			}
 			_ = env
 			value, err := jobStatusTool(s, args, jobToolResultMaxChars(reg, "job_status"))
-			return s.refuseRepeatedJobStatus(strings.TrimSpace(stringArg(args, "target")), value, err)
+			return s.refuseRepeatedJobStatus(strings.TrimSpace(stringArg(args, "job_id")), value, err)
 		},
 	}); err != nil {
 		return err
@@ -409,13 +409,20 @@ func sessionRunningJobIDs(s *Session) []string {
 	return ids
 }
 
-// sessionRunningWorkIDs combines managed jobs with detached processes owned by
-// this session. Detached processes deliberately stay out of the job manager and
-// drain accounting, but an end_turn warning must still name one while its own
-// completion receipt is open.
+// sessionRunningWorkIDs combines managed jobs with detached processes and live
+// direct-child delegates visible to this session. Detached processes and
+// delegates deliberately stay out of the job manager and drain accounting, but
+// an end_turn warning must still name one while it is still live. Delegates use
+// delegateRowsForSession's direct roster, matching job_list and drain.
 func sessionRunningWorkIDs(s *Session) []string {
 	ids := sessionRunningJobIDs(s)
-	return append(ids, s.runningDetachedProcessIDs()...)
+	ids = append(ids, s.runningDetachedProcessIDs()...)
+	for _, row := range delegateRowsForSession(s, false) {
+		if row.snapshot.lifecycle == delegateLifecycleRunning {
+			ids = append(ids, "delegate "+row.snapshot.id)
+		}
+	}
+	return ids
 }
 
 func (s *Session) recordDetachedProcess(process execenv.DetachedProcess) {

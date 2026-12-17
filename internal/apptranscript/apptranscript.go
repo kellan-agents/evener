@@ -156,15 +156,57 @@ func ImagePlaceholder(count int) string {
 	}
 }
 
+// turnItemID mints the ID of an item keyed by one turn index. Transcript
+// projection mints one of these per item, so the ID is built with
+// strconv.AppendInt rather than fmt.Sprintf's format parsing and reflection.
+func turnItemID(prefix string, turnIndex int) string {
+	var b strings.Builder
+	b.Grow(len(prefix) + decimalLen(turnIndex))
+	b.WriteString(prefix)
+	var digits [20]byte
+	b.Write(strconv.AppendInt(digits[:0], int64(turnIndex), 10))
+	return b.String()
+}
+
+// turnPartItemID mints the ID of a content part within a turn.
+func turnPartItemID(prefix string, turnIndex, part int) string {
+	var b strings.Builder
+	b.Grow(len(prefix) + decimalLen(turnIndex) + 1 + decimalLen(part))
+	b.WriteString(prefix)
+	var digits [20]byte
+	b.Write(strconv.AppendInt(digits[:0], int64(turnIndex), 10))
+	b.WriteByte('_')
+	b.Write(strconv.AppendInt(digits[:0], int64(part), 10))
+	return b.String()
+}
+
+// decimalLen is the number of decimal digits in a non-negative index.
+func decimalLen(n int) int {
+	digits := 1
+	for n >= 10 {
+		n /= 10
+		digits++
+	}
+	return digits
+}
+
+// quietYieldItemIDPrefix is the quiet-yield item's ID stem. It is a constant
+// expression so the prefix is not re-concatenated per projected item.
+const quietYieldItemIDPrefix = "item_" + string(appwire.ThreadItemEventKindQuietYield) + "_"
+
 // CommunicateMessageFromArguments extracts the user-facing message from a
 // communicate tool call.
 func CommunicateMessageFromArguments(raw json.RawMessage) string {
 	var args struct {
-		Message string          `json:"message"`
+		Content string          `json:"content"`
+		Message string          `json:"message"` // legacy transcripts
 		Output  json.RawMessage `json:"output"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return ""
+	}
+	if msg := strings.TrimSpace(args.Content); msg != "" {
+		return msg
 	}
 	if msg := strings.TrimSpace(args.Message); msg != "" {
 		return msg
@@ -181,18 +223,31 @@ func CommunicateMessageFromArguments(raw json.RawMessage) string {
 // CommunicateArgumentsWithoutMessage distinguishes a valid empty-message
 // object from malformed bytes that should keep the raw transcript fallback.
 func CommunicateArgumentsWithoutMessage(raw json.RawMessage) bool {
-	var object map[string]json.RawMessage
-	if json.Unmarshal(raw, &object) != nil || object == nil {
+	var object map[string]any
+	if json.Unmarshal(raw, &object) == nil && object != nil {
+		return communicateArgumentKeys(object) && communicateMessageFromObject(object) == ""
+	}
+	// The value decode rejected the bytes (invalid JSON, a non-object root, or
+	// a number outside float64). Keep the byte-view key check and the plain
+	// extraction for that case so the verdict is unchanged.
+	var rawObject map[string]json.RawMessage
+	if json.Unmarshal(raw, &rawObject) != nil || rawObject == nil {
 		return false
 	}
+	return communicateArgumentKeys(rawObject) && CommunicateMessageFromArguments(NormalizeCommunicateArguments(raw)) == ""
+}
+
+// communicateArgumentKeys reports whether every key belongs to the
+// communicate argument vocabulary.
+func communicateArgumentKeys[V any](object map[string]V) bool {
 	for key := range object {
 		switch key {
-		case "message", "next", "end_turn", "output", "end_reason": // also read legacy arguments
+		case "content", "message", "next", "end_turn", "output", "end_reason": // message is the legacy spelling
 		default:
 			return false // Preserve raw evidence for a non-communicate argument shape.
 		}
 	}
-	return CommunicateMessageFromArguments(NormalizeCommunicateArguments(raw)) == ""
+	return true
 }
 
 // NormalizeCommunicateArguments replays the communicate-specific
@@ -209,28 +264,130 @@ func NormalizeCommunicateArguments(raw json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return raw
 	}
-	// Promote a JSON-object-string output to an object, matching the live
-	// path's repairDefaultCommunicateEnvelope promotion.
-	if encoded, ok := m["output"].(string); ok {
-		var decoded map[string]any
-		if err := json.Unmarshal([]byte(encoded), &decoded); err == nil {
-			m["output"] = decoded
-		}
-	}
-	// Copy output.message into message when message is absent, matching
-	// the live path's repairDefaultCommunicateEnvelope copy.
-	if _, present := m["message"]; !present {
-		if output, ok := m["output"].(map[string]any); ok {
-			if message, ok := output["message"].(string); ok && strings.TrimSpace(message) != "" {
-				m["message"] = message
-			}
-		}
-	}
+	normalizeCommunicateObject(m)
 	normalized, err := json.Marshal(m)
 	if err != nil {
 		return raw
 	}
 	return normalized
+}
+
+// normalizeCommunicateObject replays the live path's communicate envelope
+// repair (repairDefaultCommunicateEnvelope) on a decoded argument object:
+// promote a JSON-object-string output to an object, then copy output.message
+// into message when message is absent.
+func normalizeCommunicateObject(object map[string]any) {
+	if encoded, ok := object["output"].(string); ok {
+		var decoded map[string]any
+		if json.Unmarshal([]byte(encoded), &decoded) == nil {
+			object["output"] = decoded
+		}
+	}
+	_, hasContent := object["content"]
+	_, hasMessage := object["message"]
+	if !hasContent && !hasMessage {
+		if output, ok := object["output"].(map[string]any); ok {
+			if message, ok := output["message"].(string); ok && strings.TrimSpace(message) != "" {
+				object["content"] = message
+			}
+		}
+	}
+}
+
+// communicateMessageFromArguments extracts the delivered message with the same
+// normalization NormalizeCommunicateArguments replays — promote a
+// JSON-object-string output, prefer message, then fall back to output.message —
+// without the composition's marshal-then-decode round-trip. The map decode is
+// the same one NormalizeCommunicateArguments starts with, so a value it rejects
+// (a number outside float64) falls back to the plain extraction exactly as the
+// composition does.
+func communicateMessageFromArguments(raw json.RawMessage) string {
+	var object map[string]any
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return CommunicateMessageFromArguments(raw)
+	}
+	return communicateMessageFromObject(object)
+}
+
+// communicateMessageFromObject extracts the message from a freshly decoded
+// communicate argument object. It normalizes the object in place, then
+// reproduces the struct decode that follows NormalizeCommunicateArguments's
+// marshal: field names match case-insensitively, the last key in sorted order
+// wins, and JSON null leaves the field unchanged.
+func communicateMessageFromObject(object map[string]any) string {
+	normalizeCommunicateObject(object)
+	message, valid := communicateMessageField(object, "content", "message")
+	if !valid {
+		return ""
+	}
+	if message = strings.TrimSpace(message); message != "" {
+		return message
+	}
+	if outputObject, ok := communicateLastField(object, "output").(map[string]any); ok {
+		outputMessage, outputValid := communicateMessageField(outputObject, "message")
+		if !outputValid {
+			return ""
+		}
+		return strings.TrimSpace(outputMessage)
+	}
+	return ""
+}
+
+// communicateMessageField returns the message a struct decode of object reads
+// from its case-insensitive message fields: the last key in sorted order wins,
+// and JSON null leaves the field unchanged. valid is false when a matching
+// field holds a non-string value, which fails the whole decode.
+func communicateMessageField(object map[string]any, names ...string) (message string, valid bool) {
+	resolved := make(map[string]string, len(names))
+	for _, name := range names {
+		var key string
+		found := false
+		var value string
+		for candidate, raw := range object {
+			if !strings.EqualFold(candidate, name) {
+				continue
+			}
+			if raw == nil {
+				continue
+			}
+			s, isString := raw.(string)
+			if !isString {
+				return "", false
+			}
+			if !found || candidate > key {
+				key, value, found = candidate, s, true
+			}
+		}
+		if found {
+			resolved[name] = value
+		}
+	}
+	for _, name := range names {
+		if v := resolved[name]; v != "" {
+			return v, true
+		}
+	}
+	return "", true
+}
+
+// communicateLastField returns the value of the last case-insensitive match for
+// name in sorted key order, matching a struct decode's field precedence.
+func communicateLastField(object map[string]any, name string) any {
+	var key string
+	var selected any
+	found := false
+	for candidate, value := range object {
+		if !strings.EqualFold(candidate, name) {
+			continue
+		}
+		if !found || candidate > key {
+			key, selected, found = candidate, value, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	return selected
 }
 
 // EchoesAssistantText reports whether a communicate message repeats assistant
@@ -285,6 +442,23 @@ func lastTextRun(content []llm.ContentPart) string {
 		end = start
 	}
 	return ""
+}
+
+// HTMLDisplayMetadata projects the snapshot handle, never source or future private fields.
+func HTMLDisplayMetadata(raw json.RawMessage) json.RawMessage {
+	var display struct {
+		Version int    `json:"version"`
+		ID      string `json:"display_id"`
+		Ref     string `json:"snapshot_ref"`
+		Path    string `json:"path"`
+		OID     string `json:"blob_oid"`
+		Size    *int   `json:"size_bytes"`
+	}
+	if json.Unmarshal(raw, &display) != nil || display.Version != 1 || display.ID == "" || display.Ref == "" || display.Path == "" || display.OID == "" || display.Size == nil || *display.Size < 0 {
+		return nil
+	}
+	result, _ := json.Marshal(display)
+	return result
 }
 
 // ExitCodeFromToolState extracts a shell tool call's process exit code from
@@ -574,6 +748,13 @@ func ProjectEntryParts(turnID string, entryIndex int, turn schema.Turn, reg *Too
 		}
 		return nil, nil
 	case schema.TurnCompletion:
+		// A status-only completion renders nothing (the native shape). A
+		// completion carrying a message is the explanation of an unconfirmed
+		// outcome - the only account of the settle that survives a reload -
+		// so it renders as the turn's uncertain-outcome row.
+		if item, ok := CompletionItem(turnID, entryIndex, turn); ok {
+			return []appwire.ThreadItem{item}, []int{0}
+		}
 		return nil, nil
 	case schema.TurnReopen:
 		// These set the turn's status; they display nothing.
@@ -645,7 +826,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		}
 		return []appwire.ThreadItem{{
 			Type:                 "systemMessage",
-			ID:                   fmt.Sprintf("item_compaction_%d", turnIndex),
+			ID:                   turnItemID("item_compaction_", turnIndex),
 			TurnID:               turnID,
 			TranscriptEntryIndex: turnIndex,
 			Description:          CompactionDescription(string(turn.Kind)),
@@ -660,7 +841,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		}
 		return []appwire.ThreadItem{{
 			Type:                 "systemMessage",
-			ID:                   fmt.Sprintf("item_model_switch_%d", turnIndex),
+			ID:                   turnItemID("item_model_switch_", turnIndex),
 			TurnID:               turnID,
 			TranscriptEntryIndex: turnIndex,
 			Description:          "Model switch",
@@ -673,9 +854,9 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		if text == "" {
 			return nil
 		}
-		id, description, eventKind := fmt.Sprintf("item_environment_%d", turnIndex), "Environment", appwire.ThreadItemEventKindEnvironment
+		id, description, eventKind := turnItemID("item_environment_", turnIndex), "Environment", appwire.ThreadItemEventKindEnvironment
 		if turn.Kind == schema.TurnNotesContext {
-			id, description, eventKind = fmt.Sprintf("item_notes_context_%d", turnIndex), "Shared notes", appwire.ThreadItemEventKindNotesContext
+			id, description, eventKind = turnItemID("item_notes_context_", turnIndex), "Shared notes", appwire.ThreadItemEventKindNotesContext
 		}
 		return []appwire.ThreadItem{{
 			Type:                 "systemMessage",
@@ -717,7 +898,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		}
 		return []appwire.ThreadItem{{
 			Type:                 "systemMessage",
-			ID:                   fmt.Sprintf("item_turn_failure_%d", turnIndex),
+			ID:                   turnItemID("item_turn_failure_", turnIndex),
 			TurnID:               turnID,
 			TranscriptEntryIndex: turnIndex,
 			Description:          "Turn failed",
@@ -741,7 +922,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		}
 		item := appwire.ThreadItem{
 			Type:                 "systemMessage",
-			ID:                   fmt.Sprintf("item_hook_%d", turnIndex),
+			ID:                   turnItemID("item_hook_", turnIndex),
 			TurnID:               turnID,
 			TranscriptEntryIndex: turnIndex,
 			Description:          "Hook",
@@ -762,7 +943,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		return []appwire.ThreadItem{{
 			Actor:                projectedActor(turn.Actor),
 			Type:                 "userMessage",
-			ID:                   fmt.Sprintf("item_user_%d", turnIndex),
+			ID:                   turnItemID("item_user_", turnIndex),
 			TurnID:               turnID,
 			TranscriptEntryIndex: turnIndex,
 			Text:                 UserFacingTextForTurn(turn.Message, len(files) > 0),
@@ -776,7 +957,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		if turn.GoalContinuation != nil {
 			return []appwire.ThreadItem{{
 				Type:                 "systemMessage",
-				ID:                   fmt.Sprintf("item_goal_continuation_%d", turnIndex),
+				ID:                   turnItemID("item_goal_continuation_", turnIndex),
 				TurnID:               turnID,
 				TranscriptEntryIndex: turnIndex,
 				Description:          "Goal",
@@ -793,7 +974,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		return []appwire.ThreadItem{{
 			Type:   "steering",
 			Actor:  projectedActor(turn.Actor),
-			ID:     fmt.Sprintf("item_steering_%d", turnIndex),
+			ID:     turnItemID("item_steering_", turnIndex),
 			TurnID: turnID,
 			Text:   text,
 			Images: images,
@@ -834,7 +1015,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 					}
 					item := appwire.ThreadItem{
 						Type:       "agentMessage",
-						ID:         fmt.Sprintf("item_assistant_%d_%d", turnIndex, i),
+						ID:         turnPartItemID("item_assistant_", turnIndex, i),
 						TurnID:     turnID,
 						Authorship: ProjectAuthorship(turn.Authorship),
 						Text:       part.Text,
@@ -848,7 +1029,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 				if part.Thinking != nil && part.Thinking.Text != "" {
 					items = append(items, appwire.ThreadItem{
 						Type:   "reasoning",
-						ID:     fmt.Sprintf("item_reasoning_%d_%d", turnIndex, i),
+						ID:     turnPartItemID("item_reasoning_", turnIndex, i),
 						TurnID: turnID,
 						Text:   part.Thinking.Text,
 						Status: appwire.TurnStatusCompleted,
@@ -858,7 +1039,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 			case llm.ContentRedThinking:
 				items = append(items, appwire.ThreadItem{
 					Type:   "reasoning",
-					ID:     fmt.Sprintf("item_reasoning_%d_%d", turnIndex, i),
+					ID:     turnPartItemID("item_reasoning_", turnIndex, i),
 					TurnID: turnID,
 					Text:   redactedThinkingText,
 					Status: appwire.TurnStatusCompleted,
@@ -917,10 +1098,12 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 		return items
 	case schema.TurnTool, schema.TurnToolResults:
 		var items []appwire.ThreadItem
+		resultOrdinal := -1
 		for i, part := range turn.Message.Content {
 			if part.Kind != llm.ContentToolResult || part.ToolResult == nil {
 				continue
 			}
+			resultOrdinal++
 			name := part.ToolResult.Name
 			if name == "" {
 				name = reg.Names[part.ToolResult.ToolCallID]
@@ -940,7 +1123,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 					if rawArgs, ok := reg.CommRawArgs[part.ToolResult.ToolCallID]; ok {
 						item := appwire.ThreadItem{
 							Type:          "commandExecution",
-							ID:            fmt.Sprintf("item_tool_result_%d_%d", turnIndex, i),
+							ID:            turnPartItemID("item_tool_result_", turnIndex, i),
 							TurnID:        turnID,
 							RoundID:       turn.RoundID,
 							ToolName:      name,
@@ -968,18 +1151,17 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 				if !part.ToolResult.IsError && !quiet {
 					if rawArgs, ok := reg.CommRawArgs[part.ToolResult.ToolCallID]; ok && rawArgs != "" {
 						repaired := argrepair.RepairJSON([]byte(rawArgs))
-						normalized := NormalizeCommunicateArguments(repaired)
 						// Scope the echo check to the logical turn that
 						// showed the text, mirroring the live projector's
 						// matchesLastAssistantMessage: an echo only counts
 						// within the turn it repeats. A cross-turn healed
 						// communicate with the same text is a genuine
 						// message, not an echo.
-						msg := CommunicateMessageFromArguments(normalized)
+						msg := communicateMessageFromArguments(repaired)
 						if msg != "" && (turnID != reg.LastAssistantTurnID || !EchoesAssistantText(reg.LastAssistantText, msg)) {
 							items = append(items, appwire.ThreadItem{
 								Type:    "agentMessage",
-								ID:      fmt.Sprintf("item_assistant_%d_%d", turnIndex, i),
+								ID:      turnPartItemID("item_assistant_", turnIndex, i),
 								TurnID:  turnID,
 								RoundID: turn.RoundID,
 								CallID:  part.ToolResult.ToolCallID,
@@ -998,7 +1180,7 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 							// silently.
 							items = append(items, appwire.ThreadItem{
 								Type:    "agentMessage",
-								ID:      fmt.Sprintf("item_assistant_%d_%d", turnIndex, i),
+								ID:      turnPartItemID("item_assistant_", turnIndex, i),
 								TurnID:  turnID,
 								RoundID: turn.RoundID,
 								CallID:  part.ToolResult.ToolCallID,
@@ -1029,14 +1211,18 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 				delete(reg.CommAwaitingText, part.ToolResult.ToolCallID)
 				continue
 			}
+			raw := part.ToolResult.ToolState
+			if ev, ok := matchingCodeCallEvidence(turn.CodeCalls.Slice(), part.ToolResult.ToolCallID, resultOrdinal); ok {
+				raw = attachCodeCallEvidence(raw, ev)
+			}
 			item := appwire.ThreadItem{
 				Type:     "commandExecution",
-				ID:       fmt.Sprintf("item_tool_result_%d_%d", turnIndex, i),
+				ID:       turnPartItemID("item_tool_result_", turnIndex, i),
 				TurnID:   turnID,
 				ToolName: name,
 				CallID:   part.ToolResult.ToolCallID,
 				Status:   SettledToolStatus(part.ToolResult.IsError),
-				Raw:      part.ToolResult.ToolState,
+				Raw:      raw,
 				ExitCode: ExitCodeFromToolState(part.ToolResult.ToolState),
 			}
 			// The entry's recorded timestamp is the server truth for when the
@@ -1050,10 +1236,16 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 			if part.ToolResult.IsError {
 				item.Error = StringifyToolContent(part.ToolResult.Content)
 				item.PrevalOnly = part.ToolResult.PrevalOnly
-			} else {
+			} else if name != "display_html" {
 				item.Output = StringifyToolContent(part.ToolResult.Content)
 			}
-			if outputImageProjector != nil {
+			if name == "display_html" {
+				item.Raw = nil
+				item.ExitCode = nil
+				if !part.ToolResult.IsError {
+					item.Raw = HTMLDisplayMetadata(part.ToolResult.ToolState)
+				}
+			} else if outputImageProjector != nil {
 				item.OutputImages = outputImageProjector(part.ToolResult)
 			}
 			items = append(items, item)
@@ -1063,6 +1255,54 @@ func projectTurn(turnID string, turnIndex int, turn schema.Turn, reg *ToolCallRe
 	default:
 		return nil
 	}
+}
+
+// matchingCodeCallEvidence finds the CodeCallEvidence belonging to the tool
+// result identified by callID and 0-based tool-result ordinal. Callers treat
+// the returned value as read-only (slices alias codeCalls).
+func matchingCodeCallEvidence(codeCalls []schema.CodeCallEvidence, callID string, resultOrdinal int) (schema.CodeCallEvidence, bool) {
+	var firstIDMatch, firstUnnamedMatch *schema.CodeCallEvidence
+	for i := range codeCalls {
+		ev := &codeCalls[i]
+		if callID != "" && ev.OuterCallID == callID {
+			if ev.ResultOrdinal == resultOrdinal {
+				return *ev, true
+			}
+			if firstIDMatch == nil {
+				firstIDMatch = ev
+			}
+		} else if ev.OuterCallID == "" && ev.ResultOrdinal == resultOrdinal && firstUnnamedMatch == nil {
+			firstUnnamedMatch = ev
+		}
+	}
+	if firstIDMatch != nil {
+		return *firstIDMatch, true
+	}
+	if firstUnnamedMatch != nil {
+		return *firstUnnamedMatch, true
+	}
+	return schema.CodeCallEvidence{}, false
+}
+
+// attachCodeCallEvidence embeds ev under the "code_call" key of a tool item's
+// Raw JSON payload while preserving any existing ToolState fields.
+func attachCodeCallEvidence(existing json.RawMessage, ev schema.CodeCallEvidence) json.RawMessage {
+	encodedEv, err := json.Marshal(ev)
+	if err != nil {
+		return existing
+	}
+	obj := map[string]json.RawMessage{}
+	if len(existing) > 0 {
+		if err := json.Unmarshal(existing, &obj); err != nil || obj == nil {
+			obj = map[string]json.RawMessage{"tool_state": existing}
+		}
+	}
+	obj["code_call"] = encodedEv
+	merged, err := json.Marshal(obj)
+	if err != nil {
+		return existing
+	}
+	return merged
 }
 
 // answerObservation exposes only admission's recorded relationship. Older
@@ -1139,7 +1379,7 @@ func projectIdentityAssistant(turnID string, turnIndex int, turn schema.Turn, re
 			}
 			item := appwire.ThreadItem{
 				Type:       "agentMessage",
-				ID:         fmt.Sprintf("item_assistant_%d_%d", turnIndex, runStart),
+				ID:         turnPartItemID("item_assistant_", turnIndex, runStart),
 				TurnID:     turnID,
 				RoundID:    turn.RoundID,
 				Authorship: ProjectAuthorship(turn.Authorship),
@@ -1175,7 +1415,7 @@ func projectIdentityAssistant(turnID string, turnIndex int, turn schema.Turn, re
 			if i == reasoningPart && reasoningText != "" {
 				items = append(items, appwire.ThreadItem{
 					Type:   "reasoning",
-					ID:     fmt.Sprintf("item_reasoning_%d_%d", turnIndex, i),
+					ID:     turnPartItemID("item_reasoning_", turnIndex, i),
 					TurnID: turnID,
 					Text:   reasoningText,
 					Status: appwire.TurnStatusCompleted,
@@ -1252,7 +1492,7 @@ func quietYieldAssistantItem(turnID string, turnIndex int, turn schema.Turn, tex
 }
 
 func quietYieldSystemItem(turnID string, turnIndex, part int, turn schema.Turn, callID, note, commentary string, authorship *schema.TranscriptAuthorship) (appwire.ThreadItem, bool) {
-	item, ok := SystemMessage(QuietYieldAnnouncement(note, commentary), fmt.Sprintf("item_%s_%d_%d", appwire.ThreadItemEventKindQuietYield, turnIndex, part), turnID)
+	item, ok := SystemMessage(QuietYieldAnnouncement(note, commentary), turnPartItemID(quietYieldItemIDPrefix, turnIndex, part), turnID)
 	if !ok {
 		return appwire.ThreadItem{}, false
 	}
@@ -1328,7 +1568,7 @@ func webSearchItem(turnID string, turnIndex, part int, ws *llm.WebSearchData) ap
 	}
 	return appwire.ThreadItem{
 		Type:          "commandExecution",
-		ID:            fmt.Sprintf("item_websearch_%d_%d", turnIndex, part),
+		ID:            turnPartItemID("item_websearch_", turnIndex, part),
 		TurnID:        turnID,
 		ToolName:      "web_search",
 		ArgumentsJSON: args,
@@ -1355,7 +1595,7 @@ func toolCallItem(turnID string, turnIndex, part int, turn schema.Turn) appwire.
 	}
 	item := appwire.ThreadItem{
 		Type:          "commandExecution",
-		ID:            fmt.Sprintf("item_tool_%d_%d", turnIndex, part),
+		ID:            turnPartItemID("item_tool_", turnIndex, part),
 		TurnID:        turnID,
 		ToolName:      call.Name,
 		CallID:        call.ID,
@@ -1543,7 +1783,7 @@ func persistedTurnID(turn schema.Turn, entryIndex int) string {
 	if turn.StableTurnID != "" {
 		return turn.StableTurnID
 	}
-	return fmt.Sprintf("turn_%d", entryIndex)
+	return turnItemID("turn_", entryIndex)
 }
 
 func positionProjectedItemsAt(items []appwire.ThreadItem, turnID string, entryOrdinal uint64) ([]appwire.ThreadItem, error) {

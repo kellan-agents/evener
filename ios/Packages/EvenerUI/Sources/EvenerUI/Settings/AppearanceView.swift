@@ -14,12 +14,14 @@ struct AppearanceView: View {
                     Text("Light").tag(AppAppearance.light)
                     Text("Dark").tag(AppAppearance.dark)
                 }
-                .modifier(AppearancePickerStyle())
+                .modifier(SettingsPickerStyle())
                 .accessibilityIdentifier("appearance.scheme")
             }
             Section {
                 SizeStepper(title: "Text size", choices: AppTextSize.allCases, selection: $settings.textSize) {
                     switch $0 {
+                    case .smallest: "Smallest"
+                    case .verySmall: "Very small"
                     case .smaller: "Smaller"
                     case .system: "iPhone default"
                     case .larger: "Larger"
@@ -29,6 +31,8 @@ struct AppearanceView: View {
                 .accessibilityIdentifier("appearance.textSize")
                 SizeStepper(title: "Code size", choices: AppCodeSize.allCases, selection: $settings.codeSize) {
                     switch $0 {
+                    case .smallest: "Smallest"
+                    case .verySmall: "Very small"
                     case .smaller: "Smaller"
                     case .followText: "Follow text size"
                     case .larger: "Larger"
@@ -44,7 +48,7 @@ struct AppearanceView: View {
                     Text("Compact").tag(AppSpacing.compact)
                     Text("Comfortable").tag(AppSpacing.comfortable)
                 }
-                .modifier(AppearancePickerStyle())
+                .modifier(SettingsPickerStyle())
                 .accessibilityIdentifier("appearance.spacing")
             }
             Section("Preview") {
@@ -66,7 +70,7 @@ struct AppearanceView: View {
 }
 
 /// Segments fit at everyday sizes. A menu gives each choice its full width at accessibility sizes.
-private struct AppearancePickerStyle: ViewModifier {
+struct SettingsPickerStyle: ViewModifier {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     func body(content: Content) -> some View {

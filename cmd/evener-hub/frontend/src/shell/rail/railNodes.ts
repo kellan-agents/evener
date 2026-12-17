@@ -9,7 +9,12 @@
 // counters. Archived lists separately retain fork-original conversations as
 // nested session rows; delegate/job/watch detail belongs to session activity.
 
-import { approvalWaiting, type NavigationSessionSummary, type Source } from "@evener/appwire-client";
+import {
+  approvalWaiting,
+  type NavigationProjectMember,
+  type NavigationSessionSummary,
+  type Source,
+} from "@evener/appwire-client";
 import {
   type Band,
   type BoardState,
@@ -17,9 +22,14 @@ import {
   orderedHosts,
   projectHostIds as ownerHostIds,
   projectNodeExpansionKey,
-  subagentTallyToShow,
 } from "@evener/appwire-client/state/navigation";
-import { isTopLevelSession } from "./sessionKind";
+import {
+  ARCHIVE_DATE_BUCKETS,
+  type ArchiveDateBucket,
+  archiveDateBucket,
+  archiveDateDayKey,
+  archivedSessionAnchor,
+} from "./archiveDate";
 
 export type TreeTier = "current" | "recent" | "archived";
 
@@ -67,6 +77,9 @@ export interface RailProject {
   // through to favorite/archive/delete instead of letting the request default
   // to this hub's own project of the same ID or path.
   sources?: string[];
+  /** The per-source projects coalesced into this row when it folded a git
+   * repository across hosts; absent on an ordinary project. */
+  members?: NavigationProjectMember[];
   session_count?: number;
   /** The catalog the project was listed in; its archived list is keyed by it. */
   catalog?: "projects" | "archived_projects" | "test_runs";
@@ -114,6 +127,11 @@ export interface SessionRailNode extends WidgetTreeNode {
   liveHost?: { label: string; online: boolean };
 }
 
+/** Live's bands as the rail shows them: the shared attention model's three,
+ * plus the Waiting band the rail splits out of the shared Working band
+ * (liveBands.ts). */
+export type RailBand = Band | "waiting";
+
 /** One of Live's bands as a tree branch (liveBands.ts). The band is a fold:
  * collapsing it hides its rows and keeps its count. Usually session rows; the
  * Needs-you band also holds its own "+N older" row while the tier holds more
@@ -121,7 +139,16 @@ export interface SessionRailNode extends WidgetTreeNode {
  * rows it speaks for. */
 export interface BandRailNode extends WidgetTreeNode {
   kind: "band";
-  band: Band;
+  band: RailBand;
+  children: RailNode[];
+}
+
+/** One calendar bucket of an archived project's rows: a fold RailRow renders
+ * with the rail's own branch-row anatomy. Archived sessions render in exactly
+ * one bucket; the bucket id is stable for its containing project/group fold. */
+export interface ArchiveDateRailNode extends WidgetTreeNode {
+  kind: "archive-date";
+  bucket: ArchiveDateBucket;
   children: RailNode[];
 }
 
@@ -143,15 +170,15 @@ export interface ProjectRailNode extends WidgetTreeNode {
   // The host a row's launch affordances target, not this hub: the host a
   // "Host, then project" copy nests under, or the first owning host in
   // rail order on every row that renders a project's own shape
-  // (project-first, flat, test-runs, and the archived tiers). The
+  // (project-first, flat, and the archived tiers). The
   // builder's no-sources call leaves it absent: that call is for
   // callers with no manifest to read.
   spawnHost?: string;
   // True on the ONE row that renders the project's aggregate facts - the
   // overflow row and the rollup signal/badge - so they read once instead of
   // claiming per-host counts the wire does not carry: every row that
-  // renders a project's own shape (flat, project-first, test-runs,
-  // the archived tiers), or the first rows-bearing copy in rail order in
+  // renders a project's own shape (flat, project-first, the archived
+  // tiers), or the first rows-bearing copy in rail order in
   // host-first. A hostless row (the builder's no-sources call) still reads
   // its aggregate role from that absence.
   canonicalCopy?: boolean;
@@ -193,6 +220,11 @@ export interface OverflowRailNode extends WidgetTreeNode {
   kind: "overflow";
   count: number;
   pages: OverflowPage[];
+  /** An older hub's mixed catalog can continue in Archived. */
+  inArchive?: boolean;
+  /** Set when this archived row's date folds are all collapsed, so automatic
+   * scroll paging pauses until the row is activated explicitly or a fold opens. */
+  archiveFoldsCollapsed?: boolean;
   /** The live band whose tier this row pages, set only where the row renders
    * away from that band's fold. Two capped lists can end their rows side by
    * side - the Needs-you band's own page row renders after the bands when
@@ -239,6 +271,7 @@ export type RailNode =
   | ProjectRailNode
   | HostRailNode
   | BandRailNode
+  | ArchiveDateRailNode
   | LoadingRailNode
   | OverflowRailNode;
 
@@ -291,6 +324,12 @@ function tierOverflowPages(p: RailProject, tiers: readonly TreeTier[]): Overflow
 
 function projectOverflowNode(id: string, p: RailProject, tiers: readonly TreeTier[]): OverflowRailNode[] {
   return overflowNode(id, tierOverflow(p, tiers), tierOverflowPages(p, tiers));
+}
+
+function archiveFoldChildren(folds: RailNode[], overflow: OverflowRailNode[]): RailNode[] {
+  const dateFolds = folds.filter((node): node is ArchiveDateRailNode => node.kind === "archive-date");
+  const collapsed = dateFolds.length > 0 && !dateFolds.some((fold) => fold.expanded);
+  return [...folds, ...overflow.map((node) => (collapsed ? { ...node, archiveFoldsCollapsed: true } : node))];
 }
 
 // Resolves one node's expanded state: an explicit user toggle (tracked by
@@ -433,7 +472,7 @@ export function liveSessionNode(
 
 type BandNodeCacheEntry = Readonly<{ expanded: boolean; children: RailNode[]; value: BandRailNode }>;
 const bandNodeCache = new Map<string, BandNodeCacheEntry>();
-export function cachedBandNode(id: string, band: Band, expanded: boolean, children: RailNode[]): BandRailNode {
+export function cachedBandNode(id: string, band: RailBand, expanded: boolean, children: RailNode[]): BandRailNode {
   const cached = bandNodeCache.get(id);
   if (
     cached &&
@@ -474,14 +513,14 @@ export function displayState(node: Pick<NavigationSessionSummary, "state" | "app
 
 // The state a session row's dot is drawn from. Only attention that waits on a
 // person outranks work: a question, an awaited answer, an approval (which
-// displayState presents as awaiting), or a restart. A finished turn (awaiting
-// with neither a question nor an awaited answer) is not attention: running
-// work reads as working instead. A warning shares the amber dot family only
-// when it also blocks on a question or awaited answer; otherwise running jobs
-// remain what is happening.
+// displayState presents as awaiting), or a restart. A warning shares the amber
+// dot family only when it also blocks on a question or awaited answer; the
+// wake facts the dot's call sites pass into cadenceStateFor decide the rest:
+// live work behind a nonblocking warning keeps the row working, while a mere
+// rest with a wake source reads waiting. The row's own jobs and subagent tally
+// never promote it here - the shared attention model owns that judgment.
 export function effectiveSessionState(session: NavigationSessionSummary): string {
   const presented = displayState(session);
-  const tally = isTopLevelSession(session) ? subagentTallyToShow(session) : null;
   if (presented === "errored") return "errored";
   const attentionOutranksWork =
     (presented === "awaiting" && (session.ask_pending === true || session.awaiting_answer === true)) ||
@@ -489,10 +528,7 @@ export function effectiveSessionState(session: NavigationSessionSummary): string
     presented === "restartRequired" ||
     (presented === "warning" && (session.ask_pending === true || session.awaiting_answer === true));
   if (attentionOutranksWork) return presented;
-  if (session.state === "active" || (session.running_job_count ?? 0) > 0 || (tally?.running ?? 0) > 0) {
-    return "active";
-  }
-  return presented;
+  return session.state === "active" ? "active" : presented;
 }
 
 // Namespaced so a project branch's own id can never collide with a
@@ -536,12 +572,11 @@ export function projectDisplayLabels(projects: readonly RailProject[]): Map<stri
   return labels;
 }
 
-/** Builds rail nodes for the Projects and Test-runs tiers: both are
- * TreeProject[] on the wire, both ship their sessions inline (no lazy
- * load - only archived-project stubs omit sessions; see
- * cmd/evener-hub/web_api_tree.go's apiTreeProject doc comment), so both use
- * this same builder. Sessions are newest-created first, a running session
- * does not move its row.
+/** Builds rail nodes for the project tier: TreeProject[] on the wire that
+ * ship their sessions inline (no lazy load - only archived-project stubs omit
+ * sessions; see cmd/evener-hub/web_api_tree.go's apiTreeProject doc
+ * comment). Sessions are newest-created first, a running session does not
+ * move its row.
  *
  * With sources the rows name their launch host, so a remote-owned
  * project's "+" cannot fall back to this hub
@@ -946,8 +981,10 @@ export function revealExpansionIds(
   liveFoldOf: (ref: string) => string | undefined,
   ref: string,
   mode: RailGroupingMode,
-  options?: { rowsUnderProjectNode?: boolean },
+  options?: { rowsUnderProjectNode?: boolean; now?: number; weekStartsOn?: number },
 ): string[] {
+  const now = options?.now ?? Date.now();
+  const weekStartsOn = options?.weekStartsOn;
   for (const p of projects) {
     const pathToRef = (row: RailSession): [RailSession, ...RailSession[]] | undefined => {
       if (row.ref === ref) return [row];
@@ -963,13 +1000,20 @@ export function revealExpansionIds(
     if (!path) continue;
     const carrier = path[0];
     const originalFolds = path.slice(0, -1).map((row) => projectRowId(p.key, row.ref));
+    const carrierDateFold = (containerId: string) =>
+      archiveDateFoldId(containerId, archiveDateBucket(archivedSessionAnchor(carrier), now, weekStartsOn));
     // An archived-tier row renders in the Archived sessions section's
     // archived-group fold (archivedSessionGroups), never under the flat or
     // grouped project branch, whatever mode the rail is in - unless these
     // projects render every row under their own node (whole-archived
-    // projects do; see archivedProjectNodes).
-    if (!options?.rowsUnderProjectNode && isArchivedTier(carrier)) return [archivedGroupId(p.key), ...originalFolds];
+    // projects do; see archivedProjectNodes). Both shapes group archived rows
+    // under a calendar fold, which the reveal opens on the way to the row.
+    if (!options?.rowsUnderProjectNode && isArchivedTier(carrier)) {
+      const groupId = archivedGroupId(p.key);
+      return [groupId, carrierDateFold(groupId), ...originalFolds];
+    }
     const id = projectNodeExpansionKey(p.key);
+    if (options?.rowsUnderProjectNode) return [id, carrierDateFold(id), ...originalFolds];
     const carrierHost = carrier.host_id;
     if (mode === "host-project") return [hostGroupId(carrierHost), hostProjectCopyId(id, carrierHost)];
     if (mode === "project-host") {
@@ -1068,6 +1112,45 @@ function archivedGroupId(key: string): string {
   return `archivedgroup:${key}`;
 }
 
+/** The expansion id of one calendar fold inside an archived project/group. */
+export function archiveDateFoldId(containerId: string, bucket: ArchiveDateBucket): string {
+  return `${containerId}:date:${bucket}`;
+}
+
+/** Groups one project's archived rows into its non-empty calendar folds, in
+ * the fixed bucket order. Each fold starts expanded; forks stay nested under
+ * their session rows. */
+function archiveDateNodes(
+  sessions: readonly RailSession[],
+  containerId: string,
+  projectKey: string,
+  isExpanded: IsExpanded,
+  now: number,
+  weekStartsOn?: number,
+): RailNode[] {
+  const byBucket = new Map<ArchiveDateBucket, RailSession[]>();
+  for (const session of sessions) {
+    const bucket = archiveDateBucket(archivedSessionAnchor(session), now, weekStartsOn);
+    const rows = byBucket.get(bucket);
+    if (rows) rows.push(session);
+    else byBucket.set(bucket, [session]);
+  }
+  return ARCHIVE_DATE_BUCKETS.flatMap((bucket): RailNode[] => {
+    const rows = byBucket.get(bucket);
+    if (!rows || rows.length === 0) return [];
+    const id = archiveDateFoldId(containerId, bucket);
+    return [
+      {
+        id,
+        kind: "archive-date",
+        bucket,
+        expanded: isExpanded(id, true),
+        children: rows.map((session) => toArchivedSessionNode(session, isExpanded, projectKey)),
+      },
+    ];
+  });
+}
+
 /** For each project (active or test-run) holding archived-tier sessions, one
  * branch under the project's own name revealing just those. They already ride
  * the active project's loaded root - unlike whole archived projects, which
@@ -1079,9 +1162,12 @@ export function archivedSessionGroups(
   projects: readonly RailProject[],
   isExpanded: IsExpanded,
   sources: readonly Source[],
+  now: number = Date.now(),
+  weekStartsOn?: number,
 ): ProjectRailNode[] {
   const labels = projectDisplayLabels(projects);
   const groups: ProjectRailNode[] = [];
+  const dayKey = archiveDateDayKey(now);
   for (const p of projects) {
     const archived = p.sessions.filter(isArchivedTier);
     if (archived.length === 0) continue;
@@ -1089,15 +1175,17 @@ export function archivedSessionGroups(
     const displayName = labels.get(p.key);
     const expanded = isExpanded(id, false);
     const spawnHost = projectLaunchHost(p, sources);
-    const children = projectChildren(p, isExpanded, "archived-group", () => [
-      ...archived.map((n) => toArchivedSessionNode(n, isExpanded, p.key)),
-      ...projectOverflowNode(id, p, ["archived"]),
-    ]);
+    const children = projectChildren(p, isExpanded, `archived-group:${dayKey}`, () =>
+      archiveFoldChildren(
+        archiveDateNodes(archived, id, p.key, isExpanded, now, weekStartsOn),
+        projectOverflowNode(id, p, ["archived"]),
+      ),
+    );
     // The launch host rides the node cache's key, so a manifest that
     // reorders or renames sources rebuilds the row instead of serving a
     // stale host (the same reason host-branches' variant carries a
     // sources signature).
-    const variant = `archived-group:${sourcesSignature(sources)}`;
+    const variant = `archived-group:${sourcesSignature(sources)}:${dayKey}`;
     const cached = projectNodeCache
       .get(p as object)
       ?.get(isExpanded)
@@ -1172,8 +1260,11 @@ export function archivedProjectNodes(
   projectDetails: ReadonlyMap<string, RailProject>,
   isExpanded: IsExpanded,
   sources: readonly Source[],
+  now: number = Date.now(),
+  weekStartsOn?: number,
 ): ProjectRailNode[] {
   const labels = projectDisplayLabels(projects);
+  const dayKey = archiveDateDayKey(now);
   return projects.map((p) => {
     const id = projectNodeExpansionKey(p.key);
     const detail = projectDetails.get(p.key);
@@ -1181,10 +1272,12 @@ export function archivedProjectNodes(
     if (detail) {
       // The hydrated detail is the authority on both the rows and what was
       // capped away from them - the stub carried neither.
-      children = projectChildren(detail, isExpanded, "archived-detail", () => [
-        ...detail.sessions.map((n) => toArchivedSessionNode(n, isExpanded, detail.key)),
-        ...projectOverflowNode(id, detail, ["current", "recent", "archived"]),
-      ]);
+      children = projectChildren(detail, isExpanded, `archived-detail:${dayKey}`, () =>
+        archiveFoldChildren(
+          archiveDateNodes(detail.sessions, id, detail.key, isExpanded, now, weekStartsOn),
+          projectOverflowNode(id, detail, ["current", "recent", "archived"]),
+        ),
+      );
     } else if ((p.session_count ?? 0) > 0) {
       children = projectChildren(p, isExpanded, "archived-loading", () => [{ id: `${id}:loading`, kind: "loading" }]);
     } else {
@@ -1193,7 +1286,7 @@ export function archivedProjectNodes(
     const displayName = labels.get(p.key);
     const expanded = isExpanded(id, false);
     const spawnHost = projectLaunchHost(p, sources);
-    const variant = `archived-project:${sourcesSignature(sources)}`;
+    const variant = `archived-project:${sourcesSignature(sources)}:${dayKey}`;
     const cached = projectNodeCache
       .get(p as object)
       ?.get(isExpanded)

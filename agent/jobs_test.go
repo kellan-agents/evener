@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,28 @@ func newTestJM(t *testing.T) *jobManager {
 	}
 	freezeClock(jm)
 	return jm
+}
+
+// Feeds arriving after a job's exit must not resurrect offset-guard state for
+// the exited job: a pump tail blocked on the manager lock while the job exited
+// must not re-arm the guard so a second late feed gets dropped. The offset
+// state lives on the run and dies with it.
+func TestLateFeedsAfterJobExitDoNotResurrectOffsetGuard(t *testing.T) {
+	t.Parallel()
+	jm := newTestJM(t)
+	var notified []jobNotification
+	jm.enqueue = func(n jobNotification) { notified = append(notified, n) }
+
+	rec, _ := jm.createShell(createShellOpts{Command: "x"})
+	runningJobByID(t, jm, rec.JobID)
+	jm.feedJobOutput(rec.JobID, []byte("hello\n"), 6)
+	finishRunningTestJob(t, jm, rec.JobID)
+	baseline := len(notified) // the job's own completion notice, if any
+	jm.feedJobOutput(rec.JobID, []byte("late1\n"), 11)
+	jm.feedJobOutput(rec.JobID, []byte("late2\n"), 5)
+	if len(notified) != baseline {
+		t.Fatalf("late feeds after exit produced %d new notifications (baseline %d); the offset guard must not outlive the job", len(notified), baseline)
+	}
 }
 
 func TestCreateJobOutputRetriesWithoutOverwritingCollision(t *testing.T) {
@@ -451,7 +474,7 @@ func TestJobManagerReadOutputPagePagesBackwards(t *testing.T) {
 	_, _ = jm.running[rec.JobID].output.Append([]byte("0123456789"))
 
 	// An omitted selector reads the latest window.
-	w, found, err := jm.readOutputPage(rec.JobID, nil, 4)
+	w, _, found, err := jm.readOutputPage(rec.JobID, nil, 4)
 	if err != nil || !found {
 		t.Fatalf("tail window: %v", err)
 	}
@@ -461,7 +484,7 @@ func TestJobManagerReadOutputPagePagesBackwards(t *testing.T) {
 
 	// Each earlier page ends where the previous one began.
 	before := int64(6)
-	w, found, err = jm.readOutputPage(rec.JobID, &before, 4)
+	w, _, found, err = jm.readOutputPage(rec.JobID, &before, 4)
 	if err != nil || !found {
 		t.Fatalf("page: %v", err)
 	}
@@ -470,12 +493,58 @@ func TestJobManagerReadOutputPagePagesBackwards(t *testing.T) {
 	}
 
 	before = 2
-	w, found, err = jm.readOutputPage(rec.JobID, &before, 4)
+	w, _, found, err = jm.readOutputPage(rec.JobID, &before, 4)
 	if err != nil || !found {
 		t.Fatalf("head page: %v", err)
 	}
 	if string(w.Content) != "01" || w.Start != 0 || w.End != 2 {
 		t.Fatalf("head page = %+v, want 01 [0,2)", w)
+	}
+}
+
+// Not parallel: AllocsPerRun counts allocations across the process.
+func TestJobManagerRecordForReadClonesOnlyRequestedJob(t *testing.T) {
+	const jobs = 64
+	dir := t.TempDir()
+	events := make([]jobstore.Event, jobs)
+	for i := range events {
+		events[i] = jobstore.Event{Kind: jobstore.EventJobStarted, Type: jobstore.JobShell, JobID: "job_" + strconv.Itoa(i)}
+	}
+	exit := 0
+	events = append(events, jobstore.Event{Kind: jobstore.EventJobFinished, JobID: "job_0", Status: jobstore.StatusCompleted, ExitCode: &exit})
+	path := s1cov_writeJobLog(t, dir, testOwnerSessionID, events...)
+	jm, err := newJobManagerNoSync(dir, testOwnerSessionID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = jm.close() }()
+
+	// AllocsPerRun warms the fold first. A whole snapshot would allocate at
+	// least one record per job for either the lookup or the miss.
+	allocs := testing.AllocsPerRun(5, func() {
+		_, rec, err := jm.recordForRead("job_0")
+		if err != nil || rec == nil || rec.ExitCode == nil || *rec.ExitCode != 0 {
+			t.Fatalf("settled read = %+v, %v", rec, err)
+		}
+		*rec.ExitCode = 1
+		if _, missing, err := jm.recordForRead("job_missing"); err != nil || missing != nil {
+			t.Fatalf("absent read = %+v, %v", missing, err)
+		}
+	})
+	if allocs >= jobs {
+		t.Fatalf("one warm hit and miss allocated %.0f times for %d jobs", allocs, jobs)
+	}
+	if err := jm.store.Append(jobstore.Event{Kind: jobstore.EventJobStarted, Type: jobstore.JobShell, JobID: "job_missing"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, rec, err := jm.recordForRead("job_missing"); err != nil || rec == nil {
+		t.Fatalf("appended job = %+v, %v", rec, err)
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, rec, err := jm.recordForRead("job_0"); err != nil || rec != nil {
+		t.Fatalf("truncated journal read = %+v, %v", rec, err)
 	}
 }
 
@@ -496,14 +565,14 @@ func TestJobManagerReadOutputPageTerminalLog(t *testing.T) {
 	// The terminal path pages through the on-disk log the same way the live
 	// path pages through the output store.
 	before := int64(6)
-	w, found, err := jm.readOutputPage(rec.JobID, &before, 6)
+	w, _, found, err := jm.readOutputPage(rec.JobID, &before, 6)
 	if err != nil || !found {
 		t.Fatalf("page: %v", err)
 	}
 	if string(w.Content) != "hello\n" || w.Start != 0 || w.End != 6 || w.TotalBytes != 12 {
 		t.Fatalf("terminal page = %+v, want hello\\n [0,6) of 12", w)
 	}
-	if _, found, err := jm.readOutputPage("job_missing", nil, 4); err != nil || found {
+	if _, _, found, err := jm.readOutputPage("job_missing", nil, 4); err != nil || found {
 		t.Fatalf("missing job found=%v err=%v, want false nil", found, err)
 	}
 }

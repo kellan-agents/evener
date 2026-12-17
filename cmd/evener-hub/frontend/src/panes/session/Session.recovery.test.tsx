@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, expect, onTestFinished, test, vi } fr
 import { resetActivitySidebarStoreForTests } from "../../shell/activitybar/activitySidebarStore";
 import { ClientProvider } from "../../shell/clientContext";
 import { conversationPaneLifetime } from "../../shell/paneLifetime";
-import { urlToPane } from "../../shell/routing";
+import { paneToURL, urlToPane } from "../../shell/routing";
 import { resetMobileViewportForTests } from "../../shell/useIsMobile";
 import { type OpenPaneRecord, resetWorkspaceStoreForTests, workspaceStore } from "../../shell/workspace";
 import { resetConnectionStoreForTests } from "../../stores/connection";
@@ -31,7 +31,7 @@ import {
   threadsStore,
 } from "../../stores/threads";
 import { ALL_CAPABILITIES as CAPABILITIES } from "../../threadTestUtils";
-import { Toast } from "../../widgets";
+import { PaneScaffold, Toast } from "../../widgets";
 import ReadOnlyTranscript from "../transcript/testing/CommittedTranscript";
 import { resumeCascadeScope } from "../zoom/actions";
 import { ConversationBody, type ConversationSeat } from "./ConversationBody";
@@ -543,17 +543,84 @@ test("a reconciliation-failed Send-resumes face keeps its recovery notice", asyn
   expect(sendResumesModel(ref)).toBe(true);
 });
 
-// Every descendant read carries mutationStateAuthoritative=false, so a plain
-// "is this ref retained?" test would put the owner notice on every subagent
-// pane. The notice belongs only to a child that actually has work its owner
-// must reconcile.
-test.each(["active", "idle"])("a retained %s child with nothing uncertain shows no owner alert", async (status) => {
+// An owner whose harness generation failed (a restore the vendor could not
+// serve, or a vendor that exited mid-flight) serves a read-only transcript
+// and names the reason in the envelope's failure title. Without this notice
+// the conversation sits silently read-only: Send is gone and nothing explains
+// the state or the way out.
+test("a conversation whose harness generation failed explains itself", async () => {
+  const fake = connectReadyFakeClient();
+  const ref = "local:harness-generation-failed";
+  const title = "Saved conversation. This harness could not restore its session.";
+  fake.on("thread/read", () =>
+    readResponse(ref, {
+      status: { type: "systemError" },
+      evener: {
+        ref,
+        capabilities: { ...CAPABILITIES, send: false, steer: false, queue: false, goal: false },
+        failure: { title },
+        queue: { revision: 0 },
+      },
+    }),
+  );
+  render(
+    <ClientProvider client={fake}>
+      <Session params={{ ref }} paneId="p1" focused={true} />
+    </ClientProvider>,
+  );
+  await waitFor(() => expect(threadsStore.getState().threads.get(ref)?.status.type).toBe("systemError"));
+  const notice = await screen.findByTestId("harness-failure-notice");
+  expect(notice.textContent).toContain(title);
+});
+
+// Every descendant read carries mutationStateAuthoritative=false. The child
+// belongs to its parent agent, so the footer routes there instead of mounting
+// a composer the session cannot accept; it is not a red error alert.
+test.each(["active", "idle"])(
+  "a retained %s child with nothing uncertain has no composer and no owner alert",
+  async (status) => {
+    vi.mocked(ComposerModule.Composer).mockRestore();
+    const fake = connectReadyFakeClient();
+    fake.on("thread/read", () =>
+      readResponse("local:quiet-child", {
+        status: { type: status },
+        evener: {
+          ref: "local:quiet-child",
+          capabilities: CAPABILITIES,
+          kind: "subagent",
+          parentRef: "local:parent",
+          instanceId: "parent-instance",
+          mutationStateAuthoritative: false,
+          queue: { revision: 1 },
+        },
+      }),
+    );
+    render(
+      <ClientProvider client={fake}>
+        <Session params={{ ref: "local:quiet-child" }} paneId="p1" focused={true} />
+      </ClientProvider>,
+    );
+    await waitFor(() => expect(threadsStore.getState().threads.has("local:quiet-child")).toBe(true));
+    await flushPendingTurnsProjectionForTests();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("composer-form")).toBeNull();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Open parent" }));
+    await waitFor(() =>
+      expect(urlToPane(window.location.pathname)).toMatchObject({ type: "session", params: { ref: "local:parent" } }),
+    );
+  },
+);
+
+test("a parent-served delegate without instanceId keeps the handoff", async () => {
+  vi.mocked(ComposerModule.Composer).mockRestore();
   const fake = connectReadyFakeClient();
   fake.on("thread/read", () =>
-    readResponse("local:quiet-child", {
-      status: { type: status },
+    readResponse("local:legacy-child", {
+      status: { type: "active" },
       evener: {
-        ref: "local:quiet-child",
+        ref: "local:legacy-child",
         capabilities: CAPABILITIES,
         kind: "subagent",
         parentRef: "local:parent",
@@ -564,29 +631,32 @@ test.each(["active", "idle"])("a retained %s child with nothing uncertain shows 
   );
   render(
     <ClientProvider client={fake}>
-      <Session params={{ ref: "local:quiet-child" }} paneId="p1" focused={true} />
+      <Session params={{ ref: "local:legacy-child" }} paneId="p1" focused={true} />
     </ClientProvider>,
   );
-  await waitFor(() => expect(threadsStore.getState().threads.has("local:quiet-child")).toBe(true));
+  await waitFor(() => expect(threadsStore.getState().threads.has("local:legacy-child")).toBe(true));
   await flushPendingTurnsProjectionForTests();
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByTestId("composer-form")).toBeNull();
+  expect(screen.getByRole("button", { name: "Open parent" })).toBeTruthy();
 });
 
 test.each(["active", "idle"])("retained %s child preserves uncertainty until its owner releases it", async (status) => {
   vi.mocked(SessionChromeModule.SessionChrome).mockRestore();
+  vi.mocked(ComposerModule.Composer).mockRestore();
   const mutationId = await seedPendingSend(mutationStorage, "local:retained-child");
   await mutationStorage.markUnknown(mutationId, "blockedUnknown");
   const fake = connectReadyFakeClient();
   let resumed = false;
-  let owned = true;
+  let released = false;
   fake.on("thread/read", ({ requestGeneration }) => ({
     ...versionedReadResponse("local:retained-child", {
-      status: { type: resumed ? "idle" : owned ? status : "notLoaded" },
+      status: { type: resumed ? "idle" : released ? "notLoaded" : status },
       evener: {
         ref: "local:retained-child",
         capabilities: CAPABILITIES,
         kind: "subagent",
-        parentRef: owned ? "local:parent" : undefined,
+        parentRef: "local:parent",
+        instanceId: "parent-instance",
         mutationStateAuthoritative: resumed,
         queue: { revision: 1, clientMutationIds: resumed ? [mutationId] : [] },
       },
@@ -599,14 +669,15 @@ test.each(["active", "idle"])("retained %s child preserves uncertainty until its
   });
   render(
     <ClientProvider client={fake}>
-      <SessionChromeModule.SessionChrome ref="local:retained-child" />
       <Session params={{ ref: "local:retained-child" }} paneId="p1" focused={true} />
     </ClientProvider>,
   );
-  const refresh = await screen.findByRole("button", { name: "Refresh session" });
   await waitFor(() => expect(threadsStore.getState().threads.has("local:retained-child")).toBe(true));
   expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
-  expect(screen.getByRole("link", { name: "Open owning session" }).getAttribute("href")).toContain("parent");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByTestId("composer-form")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByRole("button", { name: "Open parent" })).toBeTruthy();
   expect(threadsStore.getState().restartBlockingObligations.size).toBe(0);
   expect(threadsStore.getState().mutationAuthorityRefs.has("local:retained-child")).toBe(false);
   await flushPendingTurnsProjectionForTests();
@@ -618,29 +689,183 @@ test.each(["active", "idle"])("retained %s child preserves uncertainty until its
     expect((await mutationStorage.getOutbox(mutationId))?.state).toBe("blockedUnknown");
   });
   expect(fake.calls.filter((call) => call.method === "thread/resume" || call.method === "turn/start")).toHaveLength(0);
-  fireEvent.click(refresh);
-  await waitFor(() => expect((refresh as HTMLButtonElement).disabled).toBe(false));
-  await flushPendingTurnsProjectionForTests();
   expect((await mutationStorage.getOutbox(mutationId))?.state).toBe("blockedUnknown");
   expect(fake.calls.filter((call) => call.method === "thread/resume")).toHaveLength(0);
   // A session retained by its owner offers no force stop anywhere in the
-  // pane: the owner directs recovery (the notice above links to it).
+  // pane: the handoff routes recovery to the parent session.
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: /session actions/i }));
   expect(screen.queryByRole("menuitem", { name: /Force shutdown/ })).toBeNull();
   await user.keyboard("{Escape}");
-  owned = false;
-  fireEvent.click(refresh);
+  released = true;
+  await act(async () => {
+    fake.emitNotification({
+      method: "evener/thread/resync",
+      params: { ref: "local:retained-child", threadId: "thr_local:retained-child" },
+    });
+  });
   await waitFor(() =>
-    expect(threadsStore.getState().threads.get("local:retained-child")?.status.type).not.toBe("notLoaded"),
+    expect(threadsStore.getState().threads.get("local:retained-child")?.status.type).toBe("notLoaded"),
   );
+  await waitFor(() => expect(screen.getByTestId("composer-form")).toBeTruthy());
+  expect(screen.queryByRole("button", { name: "Open parent" })).toBeNull();
+  expect(fake.calls.filter((call) => call.method === "thread/resume" || call.method === "turn/start")).toHaveLength(0);
   await act(async () => {
     await threadsStore.getState().resumeSession("local:retained-child");
+  });
+  await act(async () => {
+    await threadsStore.getState().refreshThread("local:retained-child");
   });
   await flushPendingTurnsProjectionForTests();
   await waitFor(async () => expect(await mutationStorage.getOutbox(mutationId)).toBeUndefined());
   expect(fake.calls.filter((call) => call.method === "thread/resume")).toHaveLength(1);
   expect(fake.calls.filter((call) => call.method === "turn/start")).toHaveLength(0);
+});
+
+test("a retained child keeps Verbosity reachable while the handoff replaces its composer", async () => {
+  vi.mocked(SessionChromeModule.SessionChrome).mockRestore();
+  vi.mocked(ComposerModule.Composer).mockRestore();
+  const fake = connectReadyFakeClient();
+  fake.on("thread/read", () =>
+    readResponse("local:quiet-child", {
+      status: { type: "active" },
+      evener: {
+        ref: "local:quiet-child",
+        capabilities: CAPABILITIES,
+        kind: "subagent",
+        parentRef: "local:parent",
+        instanceId: "parent-instance",
+        mutationStateAuthoritative: false,
+        queue: { revision: 1 },
+      },
+    }),
+  );
+  render(
+    <ClientProvider client={fake}>
+      <Session params={{ ref: "local:quiet-child" }} paneId="p1" focused={true} />
+    </ClientProvider>,
+  );
+  await waitFor(() => expect(threadsStore.getState().threads.has("local:quiet-child")).toBe(true));
+  await flushPendingTurnsProjectionForTests();
+  expect(screen.queryByTestId("composer-form")).toBeNull();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /session actions/i }));
+  expect(screen.getByRole("menuitem", { name: /Find in session/ })).toBeTruthy();
+  await user.click(screen.getByRole("menuitem", { name: /Verbosity/ }));
+  expect(screen.getByRole("dialog", { name: "Verbosity" })).toBeTruthy();
+});
+
+test("Open parent focuses an existing parent pane while the address bar already names it", async () => {
+  vi.mocked(ComposerModule.Composer).mockRestore();
+  const fake = connectReadyFakeClient();
+  fake.on("thread/read", () =>
+    readResponse("local:quiet-child", {
+      status: { type: "active" },
+      evener: {
+        ref: "local:quiet-child",
+        capabilities: CAPABILITIES,
+        kind: "subagent",
+        parentRef: "local:parent",
+        instanceId: "parent-instance",
+        mutationStateAuthoritative: false,
+        queue: { revision: 1 },
+      },
+    }),
+  );
+  const parentPane = workspaceStore.getState().openPane("session", { ref: "local:parent" }, { slot: "main" });
+  const childPane = workspaceStore.getState().openPane("session", { ref: "local:quiet-child" }, { slot: "secondary" });
+  workspaceStore.getState().focusPane(childPane);
+  const parentURL = paneToURL("session", { ref: "local:parent" });
+  if (parentURL === null) throw new Error("missing parent route");
+  window.history.replaceState({}, "", parentURL);
+  function ParentPane() {
+    const focused = useSyncExternalStore(
+      workspaceStore.subscribe,
+      () => workspaceStore.getState().focusedPaneId === parentPane,
+    );
+    return (
+      <div data-testid="parent-pane-root">
+        <PaneScaffold paneId={parentPane} focused={focused} title="Parent">
+          <div>Parent content</div>
+        </PaneScaffold>
+      </div>
+    );
+  }
+  render(
+    <ClientProvider client={fake}>
+      <ParentPane />
+      <Session params={{ ref: "local:quiet-child" }} paneId={childPane} focused={true} />
+    </ClientProvider>,
+  );
+  await waitFor(() => expect(threadsStore.getState().threads.has("local:quiet-child")).toBe(true));
+  await flushPendingTurnsProjectionForTests();
+  expect(workspaceStore.getState().focusedPaneId).toBe(childPane);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Open parent" }));
+  await waitFor(() => expect(workspaceStore.getState().focusedPaneId).toBe(parentPane));
+  await waitFor(() => expect(screen.getByTestId("parent-pane-root").contains(document.activeElement)).toBe(true));
+});
+
+test("an independent fork keeps its composer when disconnect clears mutation authority", async () => {
+  vi.mocked(ComposerModule.Composer).mockRestore();
+  const fake = connectReadyFakeClient();
+  const ref = "local:fork-child";
+  fake.on("thread/read", () =>
+    readResponse(ref, {
+      status: { type: "active" },
+      evener: {
+        ref,
+        capabilities: CAPABILITIES,
+        kind: "fork",
+        parentRef: "local:parent",
+        mutationStateAuthoritative: true,
+        queue: { revision: 1 },
+      },
+    }),
+  );
+  render(
+    <ClientProvider client={fake}>
+      <Session params={{ ref }} paneId="p1" focused={true} />
+    </ClientProvider>,
+  );
+  await waitFor(() => expect(threadsStore.getState().threads.has(ref)).toBe(true));
+  expect(threadsStore.getState().mutationAuthorityRefs.has(ref)).toBe(true);
+  expect(screen.getByTestId("composer-form")).toBeTruthy();
+  act(() => threadsStore.setState({ mutationAuthorityRefs: new Set() }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Open parent" })).toBeNull());
+  expect(screen.getByTestId("composer-form")).toBeTruthy();
+});
+
+test("a released delegate in its own daemon keeps its composer when disconnect clears authority", async () => {
+  vi.mocked(ComposerModule.Composer).mockRestore();
+  const fake = connectReadyFakeClient();
+  const ref = "local:released-delegate";
+  fake.on("thread/read", () =>
+    readResponse(ref, {
+      id: "delegate-instance",
+      status: { type: "active" },
+      evener: {
+        ref,
+        instanceId: "delegate-instance",
+        capabilities: CAPABILITIES,
+        kind: "subagent",
+        parentRef: "local:parent",
+        mutationStateAuthoritative: true,
+        queue: { revision: 1 },
+      },
+    }),
+  );
+  render(
+    <ClientProvider client={fake}>
+      <Session params={{ ref }} paneId="p1" focused={true} />
+    </ClientProvider>,
+  );
+  await waitFor(() => expect(threadsStore.getState().threads.has(ref)).toBe(true));
+  expect(threadsStore.getState().mutationAuthorityRefs.has(ref)).toBe(true);
+  expect(screen.getByTestId("composer-form")).toBeTruthy();
+  act(() => threadsStore.setState({ mutationAuthorityRefs: new Set() }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Open parent" })).toBeNull());
+  expect(screen.getByTestId("composer-form")).toBeTruthy();
 });
 
 test.each(["idle", "active"])(
@@ -1288,22 +1513,25 @@ test("visible retained transcript resolves qualified job and stable delegate row
     ],
     page: { complete: true, issues: [] },
   }));
-  render(
+  const { container } = render(
     <ClientProvider client={fake}>
       <ReadOnlyTranscript params={{ ref }} paneId="retained" focused={false} />
     </ClientProvider>,
   );
-  await waitFor(() => expect(screen.getAllByTestId("entity-trigger")).toHaveLength(2));
-  expect(screen.getByText(otherJob).closest('[data-testid="entity-trigger"]')).toBeNull();
+  await waitFor(() => expect(container.querySelectorAll("a[data-entity-link]")).toHaveLength(2));
+  expect(screen.getByText(otherJob).closest("a")).toBeNull();
   await import("./index");
   act(() => {
     workspaceStore.getState().openPane("session", { ref });
   });
-  fireEvent.click(screen.getByRole("button", { name: "Open job log" }));
+  const jobLink = container.querySelector(`a[href="job:${jobId}"]`);
+  const agentLink = container.querySelector(`a[href="agent:${delegateId}"]`);
+  if (!jobLink || !agentLink) throw new Error("missing owned entity link");
+  fireEvent.click(jobLink);
   expect(workspaceStore.getState().panes.filter((p) => p.type === "transcript")).toEqual(
     expect.arrayContaining([expect.objectContaining({ params: { ref: "job:provided-ref", parentRef: ref } })]),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Open delegate transcript" }));
+  fireEvent.click(agentLink);
   expect(workspaceStore.getState().panes.filter((p) => p.type === "session")).toEqual(
     expect.arrayContaining([expect.objectContaining({ params: { ref: "source:opaque-child" } })]),
   );

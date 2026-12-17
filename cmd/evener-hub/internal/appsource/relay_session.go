@@ -3,13 +3,14 @@ package appsource
 import (
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"primeradiant.com/evener/appwire"
+	"primeradiant.com/evener/internal/appserver"
 )
 
 // ObserveRelayCaptureAppend, when non-nil, runs after a notification has been
@@ -535,7 +536,9 @@ func (s *relaySession) readWithRoutePublication(
 	// a binding-retention read passes false so an unwatched session does not
 	// count a subscriber that cannot answer its approval cards. Recovery
 	// derives its own demand from the leases rather than these params.
+	appserver.MarkSlowRead(ctx, "daemon", appwire.Ref{})
 	response, err := readThreadWindowTransfer(ctx, connection.client, params)
+	appserver.MarkSlowRead(ctx, "hub", appwire.Ref{})
 	if err != nil {
 		s.runDemandRollback(rollback)
 		s.cancelCapture(capture)
@@ -999,7 +1002,7 @@ func (s *relaySession) recoveryReadPlanLocked() []appwire.ThreadReadParams {
 			}
 		}
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		params := relayMetadataReadParams(demanded[key].Params)
 		params.Subscribe = true

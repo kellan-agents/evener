@@ -33,9 +33,28 @@ type probeDaemonConfig struct {
 	childWatches map[string][]agent.WatchStatusInfo
 }
 
-func startProbeDaemon(t *testing.T, cfg probeDaemonConfig) (*StatusProber, rendezvous.Entry) {
+// drainProberPoolAtCleanup closes the prober's pooled connections when the
+// test finishes: a pooled prober holds live sockets that closing the
+// fixture's listener never touches, and a fuzz worker iterating probe
+// scenarios would otherwise accumulate them. Each close runs on its own so
+// a stalled peer's close handshake cannot hang cleanup.
+func drainProberPoolAtCleanup(t testing.TB, prober *StatusProber) {
+	t.Cleanup(func() {
+		for _, conn := range prober.pooled {
+			retireProbeConn(conn)
+		}
+	})
+}
+
+const probeDaemonTestToken = "probe-daemon-test-token"
+
+func startProbeDaemon(t testing.TB, cfg probeDaemonConfig) (*StatusProber, rendezvous.Entry) {
 	t.Helper()
-	srv := server.NewServer(server.ServerConfig{HubToken: cfg.hubToken})
+	token := cfg.hubToken
+	if token == "" {
+		token = probeDaemonTestToken
+	}
+	srv := server.NewServer(server.ServerConfig{HubToken: token})
 	setAppIdentity(t, srv, "local", cfg.sessionID)
 	srv.SetState(cfg.state)
 	srv.SetThreadEnvelopeSource(cfg.source)
@@ -70,9 +89,11 @@ func startProbeDaemon(t *testing.T, cfg probeDaemonConfig) (*StatusProber, rende
 	srv.RefreshThreadEnvelope()
 	httpSrv := httptest.NewServer(srv)
 	t.Cleanup(httpSrv.Close)
-	return &StatusProber{client: httpSrv.Client()}, rendezvous.Entry{
+	prober := &StatusProber{client: httpSrv.Client()}
+	drainProberPoolAtCleanup(t, prober)
+	return prober, rendezvous.Entry{
 		Endpoint: "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/rpc",
-		HubToken: cfg.hubToken,
+		HubToken: token,
 	}
 }
 
@@ -151,6 +172,7 @@ func fuzzScenarioStatusProberSendsHubTokenBearer(t *testing.T) {
 	}))
 	defer httpSrv.Close()
 	p := &StatusProber{Timeout: 500 * time.Millisecond, client: httpSrv.Client()}
+	drainProberPoolAtCleanup(t, p)
 	entry := rendezvous.Entry{Endpoint: "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/rpc", HubToken: token}
 	if !p.Probe(entry).OK {
 		t.Fatal("expected ok=true")

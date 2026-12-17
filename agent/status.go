@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"time"
 
 	"primeradiant.com/evener/agent/events"
@@ -24,7 +26,7 @@ var detailedStatusMCPServers = func(s *Session) []mcpconfig.ServerInfo { return 
 // ToolInfo describes a registered tool and its source.
 type ToolInfo struct {
 	Name   string `json:"name"`   // e.g. "shell", "linear__search"
-	Source string `json:"source"` // "core", "mcp:<server>", "custom"
+	Source string `json:"source"` // "core", "mcp:<server>", "provider", "custom"
 }
 
 // PluginInfo summarizes a loaded plugin.
@@ -217,7 +219,7 @@ type DetailedStatus struct {
 	Commands         []appwire.CommandDescriptor `json:"commands,omitzero"`
 	SkillCatalog     []skill.Descriptor          `json:"skill_catalog,omitempty"`
 	SkillDiagnostics []skill.Diagnostic          `json:"skill_diagnostics,omitempty"`
-	Tools            []ToolInfo                  `json:"tools,omitempty"`   // every registered tool and its source
+	Tools            []ToolInfo                  `json:"tools,omitempty"`   // every callable tool and its source
 	MCP              []mcpconfig.ServerInfo      `json:"mcp,omitempty"`     // connected MCP servers
 	Skills           []skill.SkillMeta           `json:"skills,omitempty"`  // discovered skills, sorted by name
 	Plugins          []PluginInfo                `json:"plugins,omitempty"` // loaded plugins
@@ -235,6 +237,84 @@ type DetailedStatus struct {
 
 const detailedStatusTerminalJobsLimit = 50
 
+func (s *Session) mcpServerInfos() []mcpconfig.ServerInfo {
+	if s.mcpMgr == nil {
+		return nil
+	}
+	return detailedStatusMCPServers(s)
+}
+
+// availableToolNamesLocked returns the canonical names of tools this session
+// can call: tools advertised directly (including deferred tools offered through
+// tool_search) and, when run_code is advertised, registered tools its nested
+// bridge can invoke. Caller holds s.mu.
+func (s *Session) availableToolNamesLocked() map[string]bool {
+	if s == nil || s.reg == nil {
+		return map[string]bool{}
+	}
+	if len(s.cachedToolDefs) == 0 {
+		return s.reg.RegisteredNames()
+	}
+	nameMap := s.toolNameMap()
+	available := make(map[string]bool, len(s.cachedToolDefs))
+	runCodeAdvertised := false
+	for _, def := range s.cachedToolDefs {
+		canonical := canonicalToolName(def.Name, nameMap)
+		if canonical == "" {
+			continue
+		}
+		available[canonical] = true
+		if canonical == "run_code" {
+			runCodeAdvertised = true
+		}
+	}
+	if !runCodeAdvertised {
+		return available
+	}
+	resultTool := s.resultToolName()
+	for name := range s.reg.RegisteredNames() {
+		if !isCodeForbiddenTool(name, resultTool) {
+			available[name] = true
+		}
+	}
+	return available
+}
+
+// registeredToolInfos returns every callable tool and its source: core for the
+// session's built-in set, mcp:<server> for an MCP-provided tool, and custom for
+// anything else. Both DetailedStatus and a subagent's session-start event read
+// the same inventory.
+func (s *Session) registeredToolInfos(servers []mcpconfig.ServerInfo) []ToolInfo {
+	mcpToolServer := map[string]string{}
+	for _, srv := range servers {
+		for _, toolName := range srv.Tools {
+			mcpToolServer[toolName] = srv.Name
+		}
+	}
+	s.mu.Lock()
+	available := s.availableToolNamesLocked()
+	s.mu.Unlock()
+	nativeWebSearch := s.providerNativeWebSearchEnabled(s.currentProfile())
+	var out []ToolInfo
+	for _, name := range s.reg.Names() {
+		if !available[name] || (nativeWebSearch && name == "web_search") {
+			continue
+		}
+		source := "custom"
+		if s.coreToolNames[name] {
+			source = "core"
+		} else if srv, ok := mcpToolServer[name]; ok {
+			source = "mcp:" + srv
+		}
+		out = append(out, ToolInfo{Name: name, Source: source})
+	}
+	if nativeWebSearch {
+		out = append(out, ToolInfo{Name: "web_search", Source: "provider"})
+	}
+	slices.SortFunc(out, func(a, b ToolInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return out
+}
+
 // DetailedStatus builds a snapshot of the session's loaded tools, MCP servers,
 // skills, plugins, hooks, jobs, and public agent names.
 func (s *Session) DetailedStatus() DetailedStatus {
@@ -242,11 +322,7 @@ func (s *Session) DetailedStatus() DetailedStatus {
 	now := s.sclock().Now().UTC()
 	// Loaded winners, not a fresh filesystem scan: completion advertises exactly
 	// the inventory this session resolves when it consumes a selected name.
-	names := make([]string, 0, len(s.pluginCommands))
-	for name := range s.pluginCommands {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(s.pluginCommands))
 	for _, name := range names {
 		cmd := s.pluginCommands[name]
 		ds.Commands = append(ds.Commands, appwire.CommandDescriptor{
@@ -255,28 +331,8 @@ func (s *Session) DetailedStatus() DetailedStatus {
 		})
 	}
 
-	// Build MCP tool → server name map for tool categorization.
-	mcpToolServer := map[string]string{}
-	if s.mcpMgr != nil {
-		servers := detailedStatusMCPServers(s)
-		ds.MCP = servers
-		for _, srv := range servers {
-			for _, toolName := range srv.Tools {
-				mcpToolServer[toolName] = srv.Name
-			}
-		}
-	}
-
-	// Categorize registered tools.
-	for _, name := range s.reg.Names() {
-		source := "custom"
-		if s.coreToolNames[name] {
-			source = "core"
-		} else if srv, ok := mcpToolServer[name]; ok {
-			source = "mcp:" + srv
-		}
-		ds.Tools = append(ds.Tools, ToolInfo{Name: name, Source: source})
-	}
+	ds.MCP = s.mcpServerInfos()
+	ds.Tools = s.registeredToolInfos(ds.MCP)
 
 	// Inspection retains every winner; completion uses only the user view, and
 	// only for skills this session can actually load (a session without the
@@ -332,9 +388,7 @@ func (s *Session) DetailedStatus() DetailedStatus {
 		})
 	}
 	// Sort HookEvents by event name for deterministic output.
-	sort.Slice(ds.HookEvents, func(i, j int) bool {
-		return ds.HookEvents[i].Event < ds.HookEvents[j].Event
-	})
+	slices.SortFunc(ds.HookEvents, func(a, b HookEventStatus) int { return cmp.Compare(a.Event, b.Event) })
 
 	// Jobs.
 	if s.jobManager != nil {
@@ -362,7 +416,7 @@ func (s *Session) DetailedStatus() DetailedStatus {
 	for name := range s.pluginAgents {
 		ds.Agents = append(ds.Agents, name)
 	}
-	sort.Strings(ds.Agents)
+	slices.Sort(ds.Agents)
 
 	ds.TurnSlots = turnSlotOccupancyOf(s)
 
@@ -463,30 +517,24 @@ func SessionOwnedDelegateIDs(ctx context.Context, stateDir, sessionID string) ([
 		}
 		out = append(out, id)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
 // LoadSessionDelegateStatus projects a cold session's stable delegate rows
 // from the root journal without constructing a Session or opening an
-// append-capable store. ctx is checked between decoded delegate-journal
-// records the same way the job-activity tree loader's scans are; pass
-// context.Background() when no request-scoped context is available.
-func LoadSessionDelegateStatus(ctx context.Context, stateDir, sessionID string) ([]DelegateStatusInfo, []string, error) {
-	meta, err := schema.LoadSessionMeta(stateDir, sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
+// append-capable store. meta is the metadata the caller already decoded for
+// sessionID; it carries the activity root, so the projection never reopens
+// meta.json. ctx is checked between decoded delegate-journal records the same
+// way the job-activity tree loader's scans are; pass context.Background() when
+// no request-scoped context is available.
+func LoadSessionDelegateStatus(ctx context.Context, stateDir, sessionID string, meta schema.SessionMeta) ([]DelegateStatusInfo, []string, error) {
 	rootID := activityRootIDFromMeta(sessionID, meta)
 	rows, diagnostics, err := loadHistoricalStableActivityWithAttention(ctx, stateDir, rootID, sessionID)
 	if err != nil {
 		return nil, nil, err
 	}
-	ids := make([]string, 0, len(rows))
-	for id := range rows {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
+	ids := slices.Sorted(maps.Keys(rows))
 	out := make([]DelegateStatusInfo, 0, len(ids))
 	now := time.Now().UTC()
 	for _, id := range ids {

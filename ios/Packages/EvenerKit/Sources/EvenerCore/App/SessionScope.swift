@@ -3,6 +3,12 @@ import AppWireTypes
 import Foundation
 import Observation
 
+public struct DelegateConversationIdentity: Equatable, Sendable {
+    public let alias: String?
+    public let parentRef: String
+    public let parentName: String?
+}
+
 // The thread store is what the mutation layer reads the session through and
 // settles by: its `model` is the thread, and its `reread()` is the
 // authoritative latest-window read.
@@ -12,8 +18,20 @@ extension ThreadStore: MutationThreadSource {
         return model
     }
 
+    public var provisionalTarget: MutationTarget? {
+        // A history the hub keeps failing, or will never serve, has no read
+        // coming that could settle a message.
+        guard readFailure?.permanent != true, model?.history?.failed == nil,
+              readFailure?.errorInfo != ErrorInfo.transcriptHistoryFailed.rawValue else { return nil }
+        return model.map(MutationTarget.init) ?? restoredTarget ?? MutationTarget(ref: ref, threadId: "", instanceId: nil)
+    }
+
     public func reread() async throws -> ThreadHistoryReadResponse {
         try await readLatestWindow()
+    }
+
+    public func observeReadFailures(_ observer: (@MainActor (any Error) -> Void)?) {
+        readFailureObserver = observer
     }
 }
 
@@ -52,10 +70,16 @@ public final class SessionScope {
     public let composer: ComposerStore
     public internal(set) var runningComposerCommand = false
     @ObservationIgnored var modelCatalogNeedsRefresh = false
+    /// The last successful model catalog read for this session, so views can
+    /// name the session's model without another read.
+    public internal(set) var knownModelCatalog: ModelListResponse?
     /// The questions the session waits on and the answers in progress.
     public let questions: QuestionStore
     /// Allow and Deny for the session's pending approvals.
     public let approvals: ApprovalStore
+    /// The harness permission choices the session waits on, answered with
+    /// the options the harness offered.
+    public let acpPermissions: AcpPermissionStore
     /// The agent's plan. Nil until the thread has been read, and replaced
     /// when the session comes back under another thread. Call `start()` on
     /// it while the list is on screen.
@@ -72,12 +96,13 @@ public final class SessionScope {
     @ObservationIgnored private var madeNotes = false
     @ObservationIgnored private var madePresentation = false
     @ObservationIgnored private var closed = false
-    @ObservationIgnored private var openedForReading = false
+    @ObservationIgnored private(set) var openedForReading = false
     @ObservationIgnored private var deleted = false
     @ObservationIgnored private var checkpointRead: Task<Void, Never>?
     @ObservationIgnored private var questionBodyRead: Task<Void, Never>?
     @ObservationIgnored private var checkpointWrite: Task<Void, Never>?
     @ObservationIgnored private var lastCheckpoint: ConversationCheckpoint?
+    @ObservationIgnored private var savingStopped = false
 
     init(ref: String, context: SessionScopeContext) {
         self.ref = ref
@@ -95,8 +120,10 @@ public final class SessionScope {
         self.composer = composer
         questions = QuestionStore(source: thread) { [composer] text in try composer.sendText(text) }
         approvals = ApprovalStore(ref: ref, source: thread, transport: context.mutations.transport)
+        acpPermissions = AcpPermissionStore(ref: ref, source: thread, transport: context.mutations.transport)
         transcript = SessionTranscript(
             thread: thread, pendingInputs: { [composer] in composer.pendingInputs },
+            hubReach: context.reach,
             persistence: context.persistence, readingKey: "reading.\(hubID).\(ref)")
         // The read that settles this session's mutations is the one the
         // conversation folds.
@@ -105,12 +132,42 @@ public final class SessionScope {
             guard let saved = await cached.value, !Task.isCancelled, let self,
                   !closed, thread.model == nil, thread.readFailure?.targetDeleted != true else { return }
             transcript.restore(saved)
+            // A message written against this window is fenced on its instance.
+            thread.restoredTarget = MutationTarget(ref: ref, threadId: saved.threadID, instanceId: saved.instanceID.nonEmpty)
         }
         threadChanged()
         follow()
     }
 
     public var queueReadIssue: SavedWorkReadIssue? { context.mutations.store.readIssue }
+
+    /// Whether the hub connection is ready now.
+    public var hubConnected: Bool { context.session.isConnectionReady }
+
+    /// This conversation's own question or approval waits on the person.
+    /// Its card, at the transcript's live end, takes the place of the way on
+    /// to the next session, wherever that way is placed. A harness
+    /// permission choice is not counted: it sits in the dock, beside that
+    /// way.
+    public var awaitsQuestionOrApproval: Bool {
+        !approvals.pending.isEmpty || questions.hasPending
+            || (attention == nil && boardRow?.state == .question)
+    }
+
+    /// A pending approval stands in for Stop while the hub can take its
+    /// Deny: Deny is the way out of the decision, and Stop returns with the
+    /// composer once it is answered. A Deny pressed while the app connects
+    /// again waits for the connection, so that brief state changes nothing.
+    /// Out of the hub's reach, or while the hub reports the session's own
+    /// host away, Deny cannot reach the session, while a Stop waits until it
+    /// can, so Stop stays.
+    public var approvalTakesStopsPlace: Bool {
+        guard !approvals.pending.isEmpty, unavailableModelHost == nil else { return false }
+        switch context.reach() {
+        case .connected, .connecting, .paused: return true
+        case .unreachable, .credentialRefused, .appNeedsUpdate, .hubNeedsUpdate: return false
+        }
+    }
 
     public func retrySavedWork() {
         composer.retryRead()
@@ -130,7 +187,7 @@ public final class SessionScope {
         guard let model = thread.model, model.ref == ref else { return false }
         let identity = activity.context
         if let identity, identity.ref != ref || identity.sessionId != model.imageSessionId { return false }
-        guard model.parentRef?.isEmpty == false || identity?.delegateId.isEmpty == false else { return false }
+        guard isDelegateConversation else { return false }
         let offers = model.capabilities
         return offers.send || offers.queue || offers.steer || offers.interrupt
             || (model.mutationStateAuthoritative && model.resumeRequired)
@@ -170,6 +227,32 @@ public final class SessionScope {
     public var title: String {
         if let name = thread.model?.name, !name.isEmpty { return name }
         return boardRow?.title.nonEmpty ?? transcript.savedCheckpoint?.title ?? ""
+    }
+
+    /// A fork can also have a parent ref. It does not belong to the
+    /// parent's delegate roster.
+    public var isDelegateConversation: Bool {
+        guard let model = thread.model, model.ref == ref else { return false }
+        return model.kind == "subagent" || delegateContext(for: model) != nil
+    }
+
+    public var delegateIdentity: DelegateConversationIdentity? {
+        guard let model = thread.model, model.ref == ref else { return nil }
+        let identity = delegateContext(for: model)
+        guard model.kind == "subagent" || identity != nil else { return nil }
+        guard let parentRef = identity?.parentRef.nonEmpty ?? model.parentRef?.nonEmpty, parentRef != ref else { return nil }
+        let parent = identity?.ancestors.first { $0.ref == parentRef }
+        return DelegateConversationIdentity(
+            alias: identity?.delegateName.nonEmpty, parentRef: parentRef,
+            parentName: parent?.title.nonEmpty ?? parent?.delegateName.nonEmpty ?? context.boardRow(parentRef)?.title.nonEmpty
+        )
+    }
+
+    private func delegateContext(for model: ThreadModel) -> SessionActivityContext? {
+        // Activity and thread reads settle independently when the session behind a ref changes.
+        guard let identity = activity.context, identity.ref == ref,
+              identity.sessionId == model.imageSessionId, !identity.delegateId.isEmpty else { return nil }
+        return identity
     }
 
     // MARK: The transcript on a screen
@@ -213,7 +296,7 @@ public final class SessionScope {
             instanceId: { thread.model?.instanceId },
             savedNote: { thread.model?.humanNote ?? "" },
             working: { thread.model?.runningTurnId != nil },
-            writable: { thread.model?.capabilities.sharedNotes == true })
+            writable: { thread.model?.canEditSharedNotes == true })
     }()
 
     /// The output of one of this session's jobs, or of a job a delegate
@@ -269,6 +352,8 @@ public final class SessionScope {
             _ = questions.batches
             _ = approvals.inFlight
             _ = approvals.refreshing
+            _ = acpPermissions.inFlight
+            _ = acpPermissions.refreshing
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
@@ -292,7 +377,8 @@ public final class SessionScope {
         }
         if madeNotes { notes.sync() }
         visit?.conversationLoaded(lastTurnEndedAt: model.lastTurnEndedAt)
-        let next = Self.attention(model, questions: questions, approvals: approvals)
+        let next = Self.attention(
+            model, questions: questions, approvals: approvals, acpPermissions: acpPermissions)
         if next != attention { attention = next }
     }
 
@@ -316,11 +402,11 @@ public final class SessionScope {
     }
 
     private static func attention(
-        _ model: ThreadModel, questions: QuestionStore, approvals: ApprovalStore
+        _ model: ThreadModel, questions: QuestionStore, approvals: ApprovalStore, acpPermissions: AcpPermissionStore
     ) -> SessionAttention {
         if model.runningTurnId == nil, model.turns.last?.error != nil { return .failed }
-        if !questions.questions.isEmpty || !questions.missingBodies.isEmpty { return .question }
-        if !approvals.pending.isEmpty { return .approval }
+        if questions.hasPending { return .question }
+        if !approvals.pending.isEmpty || !acpPermissions.pending.isEmpty { return .approval }
         if model.waitingForReply { return .awaitingAnswer }
         return .nothing
     }
@@ -352,8 +438,11 @@ public final class SessionScope {
         saveConversation()
     }
 
-    private func saveConversation() {
+    private func saveConversation(forcing: Bool = false) {
         guard openedForReading, !deleted else { return }
+        // A suspended hub has already flushed its copies: a later thread
+        // change must not start a write behind a cold reader.
+        if savingStopped, !forcing { return }
         let cache = context.cache, access = context.cacheAccess
         if thread.readFailure?.targetDeleted == true {
             checkpointWrite?.cancel()
@@ -373,8 +462,18 @@ public final class SessionScope {
         }
     }
 
+    /// The hub suspended and flushed this scope's copy; automatic saves wait
+    /// until the hub resumes, while an explicit flush still saves.
+    func suspendSaving() {
+        savingStopped = true
+    }
+
+    func resumeSaving() {
+        savingStopped = false
+    }
+
     func finishSavingConversation() async {
-        saveConversation()
+        saveConversation(forcing: true)
         // Another read can supersede a save while the app is going to the
         // background. A cold reader needs the last accepted write to be durable.
         while let write = checkpointWrite {
@@ -395,13 +494,14 @@ public final class SessionScope {
     /// subscription is released.
     func close() {
         guard !closed else { return }
-        saveConversation()
+        saveConversation(forcing: true)
         closed = true
         checkpointRead?.cancel()
         questionBodyRead?.cancel()
         leftFront()
         context.mutations.detach(ref)
         approvals.dispose()
+        acpPermissions.dispose()
         tasks?.dispose()
         for store in jobOutputs.values { store.close() }
         jobOutputs.removeAll()
@@ -423,6 +523,7 @@ struct SessionScopeContext {
     let persistence: any Persistence
     let cache: ConversationCache
     let cacheAccess: ConversationCache.Access
+    let reach: @MainActor () -> HubReach
     let boardRow: @MainActor (String) -> BoardRow?
     let hostSource: @MainActor (String) -> Source?
     let imageData: @MainActor (String) async throws -> Data

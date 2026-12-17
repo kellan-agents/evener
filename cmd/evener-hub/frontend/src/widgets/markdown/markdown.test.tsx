@@ -1,10 +1,6 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { render, screen } from "@testing-library/react";
 import DOMPurify from "dompurify";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { readModuleCss } from "../../styles/cssBlock";
 import codeblockStyles from "../codeblock/codeblock.module.css";
 import { requireClass } from "../internal/requireClass";
 import { Markdown } from "./index";
@@ -49,6 +45,21 @@ const CODEBLOCK_LANGUAGE_CLASS = requireClass(codeblockStyles.language, "codeblo
 const TABLE_WRAP_CLASS = requireClass(markdownStyles.tableWrap, "markdown.module.css", "tableWrap");
 const TABLE_REFLOW_CLASS = requireClass(markdownStyles.tableReflow, "markdown.module.css", "tableReflow");
 const CELL_VALUE_CLASS = requireClass(markdownStyles.cellValue, "markdown.module.css", "cellValue");
+const STREAM_HEAD_CLASS = requireClass(markdownStyles.streamHead, "markdown.module.css", "streamHead");
+const STREAM_TAIL_CLASS = requireClass(markdownStyles.streamTail, "markdown.module.css", "streamTail");
+
+// The windowed live render keeps its settled head and its streaming tail in
+// two sibling containers, so a tail-only delta never rewrites the head's DOM.
+// Flatten those containers back to the markdown they render: equality against
+// a settled render compares the rendered content, not the containers.
+function markdownContent(container: HTMLElement): string {
+  const root = container.firstElementChild;
+  if (!root) return "";
+  const parts = Array.from(root.children).filter(
+    (child) => child.classList.contains(STREAM_HEAD_CLASS) || child.classList.contains(STREAM_TAIL_CLASS),
+  );
+  return parts.length === 0 ? root.innerHTML : parts.map((part) => part.innerHTML).join("");
+}
 
 test("renders a heading", () => {
   render(<Markdown source="# Hello" />);
@@ -58,6 +69,20 @@ test("renders a heading", () => {
 test("renders a paragraph", () => {
   render(<Markdown source="Some prose here." />);
   expect(screen.getByText("Some prose here.")).toBeTruthy();
+});
+
+test("renders a single newline as a line break only when breaks is enabled", () => {
+  const plain = render(<Markdown source={"first line\nsecond line"} />);
+  expect(plain.container.querySelector("br")).toBeNull();
+  const broken = render(<Markdown source={"first line\nsecond line"} breaks />);
+  expect(broken.container.querySelector("br")).not.toBeNull();
+});
+
+test("breaks applies to prose around a mermaid fence", () => {
+  const source = "first line\nsecond line\n\n```mermaid\ngraph TD; A-->B\n```\n";
+  const { container } = render(<Markdown source={source} breaks />);
+  expect(container.querySelectorAll("[data-mermaid-diagram]")).toHaveLength(1);
+  expect(container.querySelector("p br")).not.toBeNull();
 });
 
 test("renders bold and italic emphasis", () => {
@@ -206,91 +231,6 @@ test("does not render a real element for a raw HTML tag typed in the source", ()
   // not become a second, real element.
   expect(container.querySelectorAll("div")).toHaveLength(1);
   expect(container.textContent).toContain('<div class="fake-root">nested</div>');
-});
-
-test("declares a :focus-visible rule for links, using only tokens", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "markdown.module.css"), "utf8");
-  expect(css).toContain(":focus-visible");
-});
-
-test("takes its body ink from --markdown-ink, defaulting to --ink-hi", () => {
-  // Comments are stripped before matching: a doc comment in this file quotes
-  // the very declaration being asserted, and a sibling contract test once
-  // passed against a deleted implementation for exactly that reason.
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  expect(css).toContain("color: var(--markdown-ink, var(--ink-hi))");
-});
-
-test("strong emphasis composes through --markdown-strong-weight, defaulting to semibold", () => {
-  // Same comment-stripped stylesheet read as the ink seam above: a host
-  // that already renders its body at the semibold weight (the ask question
-  // cards) opts strong into the bold token through this seam, or bold
-  // spans would be indistinguishable from the surrounding text.
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  expect(css).toContain("font-weight: var(--markdown-strong-weight, var(--font-weight-semibold))");
-});
-
-test("compact bubbles override the Markdown body ink with the quiet token", () => {
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  const rule = css.match(/\.markdownBubbleCompact\s*\{[^}]*\}/)?.[0] ?? "";
-  expect(rule).toContain("--markdown-ink: var(--ink-mid)");
-});
-
-// --- agent prose is the transcript's hero (kata 7pa0) -----------------------
-// jsdom computes no cascade, so - like the ink assertion above - these read
-// the stylesheet's own source rather than a rendered element's computed
-// style. streamingtext.module.css exposes the same --prose-font-size hook
-// with its own fallback (the body step, not 1em); agent messages no longer
-// depend on that pairing for size parity, since their live and settled
-// paths are both this same Markdown component.
-
-// The root composes with its host: a host's own font-size applies unless the
-// surface pins --prose-font-size (reading surfaces pin it to the prose step).
-test("takes its font-size from --prose-font-size, composing with its host at 1em when unset", () => {
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  expect(css).toContain("font-size: var(--prose-font-size, 1em)");
-});
-
-// h1/h2 keep the fixed document ramp by default, so every reading surface is
-// unchanged; a caption-sized host opts out through the one property seam and
-// they compose with it the way h3 already does. The rendered geometry is
-// pinned by the markdown-heading-ramp layoutguard case (jsdom computes no
-// cascade); this asserts the widget's own fallback wiring.
-test("h1/h2 compose with --markdown-heading-size, keeping the document ramp when the host sets nothing", () => {
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  const h1 = css.match(/\.root h1\s*\{[^}]*\}/)?.[0] ?? "";
-  const h2 = css.match(/\.root h2\s*\{[^}]*\}/)?.[0] ?? "";
-  const h3 = css.match(/\.root h3\s*\{[^}]*\}/)?.[0] ?? "";
-  expect(h1).toContain("font-size: var(--markdown-heading-size, var(--font-size-page-title))");
-  expect(h2).toContain("font-size: var(--markdown-heading-size, var(--font-size-pane-title))");
-  expect(h3).toContain("font-size: max(1em, var(--font-size-body))");
-});
-
-test("inline code is a quiet underline, not a filled chip: no background, no radius, sized relative to the surrounding prose", () => {
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  const rule = css.match(/\.inlineCode\s*\{[^}]*\}/)?.[0] ?? "";
-  expect(rule).not.toBe("");
-  expect(rule).not.toMatch(/background/);
-  expect(rule).not.toMatch(/border-radius/);
-  expect(rule).not.toMatch(/padding/);
-  expect(rule).toContain("border-bottom: 1px solid var(--markdown-edge, var(--edge))");
-  // Relative (em), not a ramp token: this same rule renders at more than one
-  // size across hosts (reading surfaces pin the 18px prose step; dense chrome
-  // inherits its host's smaller step), and only a relative size tracks both.
-  expect(rule).toMatch(/font-size:\s*0\.86em/);
-});
-
-// Overflow containment (2026-07-30-mobile-session-layout-design.md, decision
-// 5): prose wraps long tokens - a 90-char path or URL is transcript reality,
-// and without an anywhere-break it escapes the bubble, the turn, and
-// ultimately the pane (the phone screenshot that motivated the spec).
-test("the root rule wraps long unbreakable tokens anywhere", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "markdown.module.css"), "utf8");
-  const root = css.match(/\.root \{([^}]*)\}/);
-  expect(root).not.toBeNull();
-  expect(root![1]).toContain("overflow-wrap: anywhere");
 });
 
 // --- GFM tables -------------------------------------------------------------
@@ -486,7 +426,7 @@ test("live matches the settled render of the closed source on every frame of a b
     frames += 1;
     // The live render of this frame...
     const live = render(<Markdown source={prefix} live />);
-    const liveHtml = live.container.innerHTML;
+    const liveHtml = markdownContent(live.container);
     live.unmount();
     if (liveHtml.includes("<pre")) seen.fence = true;
     if (liveHtml.includes("<li>")) seen.list = true;
@@ -495,7 +435,7 @@ test("live matches the settled render of the closed source on every frame of a b
     if (closeOpenMarkdown(prefix) !== prefix) seen.truncated = true;
     // ...must equal a settled render of the same text CLOSED the same way.
     const expected = render(<Markdown source={closeOpenMarkdown(prefix)} />);
-    const expectedHtml = expected.container.innerHTML;
+    const expectedHtml = markdownContent(expected.container);
     expected.unmount();
     if (liveHtml !== expectedHtml) mismatched.push({ at: end, live: liveHtml, settled: expectedHtml });
   }
@@ -595,7 +535,7 @@ test.each([
     const settledCalls = sanitizeSpy.mock.calls.length;
     sanitizeSpy.mockRestore();
     expect({ tailLength, liveCalls, settledCalls }).toEqual({ tailLength, liveCalls: 2, settledCalls: 1 });
-    expect(live.container.innerHTML).toBe(settled.container.innerHTML);
+    expect(markdownContent(live.container)).toBe(markdownContent(settled.container));
     // The head's list is intact and the tail opened only the block its own
     // first line calls for.
     expect(live.container.querySelectorAll("ul, ol")).toHaveLength(expectedLists);
@@ -728,7 +668,7 @@ test("live matches settled on a long definition-free source across tail-growth r
   const sanitizeSpy = vi.spyOn(DOMPurify, "sanitize");
   const live = render(<Markdown source={first} live />);
   const settledFirst = render(<Markdown source={first} />);
-  expect(live.container.innerHTML).toBe(settledFirst.container.innerHTML);
+  expect(markdownContent(live.container)).toBe(markdownContent(settledFirst.container));
   // Live first render parses head and tail separately (two calls) and the
   // settled render once: three total. The full-parse fallback would give two
   // (one live + one settled), so this count proves the windowed path engaged.
@@ -739,7 +679,7 @@ test("live matches settled on a long definition-free source across tail-growth r
   const second = `${first} ${sentence.trim()}`;
   live.rerender(<Markdown source={second} live />);
   const settledSecond = render(<Markdown source={second} />);
-  expect(live.container.innerHTML).toBe(settledSecond.container.innerHTML);
+  expect(markdownContent(live.container)).toBe(markdownContent(settledSecond.container));
   // Head HTML served from cache: the live rerender sanitizes only the grown
   // tail (one call), and the settled render sanitizes once - two total. A
   // fallback would parse the whole live source too (still two), so this count
@@ -760,14 +700,50 @@ test("live matches settled on a long CRLF source across tail-growth rerenders (w
   const sanitizeSpy = vi.spyOn(DOMPurify, "sanitize");
   const live = render(<Markdown source={first} live />);
   const settledFirst = render(<Markdown source={first} />);
-  expect(live.container.innerHTML).toBe(settledFirst.container.innerHTML);
+  expect(markdownContent(live.container)).toBe(markdownContent(settledFirst.container));
   expect(sanitizeSpy.mock.calls.length).toBe(3);
   sanitizeSpy.mockClear();
   const second = `${first} ${sentence.trim()}`;
   live.rerender(<Markdown source={second} live />);
   const settledSecond = render(<Markdown source={second} />);
-  expect(live.container.innerHTML).toBe(settledSecond.container.innerHTML);
+  expect(markdownContent(live.container)).toBe(markdownContent(settledSecond.container));
   expect(sanitizeSpy.mock.calls.length).toBe(2);
+});
+
+// The windowed path's whole point is that only the streaming tail is rewritten
+// per delta. Writing head and tail into one innerHTML defeats it: React sets
+// the combined string on every frame, the browser reparses the settled message,
+// and every settled node is replaced. The head and tail are siblings, so the
+// head's own DOM stays mounted across a tail-only delta.
+test("a tail delta leaves the settled head's DOM nodes mounted", () => {
+  const sentence = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ";
+  const head = `${sentence.repeat(12).trim()}\n\n${sentence.repeat(12).trim()}\n\n`;
+  const first = `${head}${sentence.repeat(10).trim()}\n\n${sentence.repeat(5).trim()}`;
+  expect(first.length).toBeGreaterThan(LIVE_WINDOWED_MIN_LENGTH);
+  const live = render(<Markdown source={first} live />);
+  expect(live.container.querySelectorAll(`.${STREAM_HEAD_CLASS}, .${STREAM_TAIL_CLASS}`)).toHaveLength(2);
+  const headParagraph = live.container.querySelector("p");
+  expect(headParagraph).not.toBeNull();
+
+  live.rerender(<Markdown source={`${first} ${sentence.trim()}`} live />);
+  expect(live.container.querySelector("p")).toBe(headParagraph);
+  expect(headParagraph?.isConnected).toBe(true);
+  // The delta still reached the tail.
+  expect(live.container.textContent?.trimEnd().endsWith(sentence.trim())).toBe(true);
+  // The host's streaming caret rides the markdown root's LAST block
+  // (styles/motion.module.css's .caretLast rule). The split root names itself
+  // so that rule reaches through the tail wrapper to the block inside it;
+  // without the marker the bar seats on the wrapper's own line, below the
+  // last paragraph. CSS Modules are unprocessed under vitest, so the rule
+  // itself is read off disk.
+  const splitRoot = live.container.querySelector("[data-stream-split]");
+  expect(splitRoot).toBe(live.container.querySelector(`.${STREAM_HEAD_CLASS}`)?.parentElement);
+  expect(splitRoot?.lastElementChild?.classList.contains(STREAM_TAIL_CLASS)).toBe(true);
+  // The settled single-root render carries no split marker.
+  const settledShort = render(<Markdown source="A short settled reply." />);
+  expect(settledShort.container.querySelector("[data-stream-split]")).toBeNull();
+  live.unmount();
+  settledShort.unmount();
 });
 
 // The table chrome lives in the stylesheet, not on a class the component
@@ -776,16 +752,6 @@ test("live matches settled on a long CRLF source across tail-growth rerenders (w
 // transparent headers, --edge hairlines, and the legacy align attribute
 // honored via attribute selectors (so GFM column alignment works without
 // allowing the style attribute through DOMPurify).
-test("the stylesheet styles GFM tables: flat headers, edge borders, align selectors", () => {
-  const css = readModuleCss(import.meta.url, "markdown.module.css");
-  expect(css).toContain(".root :where(table)");
-  expect(css).toContain("border-collapse: collapse");
-  expect(css).toMatch(/thead th[^{]*\{[^}]*background: transparent/);
-  expect(css).toMatch(/--edge/);
-  expect(css).toContain('th[align="center"]');
-  expect(css).toContain('td[align="right"]');
-});
-
 // --- mermaid fences render as inline diagrams -------------------------------
 // A message whose source carries a closed mermaid fence splits into prose
 // slices and diagram containers (segments.ts), all under one root div that

@@ -8,6 +8,7 @@ package appoverlay
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -46,6 +47,9 @@ const (
 type Change struct {
 	Method string // appwire.NotifyOverlay*
 	Params any    // the Overlay*Params without ThreadID/Ref (the server stamps them)
+	// AfterHistory is the transcript length that must reach readers before
+	// an end can remove the live text replaced by that entry.
+	AfterHistory int64
 }
 
 // Overlay is one thread's live state that is not recorded history. It is
@@ -63,6 +67,7 @@ type Overlay struct {
 	roundID         string
 	attempt         int
 	roundAuthorship *schema.TranscriptAuthorship
+	messageThrough  int64
 	// coveredRounds are the rounds whose ASSISTANT entry is recorded: their
 	// text and reasoning are history now, so later deltas are dropped.
 	// Round end forgets a round's entries in all three of coveredRounds,
@@ -256,6 +261,8 @@ func (o *Overlay) Event(ev events.SessionEvent) []Change {
 		return o.appendOutput(data.CallID, data.Delta)
 	case events.ToolCallEndData:
 		return o.endTool(data)
+	case events.CodeCallActivityData:
+		return o.appendCodeCallActivity(data)
 	case events.ToolResultImagesPersistedData:
 		return o.releaseImages(data.CallIDs)
 	default:
@@ -283,7 +290,7 @@ func (o *Overlay) Recorded(rec transcript.Record) {
 	entry := rec.Turn
 	switch entry.Kind {
 	case schema.TurnAssistant:
-		o.coverRound(entry.RoundID)
+		o.coverRound(entry.RoundID, rec.Offset+rec.Length)
 		o.learnCalls(rec)
 	case schema.TurnToolResults, schema.TurnTool:
 		for _, part := range entry.Message.Content {
@@ -299,19 +306,26 @@ func (o *Overlay) Recorded(rec transcript.Record) {
 	case schema.TurnCommunicate:
 		if entry.Communicate != nil && entry.Communicate.CallID != "" {
 			o.call(entry.Communicate.CallID).covered = true
-			delete(o.slots, previewKey(entry.Communicate.CallID))
+			o.coverMessage(o.callPreviewKey(entry.Communicate.CallID), rec.Offset+rec.Length)
 		}
 	}
 }
 
-func (o *Overlay) coverRound(roundID string) {
+func (o *Overlay) coverMessage(key string, through int64) {
+	if s := o.slots[key]; s != nil && s.item.RoundID == o.roundID {
+		o.messageThrough = through
+	}
+	delete(o.slots, key)
+}
+
+func (o *Overlay) coverRound(roundID string, through int64) {
 	if roundID == "" {
 		return
 	}
 	o.coveredRounds.put(roundID, struct{}{})
 	for key, s := range o.slots {
 		if s.item.Kind == appwire.OverlayStream && s.item.RoundID == roundID {
-			delete(o.slots, key)
+			o.coverMessage(key, through)
 		}
 	}
 }
@@ -367,6 +381,7 @@ func (o *Overlay) streamID() string {
 // into another one.
 func (o *Overlay) newAttempt(roundID string, attempt int) {
 	o.roundID, o.attempt = roundID, attempt
+	o.messageThrough = 0
 	clear(o.streamKeys)
 }
 
@@ -589,12 +604,124 @@ func (o *Overlay) appendOutput(callID, text string) []Change {
 	if !ok {
 		return nil
 	}
+	return o.appendOutputSlot(s, text, false)
+}
+
+// appendOutputSlot appends text to a running call's output. A delta that takes
+// it past the cap trims it and sends the whole item instead, so clients hold
+// the same tail. fullUpsert sends the whole item even when it stays under the
+// cap, for callers that changed another part of the item along with its output.
+func (o *Overlay) appendOutputSlot(s *slot, text string, fullUpsert bool) []Change {
+	if s.item.Item.ToolName == "display_html" {
+		return nil
+	}
 	s.output = append(s.output, text...)
 	if len(s.output) > maxRunningOutputBytes {
 		s.output = keepTail(s.output, trimmedRunningOutputBytes)
+		fullUpsert = true
+	}
+	if fullUpsert {
 		return o.upsert(s)
 	}
 	return []Change{{Method: appwire.NotifyOverlayDelta, Params: appwire.OverlayDeltaParams{Key: s.item.Key, Field: appwire.OverlayDeltaOutput, Delta: text}}}
+}
+
+// appendCodeCallActivity appends one concise live progress line to a running
+// outer run_code tool card when nested tools, phases, or logs report activity.
+func (o *Overlay) appendCodeCallActivity(data events.CodeCallActivityData) []Change {
+	if data.OuterCallID == "" {
+		return nil
+	}
+	c, ok := o.calls.get(data.OuterCallID)
+	if !ok || c.covered {
+		return nil
+	}
+	s, ok := o.slots[c.toolKey]
+	if !ok || s.item.Item.Status != appwire.TurnStatusInProgress {
+		return nil
+	}
+	line := formatCodeCallActivityLine(data)
+	if line == "" {
+		return nil
+	}
+	fullUpsert := false
+	if data.Kind == "phase" {
+		if phase := excerptActivityText(data.Phase); phase != "" {
+			s.item.Item.Raw = latestCodeCallPhaseRaw(phase)
+			fullUpsert = true
+		}
+	}
+	return o.appendOutputSlot(s, line, fullUpsert)
+}
+
+// latestCodeCallPhaseRaw is the live progress a running code cell carries: the
+// phase it entered, in the same code_call shape the settled evidence uses, so
+// both clients read live progress from raw. Only the latest phase is kept; the
+// durable evidence carries the full phase history, and a running slot starts
+// without raw state, so there is nothing else to preserve here.
+func latestCodeCallPhaseRaw(phase string) json.RawMessage {
+	raw, err := json.Marshal(map[string]any{
+		"code_call": map[string]any{
+			"phases": []map[string]string{{"phase": phase}},
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func excerptActivityText(s string) string {
+	return appwire.Excerpt(s, appwire.MaxIntentRunes)
+}
+
+func formatCodeCallActivityLine(data events.CodeCallActivityData) string {
+	switch data.Kind {
+	case "phase":
+		phase := excerptActivityText(data.Phase)
+		intent := excerptActivityText(data.Intent)
+		switch {
+		case phase != "" && intent != "" && intent != phase:
+			return "[" + phase + "] " + intent + "\n"
+		case phase != "":
+			return "[" + phase + "]\n"
+		case intent != "":
+			return "[phase] " + intent + "\n"
+		default:
+			return ""
+		}
+	case "log":
+		if msg := excerptActivityText(data.Intent); msg != "" {
+			return msg + "\n"
+		}
+		return ""
+	default:
+		name := excerptActivityText(data.Name)
+		switch data.Status {
+		case "", "started":
+			intent := excerptActivityText(data.Intent)
+			switch {
+			case name != "" && intent != "" && intent != name:
+				return "• " + name + ": " + intent + "\n"
+			case intent != "":
+				return "• " + intent + "\n"
+			case name != "":
+				return "• " + name + "\n"
+			}
+		case "error":
+			if errText := excerptActivityText(data.Error); errText != "" {
+				if name != "" {
+					return "✗ " + name + ": " + errText + "\n"
+				}
+				return "✗ " + errText + "\n"
+			}
+		case "completed":
+			if handle := excerptActivityText(data.LaunchedHandle); handle != "" {
+				return "  ↳ " + handle + "\n"
+			}
+		}
+		return ""
+	}
 }
 
 func (o *Overlay) endTool(data events.ToolCallEndData) []Change {
@@ -620,6 +747,11 @@ func (o *Overlay) endTool(data events.ToolCallEndData) []Change {
 	item.Error = data.Error
 	item.ArgumentsJSON = apptranscript.SettledToolArguments(item.ToolName, item.Status, item.Error, item.ArgumentsJSON)
 	item.PrevalOnly = data.PrevalOnly
+	if item.ToolName == "display_html" {
+		s.output = nil
+		item.Raw = nil
+		return o.upsert(s)
+	}
 	item.Raw = data.ToolState
 	item.ExitCode = apptranscript.ExitCodeFromToolState(data.ToolState)
 	// A slot that watched the output stream already holds the tail, and the end
@@ -686,14 +818,16 @@ func (o *Overlay) endRound(roundID string) []Change {
 	}
 	o.discardedRounds.delete(roundID)
 	o.coveredRounds.delete(roundID)
+	end := Change{Method: appwire.NotifyOverlayEnd, Params: appwire.OverlayEndParams{RoundID: roundID}}
 	if o.roundID == roundID {
+		end.AfterHistory = o.messageThrough
 		o.newAttempt("", 0)
 	}
 	var changes []Change
 	if interrupted {
 		changes = o.addNotice(interruptedAnnouncement())
 	}
-	return append(changes, Change{Method: appwire.NotifyOverlayEnd, Params: appwire.OverlayEndParams{RoundID: roundID}})
+	return append(changes, end)
 }
 
 // addNotice appends a notice anchored after the last recorded entry.

@@ -17,8 +17,8 @@ import (
 
 	"primeradiant.com/evener/agent/execenv"
 	"primeradiant.com/evener/agent/internal/lineend"
+	"primeradiant.com/evener/agent/sandbox"
 	"primeradiant.com/evener/agent/schema"
-	"primeradiant.com/evener/identifier"
 )
 
 // Shared-notes store: note normalization/clamping and the session URL list.
@@ -395,14 +395,9 @@ func (s *Session) setAgentNote(note string) (stored string, changed bool) {
 // stageAgentNote is setAgentNote's live-store write alone: no publication, for
 // a mutator that owns the commit point and already holds notesUpdateMu.
 func (s *Session) stageAgentNote(note string) (stored string, changed bool) {
-	normalized := normalizeWhiteboard(note)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.agentNote == normalized {
-		return s.agentNote, false
-	}
-	s.agentNote = normalized
-	return normalized, true
+	return ApplyAgentNote(&s.agentNote, note)
 }
 
 // addSessionURL validates url plus label, canonicalizes the URL, appends it to
@@ -425,39 +420,22 @@ func (s *Session) addSessionURL(rawURL, label string) (schema.SessionURL, error)
 // addedBy, addedAt unchanged). It performs no fetch. The mutator persists
 // (maybeAutoSave) and emits EventUrlsUpdated after a successful add.
 func (s *Session) stageSessionURLAdd(rawURL, label string) (schema.SessionURL, error) {
-	cwd := s.notesCWD()
-	canonical, err := canonicalSessionURL(rawURL, cwd)
-	if err != nil {
-		return schema.SessionURL{}, err
-	}
-	clampedLabel := normalizeLabel(label)
-	if utf8.RuneCountInString(clampedLabel) > sessionLabelMaxLen {
-		return schema.SessionURL{}, fmt.Errorf("urls/add: label exceeds %d characters", sessionLabelMaxLen)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.sessionURLs {
-		if s.sessionURLs[i].URL == canonical {
-			s.sessionURLs[i].Label = clampedLabel
-			return s.sessionURLs[i], nil
+	cwd := ""
+	var extraRoots []string
+	if s.env != nil {
+		cwd = s.env.WorkingDirectory()
+		if le, ok := s.env.(*execenv.LocalExecutionEnvironment); ok {
+			if scratch := le.SessionScratchDir(); sandbox.SessionScratchDirOwned(scratch) {
+				extraRoots = append(extraRoots, scratch)
+			}
 		}
 	}
-	if len(s.sessionURLs) >= sessionURLMax {
-		return schema.SessionURL{}, fmt.Errorf("urls/add: session URL list is full (%d entries)", sessionURLMax)
+	if artifactsDir, err := schema.SessionArtifactsDir(s.stateDir, s.id); err == nil {
+		extraRoots = append(extraRoots, artifactsDir)
 	}
-	id, err := identifier.NewClientMutationID()
-	if err != nil {
-		return schema.SessionURL{}, fmt.Errorf("urls/add: mint entry id: %w", err)
-	}
-	entry := schema.SessionURL{
-		ID:      id,
-		URL:     canonical,
-		Label:   clampedLabel,
-		AddedBy: "agent",
-		AddedAt: s.sclock().Now().UTC().Unix(),
-	}
-	s.sessionURLs = append(s.sessionURLs, entry)
-	return entry, nil
+	return ApplySessionURLAdd(&s.sessionURLs, rawURL, label, cwd, extraRoots, s.sclock().Now().UTC().Unix())
 }
 
 // removeSessionURL deletes the entry with id, reporting whether one was found,
@@ -478,13 +456,7 @@ func (s *Session) removeSessionURL(id string) bool {
 func (s *Session) stageSessionURLRemove(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.sessionURLs {
-		if s.sessionURLs[i].ID == id {
-			s.sessionURLs = append(s.sessionURLs[:i], s.sessionURLs[i+1:]...)
-			return true
-		}
-	}
-	return false
+	return ApplySessionURLRemove(&s.sessionURLs, id)
 }
 
 // publishStandaloneNotesCommit publishes the live store after a direct-commit
@@ -499,24 +471,14 @@ func (s *Session) publishStandaloneNotesCommit() {
 	s.publishCommittedNotesLocked()
 }
 
-// notesCWD returns the session's working directory for bare-path resolution,
-// reading s.env under s.mu (callers must not already hold the lock).
-func (s *Session) notesCWD() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.env == nil {
-		return ""
-	}
-	return s.env.WorkingDirectory()
-}
-
 // canonicalSessionURL resolves raw against cwd (bare paths) and normalizes:
 // http(s) lowercases scheme+host, drops default ports, collapses a trailing
 // slash on an empty path, and drops the fragment. Bare paths and file:/// URLs
-// resolve to file:/// absolute forms checked against the session scope via the
-// attachment-specific execenv.RootBoundary check. It rejects
-// non-http(s)/file schemes and over-length url/label values.
-func canonicalSessionURL(raw, cwd string) (string, error) {
+// resolve to file:/// absolute forms checked against the session scope: the
+// working directory plus extraRoots, the retained roots (artifacts, scratch)
+// the hub's document routes serve beside it. It rejects non-http(s)/file
+// schemes and over-length url/label values.
+func canonicalSessionURL(raw, cwd string, extraRoots ...string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("urls/add: empty URL")
@@ -552,7 +514,7 @@ func canonicalSessionURL(raw, cwd string) (string, error) {
 			return "", fmt.Errorf("urls/add: file URL %q must not carry a query or fragment", raw)
 		}
 		// Decode URL syntax before the scope check; bare paths stay literal.
-		return canonicalFilePath(parsed.Path, cwd, raw)
+		return canonicalFilePath(parsed.Path, cwd, extraRoots, raw)
 	default:
 		// Any explicit scheme that is not http(s) or file is rejected here,
 		// BEFORE the bare-path fallback: inputs like "javascript:alert(1)",
@@ -567,7 +529,7 @@ func canonicalSessionURL(raw, cwd string) (string, error) {
 			scheme, _, _ := strings.Cut(trimmed, "://")
 			return "", fmt.Errorf("urls/add: unsupported URL scheme %q", scheme)
 		}
-		return canonicalFilePath(trimmed, cwd, raw)
+		return canonicalFilePath(trimmed, cwd, extraRoots, raw)
 	}
 }
 
@@ -650,12 +612,15 @@ func canonicalHTTPURL(raw string) (string, error) {
 }
 
 // canonicalFilePath resolves a bare path or file-URL path against cwd and
-// returns its file:/// absolute form, rejecting out-of-scope paths via the
-// attachment-specific execenv.RootBoundary check, independent of command cwd
-// policy. File-URL callers pass the decoded path, so encoded traversal is
-// checked against the scoped hierarchy.
+// returns its file:/// absolute form, rejecting paths outside the session's
+// served roots. Each root is checked through execenv.RootBoundary, which
+// resolves symlinks before the containment comparison; the additional retained
+// roots (extraRoots) are boundaries beside the working directory, never a
+// widening of it. A path that reaches a root through a symlink alias is
+// rebased onto that root's advertised spelling. File-URL callers pass the
+// decoded path, so encoded traversal is checked against the scoped hierarchy.
 // Bare-path callers pass literal filenames, including any percent signs.
-func canonicalFilePath(path, cwd, raw string) (string, error) {
+func canonicalFilePath(path, cwd string, extraRoots []string, raw string) (string, error) {
 	if path == "" {
 		return "", fmt.Errorf("urls/add: empty file path in %q", raw)
 	}
@@ -665,20 +630,17 @@ func canonicalFilePath(path, cwd, raw string) (string, error) {
 			return "", fmt.Errorf("urls/add: relative path %q has no session working directory", raw)
 		}
 		abs = filepath.Join(cwd, abs)
-	} else if cwd == "" {
-		// No scope to check against: an absolute path with no session
-		// working directory (nil env) would otherwise be accepted unchecked
-		// (the branches below both gate on cwd). Reject fail-closed.
+	} else if cwd == "" && len(extraRoots) == 0 {
+		// No scope to check against: reject an absolute path with no roots
+		// fail-closed rather than accepting it unchecked.
 		return "", fmt.Errorf("urls/add: absolute path %q has no session working directory", raw)
 	}
 	abs = filepath.Clean(abs)
-	if rb, ok := notesRootBoundary(cwd); ok {
-		if err := rb.EnsureUnderRoot(abs); err != nil {
-			return "", fmt.Errorf("urls/add: path %q is outside the session scope: %w", raw, err)
-		}
-	} else if cwd != "" && !pathWithinNotesScope(abs, cwd) {
-		return "", fmt.Errorf("urls/add: path %q is outside the session scope %q", raw, cwd)
+	canonicalAbs, ok := canonicalScopePath(abs, cwd, extraRoots)
+	if !ok {
+		return "", fmt.Errorf("urls/add: path %q is outside the session scope", raw)
 	}
+	abs = canonicalAbs
 	// Serialize through net/url so path delimiters in filenames (#, ?, %)
 	// escape instead of parsing back as a fragment, query, or escape:
 	// "file://" + abs would let docs/a#b.md round-trip as path docs/a with
@@ -691,19 +653,72 @@ func canonicalFilePath(path, cwd, raw string) (string, error) {
 	return out, nil
 }
 
+// canonicalScopePath resolves abs against the session's served roots. A path
+// already spelled under one of the roots is kept as given so clients can bind
+// it; a path that reaches a root only through a symlink alias is rebased onto
+// the accepting root's spelling so the hub's advertised root still contains
+// it. The bool reports whether abs resolved inside a root; containment runs
+// after symlink resolution, so neither a symlink nor a traversal can carry a
+// path outside the roots.
+func canonicalScopePath(abs, cwd string, extraRoots []string) (string, bool) {
+	roots := append([]string{cwd}, extraRoots...)
+	type acceptingRoot struct {
+		root     string
+		boundary execenv.RootBoundary
+	}
+	var accepting []acceptingRoot
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		rb, ok := notesRootBoundary(root)
+		if !ok {
+			continue
+		}
+		if _, err := rb.ResolveUnderRoot(abs); err != nil {
+			continue
+		}
+		accepting = append(accepting, acceptingRoot{root: root, boundary: rb})
+	}
+	if len(accepting) == 0 {
+		return "", false
+	}
+	for _, root := range roots {
+		if strings.TrimSpace(root) != "" && pathWithinNotesScope(abs, root) {
+			return abs, true
+		}
+	}
+	for _, accepted := range accepting {
+		resolved, err := accepted.boundary.ResolveUnderRoot(abs)
+		if err != nil {
+			continue
+		}
+		realRoot, err := accepted.boundary.ResolveUnderRoot(filepath.Clean(accepted.root))
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realRoot, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return filepath.Join(filepath.Clean(accepted.root), rel), true
+	}
+	return "", false
+}
+
 // notesRootBoundary returns the RootBoundary view of a local execution
-// environment rooted at cwd, enforcing attachment scope independently of
-// the sandbox policy for file tools and command cwd.
-func notesRootBoundary(cwd string) (execenv.RootBoundary, bool) {
-	env := execenv.NewLocalExecutionEnvironment(cwd)
+// environment rooted at root, enforcing served-root scope independently of the
+// sandbox policy for file tools and command cwd.
+func notesRootBoundary(root string) (execenv.RootBoundary, bool) {
+	env := execenv.NewLocalExecutionEnvironment(root)
 	rb, ok := any(env).(execenv.RootBoundary)
 	return rb, ok
 }
 
-// pathWithinNotesScope is the lexical fallback when no RootBoundary applies:
-// abs must equal cwd or sit beneath it.
-func pathWithinNotesScope(abs, cwd string) bool {
-	cleanRoot := filepath.Clean(cwd)
+// pathWithinNotesScope reports whether abs already names root or a descendant
+// by its lexical spelling, which a client can bind without resolving symlinks.
+func pathWithinNotesScope(abs, root string) bool {
+	cleanRoot := filepath.Clean(root)
 	if abs == cleanRoot {
 		return true
 	}

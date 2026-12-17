@@ -21,6 +21,7 @@
 import {
   decideSteerRoute,
   type FileMentionTarget,
+  hasForeignHarness,
   markerText,
   mergeDraftText,
   mergeSlashCommands,
@@ -37,6 +38,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
@@ -77,6 +79,7 @@ import {
   useToasts,
   VisuallyHidden,
 } from "../../../widgets";
+import { ownerWindowOf } from "../../../widgets/internal/documentRealm";
 import { requireClass } from "../../../widgets/internal/requireClass";
 import { SessionChrome, type SessionChromeProps } from "../chrome/SessionChrome";
 import { AttachmentTile } from "./AttachmentTile";
@@ -188,6 +191,31 @@ export function Composer(props: ComposerProps) {
   return <ComposerWithOwnSubmission {...props} />;
 }
 
+/** Measures the composer's own inline width so compact resting chrome keys on
+ * the pane it sits in, not the viewport; an absent or zero measurement leaves
+ * the viewport query in charge. */
+function useComposerContainerWidth(ref: RefObject<HTMLDivElement | null>, active: boolean): number | null {
+  const [width, setWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!active || node === null) {
+      setWidth(null);
+      return;
+    }
+    const measure = () => {
+      const next = node.getBoundingClientRect().width;
+      setWidth((current) => (current === next ? current : next));
+    };
+    measure();
+    const Observer = (ownerWindowOf(node) as Window & typeof globalThis).ResizeObserver;
+    if (typeof Observer !== "function") return;
+    const observer = new Observer(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [ref, active]);
+  return width;
+}
+
 function ComposerWithOwnSubmission(props: ComposerProps) {
   const submission = useBuiltinSubmission(props.source, props.paneId);
   return <ComposerWithSubmission {...props} submission={submission} />;
@@ -203,6 +231,7 @@ function ComposerWithSubmission({
   onEditingChange,
 }: ComposerProps & { submission: ComposerSubmission }) {
   const model = useThreadsStore((s) => s.threads.get(ref));
+  const acceptsAttachments = model !== undefined && !hasForeignHarness(model);
   const recoveryRequired = useThreadsStore((s) => s.restartBlockingObligations.has(ref));
   // Delivery-uncertain rows do NOT fence Send here: they clear the resume-only
   // fold's uncertainMessages clause (isResumeOnly, read from
@@ -364,9 +393,10 @@ function ComposerWithSubmission({
   const duoCoverLayout = useDuoCoverLayout();
   const landscapePhoneLayout = useLandscapePhoneLayout();
   const phoneShellLayout = isMobile || landscapePhoneLayout;
-  const compactPhoneComposer = useCompactPhoneComposer();
-  const appleComposer = isAppleTouchDevice() || !!iPhoneHost();
   const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const composerContainerWidth = useComposerContainerWidth(composerRootRef, model !== undefined);
+  const compactPhoneComposer = useCompactPhoneComposer(composerContainerWidth);
+  const appleComposer = isAppleTouchDevice() || !!iPhoneHost();
 
   // The editor's own focus is the phone keyboard's signal. It is a DOM
   // attribute rather than React state so focus does not re-render the
@@ -596,6 +626,7 @@ function ComposerWithSubmission({
     }),
     [textRef, source, writeDraft, scheduleCursorRestore],
   );
+  const askPending = useAskDockPending(ref);
   const {
     setToken: setSlashToken,
     items: slashItems,
@@ -608,11 +639,11 @@ function ComposerWithSubmission({
     reset: resetSlashCompletion,
   } = useSlashCompletion({
     catalog: slashMenuCatalog,
+    enabled: !askPending,
     editorRef,
     textRef,
     textEditor,
   });
-  const askPending = useAskDockPending(ref);
   const fileTarget = useMemo<FileMentionTarget>(() => ({ kind: "session", ref }), [ref]);
   const getProtectedFileMentionRanges = useCallback(() => {
     const snap = source.getSnapshot();
@@ -664,6 +695,10 @@ function ComposerWithSubmission({
     if (files.length === 0) {
       if (source.placeShare(id, text)) acknowledgeShare(id, sharePath);
       else setShareWriteFailure({ id, text, path: sharePath, ownerId: compositionOwnerId });
+      return;
+    }
+    if (!acceptsAttachments) {
+      toasts.push("error", "This harness accepts only text. Your share is still on your iPhone.");
       return;
     }
     if (source.hasAcceptedFileShare(id)) return;
@@ -1092,6 +1127,9 @@ function ComposerWithSubmission({
   // wire shape is notLoaded + send:false, which the capability alone would not
   // render a card for.
   const showFollowUpCard = ended && (canSendWhenEnded || fence.fencedLocal || fence.sendDriven);
+  const showComposer = hasForeignHarness(model)
+    ? !model.resumeRequired && (controls.send || controls.stop || controls.steer || controls.queue)
+    : !ended || showFollowUpCard;
   // A resting composer folds to one line below; a draft or attachment keeps
   // the writing space it needs after blur.
   const followUpEngaged = fence.fencedLocal || fence.sendDriven || contentEngaged || hasContent;
@@ -1326,10 +1364,14 @@ function ComposerWithSubmission({
     // else: literal newline (enterToSend off, or an unhandled modifier combo)
   }
 
+  function addFiles(files: File[]): void {
+    attachments.ingestFiles(files, (message) => toasts.push("error", message));
+  }
+
   function handlePaste(event: { clipboardData: DataTransfer | null }): void {
     const files = filesFromClipboard(event.clipboardData);
     if (files.length === 0) return; // text-only paste: never preventDefault, let the browser insert it
-    attachments.ingestFiles(files, (message) => toasts.push("error", message));
+    addFiles(files);
     // Never preventDefault, even for an image+text paste: the text portion
     // still needs the browser's own default insertion (parity-m5-
     // composer.md §G).
@@ -1392,19 +1434,16 @@ function ComposerWithSubmission({
   }
 
   // The leading slot's chrome carries its compact rung (one horizontal line
-  // shared with attach and the activity strip); the pending-question mount
-  // below keeps an automatic basis, because the composer's column is vertical
-  // there and a width-oriented rung would inflate the chrome's height.
+  // shared with attach and the activity strip).
   const leadingChrome = (
     <MemoizedSessionChrome ref={ref} paneId={paneId} placement="composer" turnVerbs={turnVerbs} compactRung />
   );
-  const askChrome = <MemoizedSessionChrome ref={ref} paneId={paneId} placement="composer" turnVerbs={turnVerbs} />;
   const menuChrome = (
     <div className={CLASS.menuSlot}>
       <MemoizedSessionChrome ref={ref} paneId={paneId} placement="menu" turnVerbs={turnVerbs} />
     </div>
   );
-  const attachControl = (
+  const attachControl = acceptsAttachments && (
     <div className={CLASS.attachSlot}>
       <AttachControl inputRef={fileInputRef} testId="composer-attach" tooltip="Attach files" />
     </div>
@@ -1459,8 +1498,8 @@ function ComposerWithSubmission({
           TranscriptBody's trailingRow), so the answering surface scrolls
           with the content instead of covering the footer. This component's
           own half of the contract is unchanged: useAskDockPending(ref)
-          (askPending, above) hides/inerts the input row below while a
-          question is pending. */}
+          (askPending, above) hides/inerts the input row below and omits the
+          composer chrome while a question is pending. */}
       {/* Screen-reader-only: announces the OTHER half of parity-m5-
           composer.md line 118's status-region transition - AskDock's own
           anchor announces "Answer the agent's questions." on entry but
@@ -1480,7 +1519,6 @@ function ComposerWithSubmission({
           region (PendingRowStack, ConversationBody's trailingRow), so the
           composer's footer carries no message renderings. The queue count
           pill stays a count only (StatusRow's queue depth figure). */}
-      {askPending && (compactPhoneComposer ? menuChrome : askChrome)}
       {/* Staged attachments. One rendering for every state, so nothing here
           swaps element types under a user mid-gesture - AttachmentTile.tsx's
           own header comment has the mechanism and the bug it closed. */}
@@ -1519,7 +1557,7 @@ function ComposerWithSubmission({
           This will discard the current composer contents.
         </ConfirmDialog>
       )}
-      {(!ended || showFollowUpCard) && (
+      {showComposer && (
         // data-composer is the hold-hints overlay's anchor (shell/holdhints):
         // the composer.focus chip positions itself above this wrapper. The
         // value carries this pane's session ref, and data-composer-pane its
@@ -1587,9 +1625,15 @@ function ComposerWithSubmission({
               >
                 {`The attachment reference ${unbackedReferences
                   .map((range) => markerText(range.marker, range.kind))
-                  .join(
-                    ", ",
-                  )} referred to here is not attached in this composer. Attach the replacement beside it first, then use Remove the reference once the preview appears, before sending.`}
+                  .join(", ")} referred to here is not attached in this composer. `}
+                {acceptsAttachments
+                  ? "Attach the replacement beside it first, then use Remove the reference once the preview appears, before sending."
+                  : "Remove the reference to send your text."}
+              </InlineNotice>
+            )}
+            {!askPending && !acceptsAttachments && hasAttachments && (
+              <InlineNotice tone="neutral" live="off">
+                This harness accepts only text. Remove the attachments to send your draft.
               </InlineNotice>
             )}
             {!askPending && shareFailureIsCurrent && (
@@ -1606,7 +1650,7 @@ function ComposerWithSubmission({
                 The share is saved on your iPhone. Retry to add it to this draft.
               </InlineNotice>
             )}
-            <Dropzone onFiles={(files) => attachments.ingestFiles(files, (message) => toasts.push("error", message))}>
+            <Dropzone disabled={!acceptsAttachments} onFiles={addFiles}>
               <PromptCard
                 data-testid="composer-input-card"
                 controlsTestId="composer-controls"
@@ -1634,7 +1678,7 @@ function ComposerWithSubmission({
                       onChange={handleTextChange}
                       onSelectionChange={handleSelectionChange}
                       onKeyDown={handleKeyDown}
-                      onPaste={handlePaste}
+                      onPaste={acceptsAttachments ? handlePaste : undefined}
                       aria-controls={slashActiveId ? slashListboxId : fileOpen ? fileListboxId : undefined}
                       aria-activedescendant={slashActiveId ?? fileActiveId ?? undefined}
                       minLines={minLines}
@@ -1744,6 +1788,7 @@ function ComposerWithSubmission({
                             // fail. The notice above the field says why and
                             // carries the repair.
                             hasUnbackedReference ||
+                            (!acceptsAttachments && hasAttachments) ||
                             !hasContent ||
                             !(ended
                               ? (canSendWhenEnded || fence.sendDriven) && canCompose && !fence.stillFenced
@@ -1758,10 +1803,7 @@ function ComposerWithSubmission({
                 }
               />
             </Dropzone>
-            <ImagePickerInput
-              inputRef={fileInputRef}
-              onFiles={(files) => attachments.ingestFiles(files, (message) => toasts.push("error", message))}
-            />
+            {acceptsAttachments && <ImagePickerInput inputRef={fileInputRef} onFiles={addFiles} />}
           </form>
         </div>
       )}

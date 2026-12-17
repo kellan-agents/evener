@@ -16,7 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,8 +29,16 @@ import (
 	"primeradiant.com/evener/rendezvous"
 )
 
+func installedServeAuthHeader(token string) http.Header {
+	header := http.Header{}
+	if token = strings.TrimSpace(token); token != "" {
+		header.Set("Authorization", "Bearer "+token)
+	}
+	return header
+}
+
 func shutdownInstalledServe(ctx context.Context, entry rendezvous.Entry) error {
-	transport, err := appwire.DialWebSocket(ctx, "ws://"+entry.Address+"/rpc", http.DefaultClient)
+	transport, err := appwire.DialWebSocketWithHeaders(ctx, "ws://"+entry.Address+"/rpc", http.DefaultClient, installedServeAuthHeader(entry.HubToken))
 	if err != nil {
 		return err
 	}
@@ -1073,7 +1081,6 @@ func installedServeStatus(t *testing.T, repoRoot string, baseEnv []string, evene
 	t.Helper()
 
 	runDir := t.TempDir()
-	stateDir := t.TempDir()
 	workDir := t.TempDir()
 	providersPath := filepath.Join(t.TempDir(), "providers.toml")
 	if err := os.WriteFile(providersPath, []byte(`
@@ -1089,6 +1096,10 @@ api_key = "sk-install-test"
 	env := overlayEnv(baseEnv, map[string]string{
 		"EVENER_PROVIDERS_CONFIG": providersPath,
 		"EVENER_HUB_TOKEN":        "",
+		// The ambient session's EVENER_STATE_DIR names a foreign bucket and
+		// would defeat the serve's default per-project discovery under the
+		// test's XDG_STATE_HOME.
+		"EVENER_STATE_DIR": "",
 	})
 
 	var stdout, stderr bytes.Buffer
@@ -1098,7 +1109,6 @@ api_key = "sk-install-test"
 		"--addr", "127.0.0.1:0",
 		"--dir", workDir,
 		"--run-dir", runDir,
-		"--state-dir", stateDir,
 	)
 	cmd.Dir = repoRoot
 	cmd.Env = env
@@ -1168,7 +1178,7 @@ api_key = "sk-install-test"
 	client := http.Client{Timeout: 2 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	transport, err := appwire.DialWebSocket(ctx, entry.Endpoint, &client)
+	transport, err := appwire.DialWebSocketWithHeaders(ctx, entry.Endpoint, &client, installedServeAuthHeader(entry.HubToken))
 	if err != nil {
 		t.Fatalf("dial installed evener serve AppWire: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
@@ -1237,7 +1247,7 @@ func expectedBundledAgents(t *testing.T, repoRoot string) []string {
 		}
 		names = append(names, agent.Name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -1268,7 +1278,7 @@ func expectedBundledSkills(t *testing.T, repoRoot string) []string {
 		}
 		names = append(names, descriptor.CatalogName)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -1286,7 +1296,7 @@ func assertContainsAll(t *testing.T, label string, got, want []string) {
 		}
 	}
 	if len(missing) > 0 {
-		sort.Strings(got)
+		slices.Sort(got)
 		t.Fatalf("%s missing %v; got %v", label, missing, got)
 	}
 }
@@ -1296,9 +1306,9 @@ func assertSameSet(t *testing.T, label string, got, want []string) {
 
 	got = append([]string(nil), got...)
 	want = append([]string(nil), want...)
-	sort.Strings(got)
-	sort.Strings(want)
-	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
 		t.Fatalf("%s = %v, want %v", label, got, want)
 	}
 }
@@ -1412,7 +1422,7 @@ func copyTrackedWorkingTree(t *testing.T, repoRoot string) string {
 		t.Fatalf("git ls-files output is not NUL terminated")
 	}
 	parts = parts[:len(parts)-1]
-	sort.Slice(parts, func(i, j int) bool { return string(parts[i]) < string(parts[j]) })
+	slices.SortFunc(parts, bytes.Compare)
 
 	fixtureRoot := t.TempDir()
 	seen := make(map[string]struct{}, len(parts))

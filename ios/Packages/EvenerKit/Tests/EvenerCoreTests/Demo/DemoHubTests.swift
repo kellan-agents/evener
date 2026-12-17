@@ -1,6 +1,7 @@
 import AppWire
 import AppWireTypes
 import EvenerCore
+import EvenerMarkdown
 import Foundation
 import Synchronization
 import Testing
@@ -215,6 +216,20 @@ struct DemoHubTests {
         }
     }
 
+    @Test(arguments: [DemoScenario.standard, .idle])
+    func theWorkingSessionHasAThoughtWrittenInMarkdown(_ scenario: DemoScenario) async throws {
+        let h = try await DemoHarness(scenario)
+        let read = try await h.client.history(DemoHub.ref(of: .working), itemLimit: 200, subscribe: false)
+        let thoughts = read.thread.turns.flatMap(\.items).filter { $0.type == "reasoning" }
+        #expect(thoughts.contains { thought in
+            let blocks = MarkdownDocument.parse(thought.text).blocks
+            let intents = markdownInlineIntents(of: blocks)
+            return blocks.contains { if case .list = $0.content { true } else { false } }
+                && intents.contains(.code)
+                && (intents.contains(.emphasized) || intents.contains(.stronglyEmphasized))
+        })
+    }
+
     @Test func aWorkingSessionStreamsATurnInOrderAsTheClockMoves() async throws {
         let h = try await DemoHarness()
         let row = try #require(try await h.client.rows("live").first {
@@ -377,29 +392,64 @@ struct DemoHubTests {
         #expect(try await h.client.rows("needs_you").contains { $0.ref == row.ref } == false)
     }
 
-    @Test func approvingAnEscalationClearsItAndTheTurnFinishes() async throws {
-        let h = try await DemoHarness()
-        let row = try #require(try await h.client.rows("needs_you").first { $0.approvalPending })
+    @Test(arguments: [true, false], [true, false])
+    func decidingAnEscalationRecordsOneReceiptAndTheTurnFinishes(approve: Bool, anotherPending: Bool) async throws {
+        let h = try await DemoHarness(anotherPending ? .approvalTesting : .standard)
+        let ref = DemoHub.ref(of: .approval)
+        let row = try #require(try await h.client.rows("needs_you").first { $0.ref == ref })
         let read = try await h.client.history(row.ref)
-        let escalation = try #require(read.thread.evener.pendingEscalations.first)
+        let escalation = try #require(read.thread.evener.pendingEscalations.last)
+        let other = read.thread.evener.pendingEscalations.dropLast().first
+        #expect((other != nil) == anotherPending)
         #expect(escalation.tool == row.approvalTool)
         #expect(read.overlay.contains { $0.kind == .tool })
 
         _ = try await h.client.call(.evenerSandboxEscalationResolve, SandboxEscalationResolveParams(
-            ref: row.ref, escalationId: escalation.escalationId, approve: true))
+            ref: row.ref, escalationId: escalation.escalationId, approve: approve))
+        let updated = try await h.client.history(row.ref).thread
+        #expect(updated.evener.pendingEscalations == (other.map { [$0] } ?? []))
+        let decisions = updated.turns.flatMap(\.items).compactMap { ApprovalDecision(ItemModel(wire: $0)) }
+        #expect(decisions.count == 1)
+        let decision = try #require(decisions.first)
+        #expect(decision.escalationId == escalation.escalationId)
+        #expect(decision.approved == approve)
+        #expect(decision.tool == escalation.tool)
+        #expect(decision.kind == escalation.kind)
+        #expect(decision.deniedPath == escalation.deniedPath)
+        let delta = try await h.client.next(.historyUpdated) { update in
+            update.items.contains { ApprovalDecision(ItemModel(wire: $0)) == decision }
+        }
+        #expect(delta.threadId == read.thread.id)
         let resolved = try await h.client.next(.evenerSandboxEscalationResolved)
         #expect(resolved.escalationId == escalation.escalationId)
-        #expect(try await h.client.history(row.ref).thread.evener.pendingEscalations.isEmpty)
+        if let other {
+            #expect(updated.status.type == "active")
+            _ = try await h.client.call(.evenerSandboxEscalationResolve, SandboxEscalationResolveParams(
+                ref: row.ref, escalationId: other.escalationId, approve: !approve))
+        }
         h.clock.advance(by: .seconds(120))
         let done = try await h.client.next(.threadStatusChanged) { $0.threadId == read.thread.id && !$0.endedTurnId.isEmpty }
         #expect(done.status.type == "idle")
         do {
             _ = try await h.client.call(.evenerSandboxEscalationResolve, SandboxEscalationResolveParams(
-                ref: row.ref, escalationId: escalation.escalationId, approve: true))
+                ref: row.ref, escalationId: escalation.escalationId, approve: !approve))
             Issue.record("a resolved escalation was resolved again")
         } catch let error as WireCallError {
             #expect(error.code == -32013)
         }
+        let settled = try await h.client.history(row.ref).thread
+        let finalItems = try #require(settled.turns.first { $0.id == done.endedTurnId }).items
+        let receipts = finalItems.compactMap { ApprovalDecision(ItemModel(wire: $0)) }
+        #expect(receipts.filter { $0.escalationId == escalation.escalationId } == [decision])
+        #expect(receipts.count == (anotherPending ? 2 : 1))
+        #expect(settled.evener.pendingEscalations.isEmpty)
+        let blockedCall = try #require(finalItems.first { $0.toolName == escalation.tool })
+        #expect(blockedCall.status == (approve ? "completed" : "failed"))
+        #expect(blockedCall.output.isEmpty == !approve)
+        let blockedEntry = try #require(blockedCall.position).entry
+        let laterItems = finalItems.filter { ($0.position?.entry ?? 0) > blockedEntry && $0.roundId != blockedCall.roundId }
+        #expect(laterItems.contains { $0.type == "commandExecution" } == approve)
+        #expect(laterItems.contains { $0.type == "agentMessage" } == approve)
     }
 
     @Test func aFailedTurnCarriesItsErrorAndARetryStartsWork() async throws {
@@ -653,4 +703,26 @@ struct DemoHubTests {
         #expect(working(try await busy.client.rows("live")) > working(try await standard.client.rows("live")))
         #expect(try await busy.client.rows("needs_you").count > standard.client.rows("needs_you").count)
     }
+}
+
+/// Every inline presentation intent in `blocks`' text, however deeply it is nested.
+private func markdownInlineIntents(of blocks: [MarkdownBlock]) -> Set<InlinePresentationIntent> {
+    var intents = Set<InlinePresentationIntent>()
+    func collect(_ text: AttributedString) {
+        for run in text.runs {
+            guard let intent = run.inlinePresentationIntent else { continue }
+            for single in [InlinePresentationIntent.code, .emphasized, .stronglyEmphasized] where intent.contains(single) {
+                intents.insert(single)
+            }
+        }
+    }
+    for block in blocks {
+        switch block.content {
+        case .paragraph(let text), .heading(_, let text): collect(text)
+        case .blockQuote(let nested): intents.formUnion(markdownInlineIntents(of: nested))
+        case .list(let list): for item in list.items { intents.formUnion(markdownInlineIntents(of: item.blocks)) }
+        case .codeBlock, .table, .thematicBreak: break
+        }
+    }
+    return intents
 }

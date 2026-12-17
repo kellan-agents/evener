@@ -197,7 +197,7 @@ function computeDividerSpans(item: ItemModel): readonly ShownSpan[] | null {
     // The human-note kind routes before source: it renders the labeled divider.
     if (item.steeringKind === "human-note") return item.text ? [{ text: item.text, divider: item.id }] : [];
     // A steer the human typed renders as a Markdown prompt bubble.
-    if (item.source === "user") return item.text ? [{ text: markdownAsRead(item.text) }] : [];
+    if (item.source === "user") return item.text ? [{ text: markdownAsRead(item.text, false, true) }] : [];
     if (!item.text || isSuppressedSteeringKind(item.steeringKind)) return [];
     // A parent's message is conversation: quoted notification tags in it are
     // text, never cards. Any other steer renders one divider per interstitial
@@ -628,12 +628,7 @@ export function findHits(rows: readonly TranscriptBodyRow[], query: string, view
             }
           : { opens: [key] };
     } else if (groupId !== undefined)
-      placement = groupedSystemNoticePlacement(
-        entry.item,
-        groupId,
-        (rendered) => readable(rendered).includes(needle),
-        ignoreGroupBaseline,
-      );
+      placement = groupedSystemNoticePlacement(entry.item, groupId, ignoreGroupBaseline);
     // A thought opens its own row; no other rule applies to it. The row plan
     // has already decided this notice's grouping, so a standalone notice's
     // disclosure is read off the item the row renders.

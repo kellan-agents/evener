@@ -95,7 +95,7 @@ func (a *worktreeDocumentAdapter) Complete(ctx context.Context, req llm.Request)
 		a.end = false
 		a.mu.Unlock()
 		return activityRelayTool("communicate", map[string]any{
-			"message": "worktree step complete",
+			"content": "worktree step complete",
 			"next":    "send_and_end_turn",
 			"output": map[string]any{
 				"message":   "",
@@ -211,7 +211,7 @@ func newWorktreeDocumentFixture(t *testing.T, scripted ...llm.ProviderAdapter) *
 	}
 
 	past := newRebuiltPastIndex(t, filepath.Join(stateRoot, "projects", "*"))
-	if cached, ok := past.Find(sessionID); !ok || cached.Meta.EnvInfo.WorkingDir != root {
+	if cached, ok := past.Find(sessionID); !ok || cached.Row().WorkingDir != root {
 		t.Fatalf("warm past fixture = %+v, want launch root %q", cached, root)
 	}
 	cfg := testWebConfig(t, hubcore.WebConfig{

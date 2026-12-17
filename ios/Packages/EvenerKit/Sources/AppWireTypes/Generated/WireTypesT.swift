@@ -3163,18 +3163,25 @@ public struct ThreadReasoningEffortSetParams: Codable, Hashable, Sendable {
 public struct ThreadResumeParams: Codable, Hashable, Sendable {
     public var ref: String
     public var sessionId: String
+    /// Automatic marks an automation-initiated resume (such as a scheduled
+    /// job). The receiving hub enforces the Force-Stop ResumeRequired fence
+    /// instead of treating the request as an explicit user resume.
+    public var automatic: Bool
 
     public init(
         ref: String = "",
-        sessionId: String = ""
+        sessionId: String = "",
+        automatic: Bool = false
     ) {
         self.ref = ref
         self.sessionId = sessionId
+        self.automatic = automatic
     }
 
     private enum CodingKeys: String, CodingKey {
         case ref
         case sessionId
+        case automatic
     }
 
     public init(from decoder: any Decoder) throws {
@@ -3185,6 +3192,7 @@ public struct ThreadResumeParams: Codable, Hashable, Sendable {
         let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
         self.ref = try container.decodeIfPresent(String.self, forKey: .ref) ?? ""
         self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.automatic = try container.decodeIfPresent(Bool.self, forKey: .automatic) ?? false
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -3194,6 +3202,9 @@ public struct ThreadResumeParams: Codable, Hashable, Sendable {
         }
         if !self.sessionId.isEmpty {
             try container.encode(self.sessionId, forKey: .sessionId)
+        }
+        if self.automatic {
+            try container.encode(self.automatic, forKey: .automatic)
         }
     }
 }
@@ -3326,6 +3337,9 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
     /// reach. It is a start-time property, not a setting: the daemon persists it
     /// with the session, so a resume keeps it and nothing can turn it off.
     public var manager: Bool
+    /// ConfigOptions carries the harness config option values the client chose
+    /// for an ACP harness launch. Empty for native Evener launches.
+    public var configOptions: [HarnessConfigOptionChoice]
     /// Optional caller-generated idempotency key (1 to 128 UTF-8 bytes, no
     /// surrounding whitespace or ASCII control bytes). Empty runs keyless.
     public var clientMutationId: String
@@ -3342,6 +3356,7 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
         nonInteractive: Bool? = nil,
         launchOverrides: LaunchConfigLayer? = nil,
         manager: Bool = false,
+        configOptions: [HarnessConfigOptionChoice] = [],
         clientMutationId: String = ""
     ) {
         self.harness = harness
@@ -3355,6 +3370,7 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
         self.nonInteractive = nonInteractive
         self.launchOverrides = launchOverrides
         self.manager = manager
+        self.configOptions = configOptions
         self.clientMutationId = clientMutationId
     }
 
@@ -3370,6 +3386,7 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
         case nonInteractive
         case launchOverrides
         case manager
+        case configOptions
         case clientMutationId
     }
 
@@ -3390,6 +3407,7 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
         self.nonInteractive = try container.decodeIfPresent(Bool.self, forKey: .nonInteractive)
         self.launchOverrides = try container.decodeIfPresent(LaunchConfigLayer.self, forKey: .launchOverrides)
         self.manager = try container.decodeIfPresent(Bool.self, forKey: .manager) ?? false
+        self.configOptions = try container.decodeIfPresent([HarnessConfigOptionChoice].self, forKey: .configOptions) ?? []
         self.clientMutationId = try container.decodeIfPresent(String.self, forKey: .clientMutationId) ?? ""
     }
 
@@ -3421,6 +3439,9 @@ public struct ThreadStartParams: Codable, Hashable, Sendable {
         try container.encodeIfPresent(self.launchOverrides, forKey: .launchOverrides)
         if self.manager {
             try container.encode(self.manager, forKey: .manager)
+        }
+        if !self.configOptions.isEmpty {
+            try container.encode(self.configOptions, forKey: .configOptions)
         }
         if !self.clientMutationId.isEmpty {
             try container.encode(self.clientMutationId, forKey: .clientMutationId)
@@ -6106,6 +6127,15 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
     public var input: [InputItem]
     public var expectedAskRevision: UInt?
     public var expectedAskBootGeneration: String
+    /// RequireIdle marks an automated start (such as a scheduled or repair run)
+    /// that must execute only when the target session is completely idle and
+    /// unfenced. When set, the owning hub uses automatic resume for cold or
+    /// retiring targets without clearing Force-Stop or ACP fences, and the
+    /// target daemon atomically rejects the turn with ErrorTargetBusy if any
+    /// active turn, draining interrupt, pending ask, awaiting answer,
+    /// escalation, ACP permission, resting queue, or parked steering/whiteboard
+    /// mutation exists.
+    public var requireIdle: Bool
 
     public init(
         managerProof: SessionActorProof? = nil,
@@ -6115,7 +6145,8 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
         expectedInstanceId: String = "",
         input: [InputItem] = [],
         expectedAskRevision: UInt? = nil,
-        expectedAskBootGeneration: String = ""
+        expectedAskBootGeneration: String = "",
+        requireIdle: Bool = false
     ) {
         self.managerProof = managerProof
         self.ref = ref
@@ -6125,6 +6156,7 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
         self.input = input
         self.expectedAskRevision = expectedAskRevision
         self.expectedAskBootGeneration = expectedAskBootGeneration
+        self.requireIdle = requireIdle
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -6136,6 +6168,7 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
         case input
         case expectedAskRevision
         case expectedAskBootGeneration
+        case requireIdle
     }
 
     public init(from decoder: any Decoder) throws {
@@ -6152,6 +6185,7 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
         self.input = try container.decodeIfPresent([InputItem].self, forKey: .input) ?? []
         self.expectedAskRevision = try container.decodeIfPresent(UInt.self, forKey: .expectedAskRevision)
         self.expectedAskBootGeneration = try container.decodeIfPresent(String.self, forKey: .expectedAskBootGeneration) ?? ""
+        self.requireIdle = try container.decodeIfPresent(Bool.self, forKey: .requireIdle) ?? false
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -6171,6 +6205,9 @@ public struct TurnStartParams: Codable, Hashable, Sendable {
         try container.encodeIfPresent(self.expectedAskRevision, forKey: .expectedAskRevision)
         if !self.expectedAskBootGeneration.isEmpty {
             try container.encode(self.expectedAskBootGeneration, forKey: .expectedAskBootGeneration)
+        }
+        if self.requireIdle {
+            try container.encode(self.requireIdle, forKey: .requireIdle)
         }
     }
 }

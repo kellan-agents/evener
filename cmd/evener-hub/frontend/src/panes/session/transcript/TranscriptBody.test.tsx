@@ -16,6 +16,7 @@ import {
   subagentWireStep,
 } from "@evener/appwire-client/testing/subagentWireFixtures";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { createRef, type RefObject, StrictMode, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { connectionStore, resetConnectionStoreForTests } from "../../../stores/connection";
@@ -356,6 +357,47 @@ afterEach(() => {
 });
 
 describe("TranscriptBody", () => {
+  test("Chat presents published source without unfolding tool internals", async () => {
+    const displayID = "a".repeat(64);
+    const text = "<h1>fixture</h1>";
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(text));
+    const turn = fixture.turns[0]!;
+    const model = {
+      ...fixture,
+      turns: [
+        {
+          ...turn,
+          items: [
+            ...turn.items,
+            { ...turn.items[1]!, id: "display", toolName: "display_html", raw: { version: 1, display_id: displayID } },
+          ],
+        },
+      ],
+    };
+    const { container } = render(
+      <TranscriptBody
+        model={model}
+        sessionRef={fixture.ref}
+        config={preset("chat")}
+        surface="preview"
+        disclosureScope="chat:display"
+      />,
+    );
+    const pre = await screen.findByText(text);
+    expect(pre.closest("[hidden], details:not([open])")).toBeNull();
+    expect(container.querySelector("h1")).toBeNull();
+    const button = screen.getByRole("heading", { level: 4 }).querySelector("button")!;
+    const user = userEvent.setup();
+    button.focus();
+    await user.keyboard("{Enter}");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(pre.closest("[hidden]")).not.toBeNull();
+    await user.keyboard("{Enter}");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(pre.closest("[hidden]")).toBeNull();
+    expect(screen.getByText(text)).toBe(pre);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
   test("renders Intent through one body without raw tool rows", () => {
     render(
       <TranscriptBody model={fixture} config={preset("intent")} surface="preview" disclosureScope="preview:test" />,
@@ -961,6 +1003,18 @@ describe("TranscriptBody", () => {
         delegates: [{ ...settledDelegate, ...changes }],
       }) as unknown as ThreadModel;
     const before = threadFingerprintForItem(delegateItem, rowBefore);
+    let delegateReads = 0;
+    const snapshot = {
+      ...rowBefore,
+      get delegates() {
+        delegateReads++;
+        return rowBefore.delegates;
+      },
+    };
+    expect(threadFingerprintForItem(delegateItem, snapshot)).toBe(before);
+    expect(threadFingerprintForItem({ ...delegateItem, id: "second" }, snapshot)).toBe(before);
+    expect(delegateReads).toBe(1);
+    expect(threadFingerprintForItem(delegateItem, snapshot, "changed")).not.toBe(before);
     for (const change of [
       { exhaustionBudget: "0 of 3", exhaustionLimit: 3, projectionRevision: 2 },
       { reason: "exhausted", projectionRevision: 2 },
@@ -1496,6 +1550,51 @@ describe("append height stability", () => {
       })),
     } as unknown as ThreadModel;
   }
+
+  test("offscreen estimates share the current port width on each render", async () => {
+    const turns = 100;
+    const model = manyTurns(turns);
+    const geometry = { width: 960, viewportHeight: 300, rowHeights: Array.from({ length: turns }, () => 5000) };
+    const external = installTranscriptGeometry(() => geometry);
+    const listRef = createRef<VirtualListHandle>();
+    const body = () => (
+      <TranscriptBody
+        model={model}
+        config={preset("chat")}
+        surface="live"
+        disclosureScope="live:width"
+        listRef={listRef}
+      />
+    );
+    try {
+      const { rerender } = render(body());
+      await act(async () => external.notify());
+      const port = listRef.current?.getScrollElement();
+      if (!port) throw new Error("the transcript port did not mount");
+      await act(async () => rerender(body()));
+      const wide = port.scrollHeight;
+      const reads = vi.spyOn(port, "clientWidth", "get");
+      geometry.width = 480;
+      await act(async () => rerender(body()));
+      expect(port.scrollHeight).toBeGreaterThan(wide);
+      expect(reads.mock.calls.length).toBeLessThan(turns / 2);
+
+      // Leave measured rows offscreen, then resize without a parent render.
+      await act(async () => external.notify());
+      await act(async () => {
+        port.scrollTop = port.scrollHeight / 2;
+        fireEvent.scroll(port);
+      });
+      await act(async () => external.notify());
+      const narrow = port.scrollHeight;
+      geometry.width = 800;
+      await act(async () => external.notify());
+      expect(port.scrollHeight).toBeLessThan(narrow);
+    } finally {
+      cleanup();
+      external.restore();
+    }
+  });
 
   test("appending a turn never shrinks the transcript's scrollable height", async () => {
     const geometry = {
@@ -2713,7 +2812,7 @@ describe("consecutive quiet_yield cross-turn grouping", () => {
     },
   );
 
-  test("keeps newly arriving quiet_yield commentary and quietYieldGroup collapsed when Full baseline is active", async () => {
+  test("keeps a standalone quiet_yield's commentary visible at Full while the quietYieldGroup stays collapsed until opened", async () => {
     const initialModel: ThreadModel = {
       ...fixture,
       turns: [
@@ -2802,10 +2901,16 @@ describe("consecutive quiet_yield cross-turn grouping", () => {
       ),
     );
 
-    const standalone = screen.getByTestId("system-notice-quiet-yield") as HTMLDetailsElement;
+    // A standalone quiet yield reads as a chat message at Full: its note and
+    // demoted commentary are both visible, with no disclosure to open.
+    expect(screen.getByText("standalone-full-commentary")).toBeTruthy();
+    expect(screen.queryByTestId("system-notice-quiet-yield")).toBeNull();
+
     const group = screen.getByTestId("quiet-yield-group") as HTMLDetailsElement;
-    expect(standalone.open).toBe(false);
     expect(group.open).toBe(false);
+    // The group still ignores the Full baseline: its members stay hidden
+    // until the reader opens it.
+    expect(screen.queryByText("grouped-full-commentary")).toBeNull();
 
     const groupSummary = group.querySelector(":scope > summary");
     if (!groupSummary) throw new Error("missing group summary");
@@ -2813,9 +2918,9 @@ describe("consecutive quiet_yield cross-turn grouping", () => {
       fireEvent.click(groupSummary);
     });
     expect(group.open).toBe(true);
-    for (const notice of screen.getAllByTestId("system-notice-quiet-yield")) {
-      expect((notice as HTMLDetailsElement).open).toBe(false);
-    }
+    // Members render flat inside the opened group - no fold anywhere.
+    expect(screen.getByText("grouped-full-commentary")).toBeTruthy();
+    expect(screen.queryByTestId("system-notice-quiet-yield")).toBeNull();
 
     await act(async () =>
       rendered.rerender(
@@ -2828,9 +2933,7 @@ describe("consecutive quiet_yield cross-turn grouping", () => {
       ),
     );
     expect((screen.getByTestId("quiet-yield-group") as HTMLDetailsElement).open).toBe(true);
-    for (const notice of screen.getAllByTestId("system-notice-quiet-yield")) {
-      expect((notice as HTMLDetailsElement).open).toBe(false);
-    }
+    expect(screen.getByText("grouped-full-commentary")).toBeTruthy();
   });
 
   test("folds quiet wakes carrying routine housekeeping (round_timings, exit-0 hooks) while breaking on boundaries", () => {

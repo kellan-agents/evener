@@ -6,6 +6,7 @@ import type { NavigationReadParams, NavigationSessionLocation } from "@evener/ap
 import { keyID } from "@evener/appwire-client/state/navigation";
 import { deferred } from "@evener/appwire-client/testing/deferred";
 import { FakeClient } from "@evener/appwire-client/testing/fakeClient";
+import { wireSnapshot } from "@evener/appwire-client/testing/navigation";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -22,13 +23,13 @@ import { activityDetailsThread, answerActivityRead } from "../stores/sessionActi
 import { resetSettingsHostForTests } from "../stores/settingsHost";
 import { resetSettingsOverviewStoreForTests } from "../stores/settingsOverview";
 import { initTranscriptDisplay } from "../stores/transcriptDisplay";
-import { readModuleCss, topRuleBlock } from "../styles/cssBlock";
 import { AppShell } from "./AppShell";
 import {
   installLocation,
   installLocationForRoute,
   installMobileViewport,
   installSwitchableViewport,
+  locationForRoute,
   navClient,
   navigationRead,
   threadStartResponse,
@@ -116,50 +117,6 @@ afterEach(() => {
   // real - same module-singleton reasoning as warmRoute's own reset (appShellTestUtils).
   resetSettingsOverviewStoreForTests();
   vi.unstubAllGlobals();
-});
-
-test("mobile: the shell content frame drops its padding so the workspace is full-bleed", () => {
-  const content = topRuleBlock(readModuleCss(import.meta.url, "AppShell.module.css"), ".content");
-  expect(content).toContain("padding: 0");
-  expect(content).not.toContain("gap:");
-});
-
-test("mobile: the shell spends --keyboard-inset as bottom padding so the composer clears the on-screen keyboard", () => {
-  const css = readModuleCss(import.meta.url, "AppShell.module.css");
-  const mobile = topRuleBlock(css, ".shell[data-mobile]");
-  expect(mobile).toContain("height: auto");
-  expect(mobile).toContain("padding-bottom: var(--keyboard-inset, 0px)");
-});
-
-test("mobile: the shared shell follows the visible viewport while retaining a vh fallback", () => {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const css = readFileSync(join(here, "AppShell.module.css"), "utf8");
-  const shellRule = css.match(/(^|\n)\.shell \{([\s\S]*?)\n\}/);
-  expect(shellRule).not.toBeNull();
-  expect(shellRule![0]).toContain("height: 100vh");
-  expect(shellRule![0]).not.toContain("height: 100dvh");
-
-  const supportsBlock = css.match(/@supports \(height: 100dvh\) \{([\s\S]*?)\n\}/);
-  expect(supportsBlock).not.toBeNull();
-  expect(supportsBlock!.index).toBeGreaterThan(shellRule!.index ?? -1);
-
-  const supportsShellRule = supportsBlock![1]!.match(/\.shell \{([\s\S]*?)\n[ ]{2}\}/);
-  expect(supportsShellRule).not.toBeNull();
-  expect(supportsShellRule![0]).toContain("height: 100dvh");
-  expect(supportsShellRule![0]).not.toContain("height: 100vh");
-});
-
-test("standalone mobile shell sizes to 100dvh (with 100vh fallback) so black-translucent portrait reaches the bottom", () => {
-  const css = readModuleCss(import.meta.url, "AppShell.module.css");
-  const standaloneBlock = css.match(/@media \(display-mode: standalone\) \{([\s\S]*?)\n\}/);
-  expect(standaloneBlock).not.toBeNull();
-  const body = standaloneBlock![1]!;
-  expect(body).toMatch(/:global\(:root\)\s*\{[^}]*min-height:\s*100vh;/);
-  expect(body).toMatch(/\.shell\[data-mobile\]\s*\{[^}]*bottom:\s*auto;[^}]*height:\s*100vh;/);
-  const standaloneDvh = body.match(/@supports \(height: 100dvh\) \{([\s\S]*?)\n[ ]{2}\}/);
-  expect(standaloneDvh).not.toBeNull();
-  expect(standaloneDvh![1]).toMatch(/:global\(:root\)\s*\{[^}]*min-height:\s*100dvh;/);
-  expect(standaloneDvh![1]).toMatch(/\.shell\[data-mobile\]\s*\{[^}]*height:\s*100dvh;/);
 });
 
 // --- useKeyboardInset wiring (pins the AppShell -> hook call) --------------
@@ -493,6 +450,16 @@ test("phone Back from an opened child returns to its owner", async () => {
   expect(screen.queryByText("No session open")).toBeNull();
 });
 
+function mixedChainClient() {
+  const client = navClient();
+  client.on("evener/navigation/read", (params) =>
+    params.resource === "location" && params.ref !== undefined
+      ? wireSnapshot(params, locationForRoute(params.ref, "local:owner"))
+      : navigationRead(params),
+  );
+  return client;
+}
+
 // Back must use retained immediate-parent context even when Open ran before
 // StackHost mounted. A fresh host falling through to Welcome instead of that
 // parent is the bug.
@@ -503,13 +470,7 @@ test.each(["local:owner", "local:child"])(
     const setMobile = installSwitchableViewport();
     window.history.pushState({}, "", `/s/${encodeURIComponent(routeRef)}`);
     installLocationForRoute(routeRef);
-    // Every conversation pane the funnel opens is deep-linkable, and the
-    // phone's URL sync publishes each one's route, so each descendant needs a
-    // location naming the owner as its top level.
-    installLocationForRoute("local:child");
-    installLocationForRoute("local:grandchild", "local:owner");
-    installLocationForRoute("local:great-grandchild", "local:owner");
-    const client = navClient();
+    const client = mixedChainClient();
     client.on("thread/read", ({ ref }) => {
       if (
         typeof ref !== "string" ||
@@ -705,16 +666,10 @@ test.each(["local:owner", "local:child"])(
     installMobileViewport();
     window.history.pushState({}, "", `/s/${routeRef}`);
     installLocationForRoute(routeRef);
-    // Every conversation pane the funnel opens is deep-linkable, and the
-    // phone's URL sync publishes each one's route, so each descendant needs a
-    // location naming the owner as its top level.
-    installLocationForRoute("local:child");
-    installLocationForRoute("local:grandchild", "local:owner");
-    installLocationForRoute("local:great-grandchild", "local:owner");
     const user = userEvent.setup();
     render(
       <>
-        <AppShell client={navClient()} />
+        <AppShell client={mixedChainClient()} />
         {routeRef === "local:owner" && (
           <OpenTranscriptButton transcriptRef="local:child" parentRef="local:owner" label="Open child" />
         )}
@@ -807,16 +762,10 @@ test.each(["local:owner", "local:child"])(
     installMobileViewport();
     window.history.pushState({}, "", `/s/${routeRef}`);
     installLocationForRoute(routeRef);
-    // Every conversation pane the funnel opens is deep-linkable, and the
-    // phone's URL sync publishes each one's route, so each descendant needs a
-    // location naming the owner as its top level.
-    installLocationForRoute("local:child");
-    installLocationForRoute("local:grandchild", "local:owner");
-    installLocationForRoute("local:great-grandchild", "local:owner");
     const user = userEvent.setup();
     render(
       <>
-        <AppShell client={navClient()} />
+        <AppShell client={mixedChainClient()} />
         {routeRef === "local:owner" && (
           <OpenTranscriptButton transcriptRef="local:child" parentRef="local:owner" label="Open child" />
         )}

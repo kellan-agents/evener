@@ -24,12 +24,14 @@ import {
   frontierFromCursor,
   hydrateThread,
   issueLatestWindowRead,
+  mergeHistory,
   mergeOlderItemPage,
   mergeSavedViewPage,
   mergeTranscriptItemVersioned,
   mergeTranscriptTurnVersioned,
   olderFrontierOf,
   pruneBackgroundHistoryBodies,
+  splitWireTurns,
   withDisplay,
 } from "./transcriptHistory";
 import { itemIsIdentityOnly, markItemIdentityOnly, markItemTextOmitted } from "./transcriptItems";
@@ -579,6 +581,83 @@ test("a model that never recorded a frontier is unknown, never source-named none
   expect(frontierFromCursor({ olderCursor: "c9" })).toBe("c9");
 });
 
+test("bounds identity reads on hydration and replay", () => {
+  const n = 32;
+  const turn = versionedFragmentTurn(Array.from({ length: n }, (_, i) => i + 1));
+  const fragment = splitWireTurns([{ ...turn, version: n }], undefined);
+  let reads = 0;
+  for (const item of fragment.items) {
+    Object.defineProperty(item, "transcriptKey", {
+      get: () => {
+        reads++;
+        return item.id;
+      },
+    });
+  }
+  const held = mergeHistory([], fragment);
+  const freshReads = reads;
+  reads = 0;
+  const replay = mergeHistory(held, fragment);
+  expect(held[0]?.items).toHaveLength(n);
+  expect(replay).toBe(held);
+  expect.soft(freshReads).toBeLessThanOrEqual(4 * n);
+  expect.soft(reads).toBeLessThanOrEqual(4 * n);
+
+  reads = 0;
+  const firstOnly = mergeHistory(held, { turns: [], items: fragment.items.slice(0, 1) });
+  expect(firstOnly).toBe(held);
+  expect(reads).toBeLessThanOrEqual(2);
+});
+
+test("updates the first matching row in each turn without reordering it across inserts", () => {
+  const row = (id: string, entry?: number): ItemModel => ({
+    id,
+    turnId: "a",
+    type: "assistant",
+    text: "",
+    version: 1,
+    position: entry === undefined ? undefined : { entry, item: 0 },
+  });
+  const first = { ...row("original", 4), transcriptKey: "shared" };
+  const duplicate = { ...first, id: "duplicate" };
+  const held = [{ id: "a", status: "completed", items: [first, duplicate] }];
+  const items = [
+    row("tail"),
+    row("early", 2),
+    { ...row("shared", 1), turnId: "b" },
+    row("tie", 2),
+    { ...row("shared", 12), version: 2 },
+    row("shared", 10),
+    row("middle", 6),
+    row("last"),
+    { ...row("early", 2), version: 2 },
+  ];
+  const merged = mergeHistory(held, { turns: [], items });
+  expect(merged.map((turn) => turn.items.map((item) => item.id))).toEqual([
+    ["shared"],
+    ["early", "tie", "middle", "shared", "duplicate", "tail", "last"],
+  ]);
+  expect(merged[1]?.items[0]?.version).toBe(2);
+  expect(merged[1]?.items[3]?.position?.entry).toBe(12);
+  expect(merged[1]?.items[4]).toBe(duplicate);
+  const early = row("early", 2);
+  const updated = { ...early, version: 2 };
+  const tie = row("tie", 2);
+  const inserted = mergeHistory(held, { turns: [], items: [early, tie, updated] });
+  expect(inserted[0]?.items).toEqual([updated, tie, first, duplicate]);
+  expect(held[0]?.items).toEqual([first, duplicate]);
+});
+
+test("held-only updates fill a placeholder and its evidence without adding rows", () => {
+  const body: ItemModel = { id: "i", turnId: "a", type: "assistant", text: "body", version: 2 };
+  const placeholder = markItemIdentityOnly({ ...body, text: "" });
+  const held = [{ id: "a", status: "completed", items: [placeholder] }];
+  const items = [body, { ...body, id: "new" }, { ...body, turnId: "b" }, { ...body, resolvedAskLegacyCount: 1 }];
+  const merged = mergeHistory(held, { turns: [], items }, true);
+  expect(merged).toMatchObject([{ id: "a", items: [{ ...body, resolvedAskLegacyCount: 1 }] }]);
+  expect(itemIsIdentityOnly(placeholder)).toBe(true);
+});
+
 test("versioned entry merge rejects older input and preserves richer equal-version text", () => {
   const held: ItemModel = { id: "item-1", turnId: "turn-1", type: "assistant", text: "known text" };
   const stale: ItemModel = { ...held, text: "stale text" };
@@ -631,6 +710,19 @@ test("hydrateThread preserves an explicit empty plugin inventory", () => {
 
 test("hydrateThread leaves diagnostics unavailable when the wire omits them", () => {
   expect(testHydrate().diagnostics).toBeUndefined();
+});
+
+test("hydrateThread retains and copies the tool inventory, including authoritative empty", () => {
+  const tools = [
+    { name: "read_file", source: "core" },
+    { name: "linear__search", source: "mcp:linear" },
+  ];
+  const model = testHydrate({ evener: { diagnostics: { tools } } });
+  expect(model.diagnostics?.tools).toEqual(tools);
+  tools[0]!.source = "changed";
+  expect(model.diagnostics?.tools?.[0]?.source).toBe("core");
+  expect(testHydrate({ evener: { diagnostics: { tools: [] } } }).diagnostics?.tools).toEqual([]);
+  expect(testHydrate({ evener: { diagnostics: {} } }).diagnostics?.tools).toBeUndefined();
 });
 
 test("hydrateThread retains and copies the owning command inventory, including authoritative empty", () => {
@@ -2445,6 +2537,15 @@ test("reload merges a tool RESULT's raw state into the CALL item (hydration pres
   expect(items[0]?.raw).toEqual(delegateRaw); // raw from the RESULT survives the merge
 });
 
+test("each authoritative read replaces the saved harness identity", () => {
+  const saved = testThread({ evener: { harness: "pi" } });
+  const model = hydrateThread({ thread: saved }, saved.evener.ref, 1000);
+  expect(model.harness).toBe("pi");
+  const native = { thread: testThread({}) };
+  expect(applyReadResponse(model, native, 2000)).not.toHaveProperty("harness");
+  expect(applyReadModel(model, hydrateThread(native, saved.evener.ref, 2000))).not.toHaveProperty("harness");
+});
+
 test("hydrateThread carries visionModel and defaults an absent wire value", () => {
   expect(testHydrate().visionModel).toBe("");
   expect(
@@ -3333,6 +3434,72 @@ test("withDisplay never projects identity-only placeholder rows onto displayed t
   );
 });
 
+test("a running code cell's live phase reaches the displayed item without replacing another tool's raw", () => {
+  const model = hydrateThread(historyRead(), "ref_t", 1000);
+  const recordedCode: ItemModel = {
+    id: "code",
+    turnId: "turn_1",
+    type: "commandExecution",
+    text: "",
+    toolName: "run_code",
+    transcriptKey: "k_code",
+    raw: { code_call: { phases: [{ phase: "done" }] } },
+  };
+  const recordedSettled: ItemModel = {
+    ...recordedCode,
+    id: "settled",
+    transcriptKey: "k_settled",
+    completedAtEntry: 7,
+  };
+  const recordedShell: ItemModel = {
+    id: "shell",
+    turnId: "turn_1",
+    type: "commandExecution",
+    text: "",
+    toolName: "shell",
+    transcriptKey: "k_shell",
+    raw: { tool_state: { exit_code: 0 } },
+  };
+  const turn: TurnModel = {
+    id: "turn_1",
+    status: "inProgress",
+    items: [recordedCode, recordedSettled, recordedShell],
+  };
+  const history = { ...model.history!, turns: [turn] };
+
+  const liveRaw = { code_call: { outer_call_id: "c_code", phases: [{ phase: "scan" }] } };
+  const toolOverlay = (historyKey: string, toolName: string): OverlayItem => ({
+    key: `tool:${historyKey}`,
+    kind: "tool",
+    turnId: "turn_1",
+    historyKey,
+    item: {
+      id: historyKey,
+      turnId: "turn_1",
+      type: "commandExecution",
+      toolName,
+      status: "inProgress",
+      raw: liveRaw,
+    },
+  });
+  const overlay: Record<string, OverlayItem> = {
+    "tool:k_code": toolOverlay("k_code", "run_code"),
+    "tool:k_settled": toolOverlay("k_settled", "run_code"),
+    "tool:k_shell": toolOverlay("k_shell", "shell"),
+  };
+
+  const items = withDisplay(model, history, overlay).turns.find((displayTurn) => displayTurn.id === "turn_1")!.items;
+  const shown = (id: string) => items.find((item) => item.id === id)!;
+  // The live code call takes the overlay's raw: that is where its phase is.
+  expect(shown("code").raw).toEqual(liveRaw);
+  // A recorded call that has a results entry is already settled: its recorded
+  // raw stays.
+  expect(shown("settled").raw).toEqual(recordedCode.raw);
+  // Another tool's row keeps its recorded evidence even when a code overlay
+  // item happens to carry the same history key shape.
+  expect(shown("shell").raw).toEqual(recordedShell.raw);
+});
+
 test("a higher-version stripped row never grafts the held full body", () => {
   const full: ItemModel = {
     id: "read",
@@ -3571,6 +3738,24 @@ test("applyNotification history/updated advances history.length monotonically", 
     "item_2",
     "item_late",
   ]);
+});
+
+test("current transcript checkpoints preserve the tool inventory", () => {
+  const tools = [
+    { name: "read_file", source: "core" },
+    { name: "linear__search", source: "mcp:linear" },
+  ];
+  const model = testHydrateV6({ evener: { diagnostics: { tools } } });
+  const checkpoint = currentTranscriptState(model);
+  expect(checkpoint).toBeDefined();
+  const encoded = JSON.parse(JSON.stringify(checkpoint));
+  expect(decodeCurrentTranscriptState(encoded)?.fields.diagnostics?.tools).toEqual(tools);
+  expect(
+    decodeCurrentTranscriptState({
+      ...encoded,
+      fields: { ...encoded.fields, diagnostics: { tools: [{ name: 7, source: "core" }] } },
+    }),
+  ).toBeUndefined();
 });
 
 test("live history/updated preserves the latest-window readLength watermark for older backfill pages", () => {

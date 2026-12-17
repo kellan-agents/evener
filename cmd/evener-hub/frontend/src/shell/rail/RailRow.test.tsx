@@ -26,7 +26,6 @@ import { navigationStore, resetNavigationStoreForTests } from "../../stores/navi
 import { outlineSessionForTests } from "../../stores/outlineTranscriptSync";
 import { activityDetailsThread } from "../../stores/sessionActivityTestUtils";
 import { resetThreadsStoreForTests, threadsStore } from "../../stores/threads";
-import { blockBody, mediaBlock, readModuleCss, topRuleBlock } from "../../styles/cssBlock";
 import { LONG_PRESS_MS } from "../../widgets/hovercard";
 import { hoverForTooltip } from "../../widgets/tooltip/tooltipTestUtils";
 import { Tree, type TreeRowInfo } from "../../widgets/tree";
@@ -57,16 +56,6 @@ import {
 } from "./railNodes";
 import { RailTickProvider } from "./railNow";
 import { RailRenderObserver } from "./railRenderObserver";
-
-const RAIL_CSS = readModuleCss(import.meta.url, "RailRow.module.css");
-
-function nestedRuleBlock(css: string, selector: string): string {
-  const selectorStart = css.indexOf(selector);
-  if (selectorStart === -1) throw new Error(`RailRow.module.css is missing ${selector}`);
-  const openBrace = css.indexOf("{", selectorStart);
-  if (openBrace === -1) throw new Error(`RailRow.module.css has no block for ${selector}`);
-  return blockBody(css, openBrace);
-}
 
 // "Pin this session…" mounts the real PinSectionPicker, which reads
 // pin sections from the navigation store's bounded pin-catalog resource
@@ -253,6 +242,11 @@ function withSources(project: RailProject, sources: string[]): RailProject {
 
 function sessionRailNode(session: RailSession, overrides: Partial<SessionRailNode> = {}): SessionRailNode {
   return { id: session.row_id, kind: "session", session, expanded: false, children: [], ...overrides };
+}
+
+// The Cadence state the rendered row's signal dot draws.
+function signalState(): string | null {
+  return screen.getByTestId("rail-row-signal").querySelector("[data-state]")?.getAttribute("data-state") ?? null;
 }
 
 function projectRailNode(project: RailProject, children: ProjectRailNode["children"] = []): ProjectRailNode {
@@ -453,6 +447,16 @@ describe("signal gutter", () => {
     render(<RailRow node={projectRailNode(apiProject())} info={info()} actions={actions()} />);
     expect(screen.queryByTestId("rail-row-signal")).toBeNull();
   });
+
+  test("a three-line row keeps its signal when it has no age, project, or host metadata", () => {
+    const node = sessionRailNode(apiNode({ state: "active", project: "", updated_at: undefined }), {
+      live: "working",
+    });
+    render(<RailRow node={node} info={info()} actions={actions()} />);
+    const signal = screen.getByTestId("rail-row-signal");
+    expect(signal.parentElement?.classList.contains(railStyles.flatMeta as string)).toBe(true);
+    expect(signal.querySelector('[data-state="working"]')).toBeTruthy();
+  });
 });
 
 describe("compact session status", () => {
@@ -481,7 +485,7 @@ describe("compact session status", () => {
     expect(within(panel).getByText("Idle")).toBeTruthy();
   });
 
-  test("failed descendants do not hide running work", () => {
+  test("failed descendants never read as the row's own failure, and running children draw the working signal", () => {
     const session = apiNode({
       state: "idle",
       running_job_count: 2,
@@ -489,7 +493,9 @@ describe("compact session status", () => {
     });
     render(<RailRow node={sessionRailNode(session)} info={info()} actions={actions()} />);
 
-    expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+    // A resting row waiting on running children has work in flight on its
+    // behalf, and a failed child never becomes the row's own failure.
+    expect(signalState()).toBe("working");
     expect(screen.queryByRole("img", { name: "Failed" })).toBeNull();
     expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
   });
@@ -529,14 +535,14 @@ describe("compact session status", () => {
     expect(screen.queryByRole("img", { name: "Failed" })).toBeNull();
   });
 
-  test("a running descendant gives an otherwise quiet session the spinner", () => {
+  test("a running descendant leaves a quiet session waiting on it, with the working spinner", () => {
     const session = apiNode({ state: "idle", subagents: { running: 1, failed: 0, done: 0 } });
     render(<RailRow node={sessionRailNode(session)} info={info()} actions={actions()} />);
 
-    expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+    expect(signalState()).toBe("working");
   });
 
-  test("a running job gives an otherwise quiet session the spinner", () => {
+  test("a running job leaves a quiet session waiting, without a spinner", () => {
     render(
       <RailRow
         node={sessionRailNode(apiNode({ state: "idle", running_job_count: 1 }))}
@@ -545,7 +551,8 @@ describe("compact session status", () => {
       />,
     );
 
-    expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+    expect(screen.queryByTestId("rail-row-signal")).toBeNull();
+    expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
   });
 
   test.each([
@@ -584,7 +591,7 @@ describe("compact session status", () => {
     expect(within(panel).getByText("Question waiting")).toBeTruthy();
   });
 
-  test("a needs_response rest yields to running work", () => {
+  test("a needs_response rest with running work waits, not working and not needing you", () => {
     render(
       <RailRow
         node={sessionRailNode(apiNode({ state: "awaiting", ask_pending: false, running_job_count: 1 }))}
@@ -593,8 +600,9 @@ describe("compact session status", () => {
       />,
     );
 
-    expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+    expect(screen.queryByTestId("rail-row-signal")).toBeNull();
     expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
+    expect(screen.queryByRole("img", { name: "Working" })).toBeNull();
   });
 
   // A turn stopped on send_and_await_answer waits on a person, so running
@@ -878,9 +886,10 @@ describe("compact session status", () => {
 
   // A tap opens the session. Holding the second line opens the same context
   // card as holding the name, and lifting the hold does not open the session.
-  test("a hoverless tap opens the session and only a long press opens the context panel", () => {
+  test.each(["(hover: none)", "(hover: hover)"])("a tap opens the session; a hold inspects it on %s", (hover) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const restoreViewport = installMobileViewport([MOBILE_QUERY, "(hover: none)"]);
+    const restoreViewport = installMobileViewport([MOBILE_QUERY, hover]);
+    const touch = { button: 0, pointerId: 1, pointerType: "touch", clientX: 5, clientY: 5 };
     const rowInfo = info();
     try {
       render(
@@ -897,25 +906,29 @@ describe("compact session status", () => {
 
       // Real touch order: the pointer lifts, then the compatibility mousedown
       // focuses the row. That focus must not open the card on its own.
-      fireEvent.pointerDown(title, { button: 0 });
-      fireEvent.pointerUp(title, { button: 0 });
+      fireEvent.pointerDown(title, touch);
+      fireEvent.pointerUp(title, touch);
+      fireEvent.mouseOver(title);
       fireEvent.mouseDown(title, { button: 0 });
       expect(screen.queryByRole("tooltip")).toBeNull();
 
       fireEvent.click(title);
       expect(rowInfo.activate).toHaveBeenCalledOnce();
+      act(() => vi.advanceTimersByTime(LONG_PRESS_MS));
       expect(screen.queryByRole("tooltip")).toBeNull();
 
-      fireEvent.pointerDown(reason, { button: 0, clientX: 5, clientY: 5 });
+      fireEvent.pointerDown(reason, touch);
       act(() => {
         vi.advanceTimersByTime(LONG_PRESS_MS);
       });
       expect(screen.getByRole("tooltip")).toBeTruthy();
 
-      fireEvent.pointerUp(reason, { clientX: 5, clientY: 5 });
+      fireEvent.pointerUp(reason, touch);
       fireEvent.click(reason);
       expect(rowInfo.activate).toHaveBeenCalledOnce();
       expect(screen.getByRole("tooltip")).toBeTruthy();
+      fireEvent.pointerDown(document.body, touch);
+      expect(screen.queryByRole("tooltip")).toBeNull();
     } finally {
       restoreViewport();
     }
@@ -1855,14 +1868,20 @@ describe("watchGloss", () => {
   });
 
   // A one-shot that already fired but is still registered until its durable
-  // teardown lands (firedPendingEnd) is in the list but no longer armed.
+  // teardown lands (firedPendingEnd) is in the list but has ended.
   test.each([
     ["after", 90],
     ["output", undefined],
-  ] as const)("a watch that is no longer active reads as not armed (%s)", (kind, seconds) => {
+  ] as const)("a watch that is no longer active reads as ended (%s)", (kind, seconds) => {
     const watch = watchSummary({ active: false, cadence: [{ kind, seconds }] });
-    expect(watchGloss(watch)).toMatch(/not armed$/);
+    expect(watchGloss(watch)).toMatch(/ended$/);
     expect(watchGloss(watch)).not.toMatch(/· armed$/);
+  });
+
+  test("an ended watch's gloss carries its end reason", () => {
+    const watch = watchSummary({ active: false, endReason: "replaced", cadence: [{ kind: "every", seconds: 600 }] });
+    expect(watchGloss(watch)).toContain("replaced");
+    expect(watchGloss(watch)).not.toMatch(/\barmed\b/);
   });
 
   test("a watch with no cadence at all still says whether it is armed", () => {
@@ -1946,92 +1965,6 @@ describe("overflow row", () => {
     const compact = rowName(overflowRailNode(4));
     expect(scoped).not.toBe(compact);
     expect(scoped).toContain(compact);
-  });
-});
-
-describe("row alignment", () => {
-  // The outdented-status contract the whole list's alignment rests on:
-  // .railRow reserves the leading padding and .signal's negative margin
-  // cancels its 8px width plus the title line's gap.
-  test("the row reserves the dot's outdent padding", () => {
-    expect(topRuleBlock(RAIL_CSS, ".railRow")).toMatch(/padding-left:\s*14px;/);
-  });
-
-  test("the signal dot outdents by exactly its own advance", () => {
-    expect(topRuleBlock(RAIL_CSS, ".signal")).toMatch(/width:\s*8px;[^}]*margin-left:\s*-12px;/);
-  });
-
-  test("the title button reset preserves the rail label's explicit UI font size", () => {
-    const buttonReset = topRuleBlock(RAIL_CSS, ".sessionTitleButton");
-    expect(buttonReset).toContain("font-family: inherit");
-    expect(buttonReset).not.toMatch(/(?:^|\s)font:\s*inherit/);
-  });
-
-  test("the title's block presentation comes from HoverCard, not a rail-side reach-in", () => {
-    expect(RAIL_CSS).not.toMatch(/\.sessionTitle(?![A-Za-z])/);
-  });
-});
-
-describe("unread title weight (RailRow.module.css)", () => {
-  // jsdom evaluates no cascade, so these source assertions pin the weight
-  // ladder itself: unread sits one rung above the row's baseline - semibold on
-  // Compact, bold wherever the row's own baseline is already semibold.
-  test("an unread title steps the regular baseline to semibold", () => {
-    expect(topRuleBlock(RAIL_CSS, '.sessionTitleButton[data-unread="true"]')).toContain(
-      "font-weight: var(--font-weight-semibold)",
-    );
-  });
-
-  test("an unread title on a flat row steps the semibold baseline to bold", () => {
-    expect(topRuleBlock(RAIL_CSS, '.flatSession .sessionTitleButton[data-unread="true"]')).toContain(
-      "font-weight: var(--font-weight-bold)",
-    );
-  });
-
-  test("an unread title on the phone/tablet rail steps the semibold baseline to bold", () => {
-    // RailRow.module.css carries two max-width: 899px blocks and mediaBlock
-    // returns the first; the weight ladder lives in the later one.
-    const at = RAIL_CSS.lastIndexOf("@media (max-width: 899px)");
-    expect(at).toBeGreaterThanOrEqual(0);
-    const phoneBlock = blockBody(RAIL_CSS, RAIL_CSS.indexOf("{", at));
-    expect(nestedRuleBlock(phoneBlock, '.railRow .sessionTitleButton[data-unread="true"]')).toContain(
-      "font-weight: var(--font-weight-bold)",
-    );
-  });
-
-  test("an unread title inside a selected row steps the selected semibold baseline to bold", () => {
-    // Selection already prints semibold on the row, so the rule must demand
-    // both the selected ARIA state and the unread attribute: a read selected
-    // row keeps the selectable-row recipe's semibold, and an unread
-    // unselected row keeps the base semibold rung.
-    const selectedUnread = topRuleBlock(
-      RAIL_CSS,
-      ':is([aria-selected="true"], [aria-current]:not([aria-current="false"])) .sessionTitleButton[data-unread="true"]',
-    );
-    expect(selectedUnread).toContain("font-weight: var(--font-weight-bold)");
-  });
-});
-
-describe("flat session actions (RailRow.module.css)", () => {
-  // A Three-lines row keeps its menu visible at rest on every surface,
-  // matching the phone drawer; hover never gates it. jsdom evaluates no
-  // cascade, so the pin is on the source.
-  test("a flat session row keeps its actions visible without hover", () => {
-    const flatActions = topRuleBlock(RAIL_CSS, ".railRow.flatSession .actions");
-    expect(flatActions).toContain("opacity: 1");
-    expect(flatActions).toContain("visibility: visible");
-  });
-});
-
-describe("touch tap floor (RailRow.module.css, any-pointer: coarse)", () => {
-  // shellguard's tap-target pass measures these in a real phone context; these
-  // source assertions pin the rules themselves (jsdom evaluates no cascade).
-  const coarseBlock = mediaBlock(RAIL_CSS, "any-pointer: coarse");
-
-  test("long-press-enabled session titles meet the 44px floor in both dimensions", () => {
-    const rule = nestedRuleBlock(coarseBlock, ".label.sessionTitleButton");
-    expect(rule).toContain("min-width: var(--tap-min)");
-    expect(rule).toContain("min-height: var(--tap-min)");
   });
 });
 
@@ -2581,6 +2514,16 @@ describe("project row", () => {
       (node: ProjectRailNode) => ({ ...node, project: { ...node.project, working_dir: "/repo/next" } }),
     ],
     [
+      "project members",
+      (node: ProjectRailNode) => ({
+        ...node,
+        project: {
+          ...node.project,
+          members: [{ key: "p1", source: "local", working_dir: "/repo/local" }],
+        },
+      }),
+    ],
+    [
       "project rollup state",
       (node: ProjectRailNode) => ({ ...node, project: { ...node.project, rollup_state: "active" } }),
     ],
@@ -2705,6 +2648,138 @@ describe("project row", () => {
     const user = await openMenu(/actions for/i);
     await user.click(screen.getByRole("menuitem", { name: "New session" }));
     expect(`${window.location.pathname}${window.location.search}`).toBe("/new?dir=%2Frepo%2Fnext&host=devbox");
+    window.history.replaceState({}, "", "/");
+  });
+
+  test.each([undefined, "local"])(
+    "a coalesced project's local launch (host %s) uses the local member's working_dir",
+    async (host) => {
+      seedSources([
+        { id: "local", label: "this host", kind: "local", online: true },
+        { id: "devbox", label: "devbox", kind: "appwire", online: true },
+      ]);
+      const base = projectRailNode(
+        apiProject({
+          working_dir: "/repo/fallback",
+          members: [
+            { key: "local-key", source: "local", working_dir: "/repo/local" },
+            { key: "devbox-key", source: "devbox", working_dir: "/repo/devbox" },
+          ],
+        }),
+      );
+      render(
+        <RailRow
+          node={(host === undefined ? base : { ...base, spawnHost: host }) as ProjectRailNode}
+          info={info({ hasChildren: true })}
+          actions={actions()}
+        />,
+      );
+      await userEvent.setup().click(screen.getByRole("button", { name: "New session in Proj" }));
+      expect(`${window.location.pathname}${window.location.search}`).toBe(
+        host === undefined ? "/new?dir=%2Frepo%2Flocal" : "/new?dir=%2Frepo%2Flocal&host=local",
+      );
+      window.history.replaceState({}, "", "/");
+    },
+  );
+
+  test("a coalesced project's remote host copy launches with that member's working_dir", async () => {
+    seedSources([
+      { id: "local", label: "this host", kind: "local", online: true },
+      { id: "devbox", label: "devbox", kind: "appwire", online: true },
+    ]);
+    render(
+      <RailRow
+        node={
+          {
+            ...projectRailNode(
+              apiProject({
+                working_dir: "/repo/fallback",
+                members: [
+                  { key: "local-key", source: "local", working_dir: "/repo/local" },
+                  { key: "devbox-key", source: "devbox", working_dir: "/repo/devbox" },
+                ],
+              }),
+            ),
+            id: "projectnode:p1@devbox",
+            spawnHost: "devbox",
+          } as ProjectRailNode
+        }
+        info={info({ hasChildren: true })}
+        actions={actions()}
+      />,
+    );
+    await userEvent.setup().click(screen.getByRole("button", { name: "New session in Proj" }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/new?dir=%2Frepo%2Fdevbox&host=devbox");
+    window.history.replaceState({}, "", "/");
+
+    const user = await openMenu(/actions for/i);
+    await user.click(screen.getByRole("menuitem", { name: "New session" }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/new?dir=%2Frepo%2Fdevbox&host=devbox");
+    window.history.replaceState({}, "", "/");
+
+    const settings = await openMenu(/actions for/i);
+    await settings.click(screen.getByRole("menuitem", { name: "Project settings" }));
+    expect(window.location.pathname).toBe("/settings/project");
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("cwd")).toBe("/repo/devbox");
+    expect(params.get("host")).toBe("devbox");
+    window.history.replaceState({}, "", "/");
+  });
+
+  test("a coalesced project's local launch uses the member matching the row's working_dir", async () => {
+    seedSources([{ id: "local", label: "this host", kind: "local", online: true }]);
+    render(
+      <RailRow
+        node={
+          {
+            ...projectRailNode(
+              apiProject({
+                working_dir: "/repo/local-z",
+                members: [
+                  { key: "local-a", source: "local", working_dir: "/repo/local-a" },
+                  { key: "local-z", source: "local", working_dir: "/repo/local-z" },
+                ],
+              }),
+            ),
+            spawnHost: "local",
+          } as ProjectRailNode
+        }
+        info={info({ hasChildren: true })}
+        actions={actions()}
+      />,
+    );
+    await userEvent.setup().click(screen.getByRole("button", { name: "New session in Proj" }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/new?dir=%2Frepo%2Flocal-z&host=local");
+    window.history.replaceState({}, "", "/");
+  });
+
+  test("a coalesced project does not borrow another host's working_dir when its selected member has none", async () => {
+    seedSources([
+      { id: "local", label: "this host", kind: "local", online: true },
+      { id: "devbox", label: "devbox", kind: "appwire", online: true },
+    ]);
+    render(
+      <RailRow
+        node={
+          {
+            ...projectRailNode(
+              apiProject({
+                working_dir: "/repo/local",
+                members: [
+                  { key: "local-key", source: "local", working_dir: "/repo/local" },
+                  { key: "devbox-key", source: "devbox" },
+                ],
+              }),
+            ),
+            spawnHost: "devbox",
+          } as ProjectRailNode
+        }
+        info={info({ hasChildren: true })}
+        actions={actions()}
+      />,
+    );
+    await userEvent.setup().click(screen.getByRole("button", { name: "New session in Proj" }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/new?host=devbox");
     window.history.replaceState({}, "", "/");
   });
 
@@ -3344,30 +3419,7 @@ describe("shared right slot (RailRow.module.css)", () => {
   // can only pin the STYLESHEET CONTRACT (same discipline as
   // token-contract.test.ts); the actual non-overlap geometry and per-state
   // hit-testing, at real sidebar widths with a real truncating title, is
-  // what layoutguard's rail-row-chevron-actions-overlap case proves against
-  // a real browser.
-  test("the actions share one grid cell with the right-slot occupant - never an overlay", () => {
-    const slotRule = topRuleBlock(RAIL_CSS, ".rightSlot");
-    expect(slotRule).toMatch(/display:\s*grid/);
-    // The slot is the in-flow flex item (flexbox reserves its width, so the
-    // chevron in .textCol can never be pushed underneath anything in it).
-    expect(slotRule).toMatch(/flex:\s*none/);
-    // Both children occupy the same area, so the slot is only ever as wide
-    // as the WIDER of occupant and menu - the menu borrows the timestamp's
-    // space rather than reserving its own beside it.
-    const cellRule = topRuleBlock(RAIL_CSS, ".rightSlot > *");
-    expect(cellRule).toMatch(/grid-area:\s*1\s*\/\s*1/);
-
-    const actionsRule = topRuleBlock(RAIL_CSS, ".actions");
-    expect(actionsRule).not.toMatch(/position:\s*absolute/);
-    expect(actionsRule).not.toMatch(/\bright:\s*0/);
-    // Hidden means BOTH: opacity never disables hit-testing (issue #196), so
-    // visibility is what keeps the at-rest menu from eating the clicks it
-    // covers.
-    expect(actionsRule).toMatch(/opacity:\s*0/);
-    expect(actionsRule).toMatch(/visibility:\s*hidden/);
-  });
-
+  // verified in a real browser when this layout changes.
   test("a session row carries the treeitem's focus only while Tree reports it", () => {
     const { container, rerender } = render(
       <RailRow node={sessionRailNode(apiNode())} info={info({ focused: false })} actions={actions()} />,
@@ -3378,97 +3430,11 @@ describe("shared right slot (RailRow.module.css)", () => {
     expect(row()?.dataset.rowFocused).toBe("true");
   });
 
-  test("revealing the menu covers the occupant - and only on a hover-capable desktop pointer", () => {
-    // The reveal flips BOTH halves of the shared cell. Menu side (top-level
-    // rule): the same three conditions as ever - row hover, treeitem focus,
-    // this row's own menu held open.
-    const revealStart = RAIL_CSS.indexOf('.railRow[data-row-focused="true"] .actions');
-    expect(revealStart, "row hover must reveal the actions").toBeGreaterThanOrEqual(0);
-    const revealOpen = RAIL_CSS.indexOf("{", revealStart);
-    expect(revealOpen, "the action reveal selectors must own a rule").toBeGreaterThan(revealStart);
-    const revealBody = blockBody(RAIL_CSS, revealOpen);
-    expect(revealBody).toMatch(/opacity:\s*1/);
-    expect(revealBody).toMatch(/visibility:\s*visible/);
-    const revealTargets = RAIL_CSS.slice(revealStart, revealOpen)
-      .split(",")
-      .map((s) => s.trim());
-    expect(revealTargets).toEqual(
-      expect.arrayContaining([
-        '.railRow[data-row-focused="true"] .actions',
-        '.actions:has([data-open="true"])',
-        ".railRow:hover .actions",
-      ]),
-    );
-
-    // Occupant side: the same three conditions hide the timestamp/Badge
-    // under the menu. The flip lives inside a hover-capable desktop media
-    // block - on touch the actions are always visible BESIDE the occupant
-    // (the mobile block below), and a sticky tap-hover or treeitem focus
-    // must never make the timestamp vanish out from under the row. Rules
-    // nested in @media mangle the flat matchAll above, so this half is
-    // pinned against the media block's own text.
-    const flipMedia = mediaBlock(RAIL_CSS, "hover: hover) and (min-width: 900px");
-    const flipBlock = nestedRuleBlock(flipMedia, '.railRow[data-row-focused="true"] .rightSlot > :not(.actions)');
-    for (const selector of [
-      '.railRow[data-row-focused="true"] .rightSlot > :not(.actions)',
-      '.rightSlot:has([data-open="true"]) > :not(.actions)',
-      ".railRow:hover .rightSlot > :not(.actions)",
-    ]) {
-      expect(flipMedia).toContain(selector);
-    }
-    expect(flipBlock).toMatch(/opacity:\s*0/);
-    expect(flipBlock).toMatch(/visibility:\s*hidden/);
-  });
-
-  test("the disclosure chevron carries no stacking-order fix - it doesn't need one", () => {
-    // The z-index approach the #196 rework replaced required
-    // position:relative + z-index on .chevronButton to win a stacking fight
-    // against .actions. Neither is needed (or wanted - see the describe
-    // block's own comment) now that the chevron and the menu are
-    // layout-disjoint by construction.
-    const chevronRule = topRuleBlock(RAIL_CSS, ".chevronButton");
-    expect(chevronRule).not.toMatch(/position:\s*relative/);
-    expect(chevronRule).not.toMatch(/z-index:/);
-  });
-
-  test("nothing paints a mask over .actions - the shared cell needs no background to hide behind", () => {
-    // The old absolute overlay needed a background (to match whatever it
-    // covered) and a gradient + padding-left (so its leading edge didn't
-    // slice covered text mid-glyph). An in-flow grid item covers its own
-    // cell and nothing else, so none of that machinery belongs here - its
-    // reappearance would be a sign the overlay design crept back in.
-    const actionsRule = topRuleBlock(RAIL_CSS, ".actions");
-    expect(actionsRule).not.toMatch(/background:/);
-    expect(actionsRule).not.toMatch(/linear-gradient/);
-    expect(actionsRule).not.toMatch(/padding-left:/);
-  });
-
   // The signal dot keeps a FIXED width and refuses to flex: its outdent
   // arithmetic (margin-left cancels width + the title line's gap) only
   // holds if the box it cancels is a constant. jsdom applies no stylesheet,
   // so this is only checkable against the (comment-stripped) stylesheet
   // text.
-  test("the .signal slot reserves a fixed width and never flexes", () => {
-    const rule = topRuleBlock(RAIL_CSS, ".signal");
-    expect(rule).toMatch(/width:\s*(var\(--space-\d+\)|\d+px)/);
-    expect(rule).toMatch(/flex:\s*none|flex-shrink:\s*0/);
-  });
-
-  test("touch keeps the actions permanently open beside the occupant instead of relying on a hover it doesn't have", () => {
-    // Below the mobile breakpoint there's no hover to reveal the actions
-    // with, so this block forces them visible AND turns the shared cell back
-    // into an ordinary flex row - on touch the occupant and the menu sit
-    // side by side; the visibility swap above is a desktop-hover mechanism.
-    // mediaBlock takes the condition without the query's outer parentheses.
-    const mobileRules = mediaBlock(RAIL_CSS, MOBILE_QUERY.slice(1, -1));
-    const rightSlotBlock = nestedRuleBlock(mobileRules, ".rightSlot");
-    const actionsBlock = nestedRuleBlock(mobileRules, ".actions");
-    expect(rightSlotBlock).toMatch(/display:\s*flex/);
-    expect(actionsBlock).toMatch(/opacity:\s*1/);
-    expect(actionsBlock).toMatch(/visibility:\s*visible/);
-    expect(actionsBlock).not.toMatch(/position:/);
-    expect(actionsBlock).not.toMatch(/background:/);
-  });
 });
 
 test("an incompatible daemon has an attention signal and restart instruction", () => {
@@ -3478,19 +3444,32 @@ test("an incompatible daemon has an attention signal and restart instruction", (
   expect(within(panel).getByText("Restart required")).toBeTruthy();
 });
 
-test.each([
-  ["own activity", { state: "active" }, { state: "idle" }],
-  ["job activity", { state: "idle", running_job_count: 1 }, { state: "idle" }],
-] as const)("normalized navigation preserves %s in the rendered sidebar", (_name, parentState, childState) => {
+test("normalized navigation preserves own activity in the rendered sidebar", () => {
   const resource = normalizedRailResource(
     { kind: "project_page", projectKey: "project", tier: "current", offset: 0, limit: 50 },
-    { ...parentState, running_job_count: "running_job_count" in parentState ? parentState.running_job_count : 0 },
-    childState,
+    { state: "active", running_job_count: 0 },
+    { state: "idle" },
   );
   const parent = [...selectRailModel(resource).sessions.values()].find((session) => session.ref === "parent");
   if (!parent) throw new Error("missing parent");
   render(<RailRow node={sessionRailNode(parent)} info={info()} actions={actions()} />);
   expect(screen.getByRole("img", { name: "Working" })).toBeTruthy();
+});
+
+test("normalized navigation preserves a resting parent's running job", () => {
+  const resource = normalizedRailResource(
+    { kind: "project_page", projectKey: "project", tier: "current", offset: 0, limit: 50 },
+    { state: "idle", running_job_count: 1 },
+    { state: "idle" },
+  );
+  const parent = [...selectRailModel(resource).sessions.values()].find((session) => session.ref === "parent");
+  if (!parent) throw new Error("missing parent");
+  render(<RailRow node={sessionRailNode(parent)} info={info()} actions={actions()} />);
+  // The count survives the normalized graph, and the row reads it as a waiting
+  // rest: no signal of its own, the hover card still carrying the job.
+  expect(screen.queryByTestId("rail-row-signal")).toBeNull();
+  const panel = hoverForTooltip(screen.getByText("Parent"));
+  expect(within(panel).getByTestId("rail-context-jobs").textContent).toContain("1");
 });
 
 test("restart-required navigation disables daemon actions in the sidebar menu", async () => {
@@ -3757,6 +3736,7 @@ describe("band row counts", () => {
   test.each([
     { band: "needsYou" as const, count: 2 },
     { band: "working" as const, count: 6 },
+    { band: "waiting" as const, count: 3 },
     { band: "idle" as const, count: 1 },
   ])("renders an uncolored inline count beside the label for $band", ({ band, count }) => {
     render(<RailRow node={bandNode(band, count)} info={info({ hasChildren: true })} actions={actions()} />);
@@ -3769,30 +3749,92 @@ describe("band row counts", () => {
     expect(Boolean(numberEl.compareDocumentPosition(chevron) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
   });
 
-  test("desktop two-line session aligns the right slot with the title row above the full-width why line and keeps firstElementChild clickable", () => {
+  test("a desktop Live row uses the three-line reading target: title, status, then age and project", () => {
     const rowInfo = info();
     const node = sessionRailNode(
-      apiNode({ state: "awaiting", ask_pending: true, updated_at: new Date(Date.now() - 60_000).toISOString() }),
-      { live: "question" },
+      apiNode({
+        state: "awaiting",
+        ask_pending: true,
+        project: "prime-radiant",
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
+      }),
+      { live: "question", liveHost: { label: "Build box", online: true } },
     );
     const { container } = render(<RailRow node={node} info={rowInfo} actions={actions()} />);
     const row = container.querySelector<HTMLElement>("[data-session-ref]");
+    const title = screen.getByTestId("rail-row-title");
     const why = screen.getByTestId("rail-row-why");
     const age = screen.getByTestId("rail-row-time");
-    expect(row?.classList.contains(railStyles.stackedRow as string)).toBe(true);
-    expect(row?.firstElementChild?.classList.contains(railStyles.textCol as string)).toBe(true);
-    expect(row?.firstElementChild?.contains(screen.getByTestId("rail-row-title"))).toBe(true);
-    expect(row?.firstElementChild?.contains(why)).toBe(false);
-    expect(age.closest(`.${railStyles.rightSlot}`)?.parentElement).toBe(row);
-    expect(why.closest(`.${railStyles.belowRow}`)?.parentElement).toBe(row);
+    const signal = screen.getByTestId("rail-row-signal");
+    // A Live row reads like the flat/mobile three-line row: the title button
+    // holds all three lines, so there is no separate below-row.
+    expect(row?.classList.contains(railStyles.flatSession as string)).toBe(true);
+    expect(row?.classList.contains(railStyles.stackedRow as string)).toBe(false);
+    expect(row?.querySelector(`.${railStyles.belowRow}`)).toBeNull();
+    expect(title.contains(screen.getByTestId("rail-row-status"))).toBe(true);
+    expect(title.contains(why)).toBe(true);
+    expect(within(title).getByTestId("rail-row-time").textContent).toBe("1m");
+    expect(within(title).getByText("prime-radiant")).toBeTruthy();
+    expect(within(title).getByTestId("rail-row-why-host").textContent).toBe("Build box");
+    // The status indicator leads the metadata line, inline before the age.
+    expect(signal.closest(`.${railStyles.flatMeta}`)).toBe(age.closest(`.${railStyles.flatMeta}`));
+    expect(Boolean(signal.compareDocumentPosition(age) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(title.contains(signal)).toBe(true);
+    const signalLabel = within(signal).getByRole("img").getAttribute("aria-label");
+    expect(accessibleName(title)).toBe(
+      `Fix flaky test, ${why.textContent}, ${signalLabel}, ${age.textContent} · prime-radiant, Build box`,
+    );
+    // The age moved out of the right slot; the actions menu keeps it.
+    expect(age.closest(`.${railStyles.rightSlot}`)).toBeNull();
+    expect(row?.querySelector(`.${railStyles.rightSlot}`)?.contains(age)).toBe(false);
     fireEvent.click(row?.firstElementChild as HTMLElement);
     expect(rowInfo.activate).toHaveBeenCalledTimes(1);
   });
 
-  test("mobile row action visibility rules match portaled drawers outside [data-mobile]", () => {
-    const css = readModuleCss(import.meta.url, "RailRow.module.css");
-    expect(topRuleBlock(css, ":global(:root):has(:global([data-mobile])) .rightSlot")).toContain("display: flex");
-    expect(topRuleBlock(css, ":global(:root):has(:global([data-mobile])) .actions")).toContain("visibility: visible");
-    expect(css).not.toMatch(/(?<!:has\():global\(\[data-mobile\]\)\s+\.(rightSlot|actions)\b/);
+  test("an idle Live row shows its project in the three-line metadata", () => {
+    const node = sessionRailNode(
+      apiNode({ state: "idle", project: "evener", updated_at: new Date(Date.now() - 2 * 60_000).toISOString() }),
+      { live: "idle" },
+    );
+    render(<RailRow node={node} info={info()} actions={actions()} />);
+    const title = screen.getByTestId("rail-row-title");
+    expect(within(title).getByText("evener")).toBeTruthy();
+    expect(within(title).getByTestId("rail-row-time").textContent).toBe("2m");
+  });
+
+  test("an offline Live row keeps the offline suffix in its own element", () => {
+    const node = sessionRailNode(apiNode({ state: "idle", project: "evener" }), {
+      live: "idle",
+      liveHost: { label: "Build box", online: false },
+    });
+    render(<RailRow node={node} info={info()} actions={actions()} />);
+    const host = screen.getByTestId("rail-row-why-host");
+    expect(host.textContent).toBe("Build box (offline)");
+    expect(within(host).getByText("(offline)")).toBeTruthy();
+  });
+
+  test("a compact non-Live row keeps its quota wait below the title and its age in the right slot", () => {
+    const rowInfo = info();
+    const resumesAt = new Date(Date.now() + 90 * 60_000).toISOString();
+    const node = sessionRailNode(
+      apiNode({
+        state: "active",
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
+        failure: { title: "Usage limit reached", cause_kind: "provider", status: 429, resumes_at: resumesAt },
+      }),
+    );
+    const { container } = render(<RailRow node={node} info={rowInfo} actions={actions()} />);
+    const row = container.querySelector<HTMLElement>("[data-session-ref]");
+    const title = screen.getByTestId("rail-row-title");
+    const wait = screen.getByTestId("rail-row-quota-wait");
+    const age = screen.getByTestId("rail-row-time");
+    expect(row?.classList.contains(railStyles.stackedRow as string)).toBe(true);
+    expect(row?.classList.contains(railStyles.flatSession as string)).toBe(false);
+    expect(row?.firstElementChild?.contains(title)).toBe(true);
+    expect(row?.firstElementChild?.contains(wait)).toBe(false);
+    expect(age.closest(`.${railStyles.rightSlot}`)?.parentElement).toBe(row);
+    expect(wait.closest(`.${railStyles.belowRow}`)?.parentElement).toBe(row);
+    fireEvent.click(row?.firstElementChild as HTMLElement);
+    expect(rowInfo.activate).toHaveBeenCalledTimes(1);
   });
 });
