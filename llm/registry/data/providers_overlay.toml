@@ -185,10 +185,22 @@ wire_id = "claude-opus-4-5-20251101"
 context_window = 1000000
 headers = { "anthropic-beta" = "context-1m-2025-08-07" }
 
-# Mythos rows models.dev lacks under anthropic. Facts only; the transport
-# stays anthropic's (§4.2). The refresh report flags both when upstream adds them.
+# Mythos rows models.dev lacks under anthropic (models.dev dropped the
+# azure/claude-mythos-5 row its alias pointed at, so this row carries the
+# facts itself now). Facts only; the transport stays anthropic's (§4.2).
+# The refresh report flags both when upstream adds them.
 [providers.anthropic.models."claude-mythos-5"]
-alias_of = "azure/claude-mythos-5"
+family = "claude-mythos"
+context_window = 1000000
+max_output_tokens = 128000
+tools = true
+structured_output = true
+reasoning = true
+sampling = false
+effort_values = ["low", "medium", "high", "xhigh", "max"]
+input_modalities = ["text", "image", "pdf"]
+knowledge_cutoff = "2026-01-31"
+cost = { input = 10.0, output = 50.0, cache_read = 1.0, cache_write = 12.5 }
 [providers.anthropic.models."claude-mythos-preview"]
 family = "claude-mythos"
 context_window = 1000000

@@ -191,8 +191,9 @@ func TestCuratedOverlay_AnthropicRows(t *testing.T) {
 			t.Errorf("%s must be pinned to 1000000, got %d", id, ip(a.Models[id].Caps.ContextWindow))
 		}
 	}
-	if a.Models["claude-mythos-5"].AliasOf != "azure/claude-mythos-5" {
-		t.Error("claude-mythos-5 must alias the Azure row")
+	m5 := a.Models["claude-mythos-5"]
+	if m5.Family != "claude-mythos" || m5.Caps.Cost == nil || m5.Caps.Cost.Input != 10 || *m5.Caps.MaxOutputTokens != 128000 || len(m5.Caps.EffortValues) != 5 {
+		t.Errorf("claude-mythos-5: %+v", m5)
 	}
 	mp := a.Models["claude-mythos-preview"]
 	if mp.Family != "claude-mythos" || mp.Caps.Cost == nil || mp.Caps.Cost.Input != 10 || *mp.Caps.MaxOutputTokens != 128000 || len(mp.Caps.EffortValues) != 5 {
